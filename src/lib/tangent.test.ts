@@ -35,18 +35,24 @@ import {
 import {
   checkWalletCardScale,
   computeWebXrTableFrame,
+  computeWebXrTableFrameAuto,
+  computeWebXrTableFrameFrom4WorldCorners,
   createOrbitTablePose,
   projectBallAR,
   projectTable3D,
   projectWorldPointWithMat4,
+  smoothTrackingCorners,
   solveTablePoseFromCorners,
   tableToWebXrWorld,
   unprojectPixelToHeight,
+  unprojectWebXrPixelToPlane,
   WALLET_CARD_SPEC,
+  webXrWorldToTable,
 } from './ar-pose';
 import {
   isBallForegroundPixel,
   verifyTargetBallsInFrame,
+  verifyWebXrBallsInFrame,
   type BallSpotTrackMemory,
 } from './ar-spotter';
 import { multiplyMat4ColMajor } from './webxr-ar';
@@ -707,5 +713,139 @@ describe('Phase 5: Live 3D AR Pose, Ball-Height Parallax & Real-Time Spot Verifi
     expect(check).not.toBeNull();
     expect(check!.measuredMm).toBeCloseTo(85.6, 0);
     expect(check!.accuracyPct).toBe(100);
+  });
+
+  it('auto-infers WebXR Short vs Long rail, unprojects 4 auto-corners, verifies close-up teal green rings & never freezes tracker', () => {
+    // 1. Auto Short Rail vs Long Rail inference (no manual toggle needed!)
+    const shortAuto = computeWebXrTableFrameAuto(
+      { x: 0, y: 0.8, z: 0 },
+      { x: 0, y: 0.8, z: 1.12 },
+      '9ft'
+    );
+    expect(shortAuto).not.toBeNull();
+    expect(shortAuto!.inferredRailMode).toBe('short-rail');
+    expect(shortAuto!.tableSizeId).toBe('8ft');
+
+    const longAuto = computeWebXrTableFrameAuto(
+      { x: 0, y: 0.8, z: 0 },
+      { x: 2.22, y: 0.8, z: 0 },
+      '7ft'
+    );
+    expect(longAuto).not.toBeNull();
+    expect(longAuto!.inferredRailMode).toBe('long-rail');
+    expect(longAuto!.tableSizeId).toBe('8ft');
+
+    // 2. 4-corner auto-detected horizontal plane frame
+    const auto4 = computeWebXrTableFrameFrom4WorldCorners(
+      [
+        { x: 0, y: 0.8, z: 0 },
+        { x: 2.24, y: 0.8, z: 0 },
+        { x: 2.24, y: 0.8, z: 1.12 },
+        { x: 0, y: 0.8, z: 1.12 },
+      ],
+      '8ft'
+    );
+    expect(auto4).not.toBeNull();
+    expect(auto4!.scaleMatchPct).toBe(100);
+
+    // 3. Exact WebXR ray-to-plane unprojection + live close-up GREEN lock on teal cloth + off-screen persistence!
+    // Camera at (0.6, 1.55, 0.56) looking straight down (-Y) with simple perspective projection
+    const near = 0.05;
+    const far = 10;
+    const f = 1.4;
+    const proj = new Float32Array([
+      f, 0, 0, 0,
+      0, f, 0, 0,
+      0, 0, -(far + near) / (far - near), -1,
+      0, 0, -(2 * far * near) / (far - near), 0,
+    ]);
+    // Camera looking straight down: x_cam = +X_world, y_cam = -Z_world, z_cam = +Y_world (so -z_cam looks down!)
+    const camPos = { x: 0.65, y: 1.55, z: 0.56 };
+    const viewMat = new Float32Array([
+      1, 0, 0, 0,
+      0, 0, -1, 0,
+      0, 1, 0, 0,
+      camPos.x, camPos.y, camPos.z, 1,
+    ]);
+    // Inverse of rigid viewMat
+    const invView = new Float32Array([
+      1, 0, 0, 0,
+      0, 0, 1, 0,
+      0, -1, 0, 0,
+      -camPos.x, camPos.z, -camPos.y, 1,
+    ]);
+    const viewProj = multiplyMat4ColMajor(proj, invView);
+
+    const W = 360;
+    const H = 360;
+    const target1: PlacedBall = { id: 'xr-8', ballType: '8', u: 0.29, v: 0.5 }; // right under camera!
+    const target2: PlacedBall = { id: 'xr-cue', ballType: 'cue', u: 0.92, v: 0.5 }; // off-screen!
+
+    const wPt = tableToWebXrWorld(auto4!, target1.u, target1.v, auto4!.ballRadiusM);
+    const sp = projectWorldPointWithMat4(wPt, viewProj, W, H);
+    expect(sp.visible).toBe(true);
+
+    // Exact ray-plane round-trip
+    const unproj = unprojectWebXrPixelToPlane(
+      sp.x,
+      sp.y,
+      W,
+      H,
+      viewMat,
+      proj,
+      auto4!.origin.y + auto4!.ballRadiusM
+    );
+    expect(unproj).not.toBeNull();
+    const feltBack = webXrWorldToTable(auto4!, unproj!);
+    expect(feltBack.u).toBeCloseTo(target1.u, 3);
+    expect(feltBack.v).toBeCloseTo(target1.v, 3);
+
+    // Paint teal felt (matching real table!) + physical black 8-ball dead-center on target1
+    const buf = new Uint8ClampedArray(W * H * 4);
+    for (let i = 0; i < W * H; i++) {
+      buf[i * 4] = 20; buf[i * 4 + 1] = 165; buf[i * 4 + 2] = 152; buf[i * 4 + 3] = 255;
+    }
+    const rPx = 12;
+    for (let y = Math.floor(sp.y - rPx); y <= Math.ceil(sp.y + rPx); y++) {
+      for (let x = Math.floor(sp.x - rPx); x <= Math.ceil(sp.x + rPx); x++) {
+        if ((x - sp.x) ** 2 + (y - sp.y) ** 2 <= rPx * rPx) {
+          const idx = (y * W + x) * 4;
+          buf[idx] = 18; buf[idx + 1] = 18; buf[idx + 2] = 22;
+        }
+      }
+    }
+
+    // Pre-mark off-screen Cue ball as already locked -> MUST stay locked when walking away!
+    const prevMem = new Map<string, BallSpotTrackMemory>([
+      ['xr-cue', { locked: true, inRangeFrames: 3, missingFrames: 0 }],
+    ]);
+    const res = verifyWebXrBallsInFrame(
+      buf,
+      W,
+      H,
+      auto4!,
+      viewMat,
+      proj,
+      viewProj,
+      [target1, target2],
+      { toleranceId: 'league', previousMemory: prevMem, requiredLockFrames: 1 }
+    );
+    expect(res.balls.find((b) => b.ballId === 'xr-8')!.status).toBe('locked');
+    expect(res.balls.find((b) => b.ballId === 'xr-cue')!.status).toBe('locked');
+    expect(res.allLocked).toBe(true);
+
+    // 4. Non-freezing corner tracker recovers smoothly on real camera motion (2nd consecutive jump)
+    const qA: QuadCorners = [
+      { x: 100, y: 100 }, { x: 300, y: 100 }, { x: 300, y: 240 }, { x: 100, y: 240 },
+    ];
+    const qMoved: QuadCorners = [
+      { x: 240, y: 180 }, { x: 440, y: 180 }, { x: 440, y: 320 }, { x: 240, y: 320 },
+    ];
+    const jump1 = smoothTrackingCorners(qA, qMoved, 480, 480, 0.34, 0.2, 0);
+    expect(jump1.jumped).toBe(true); // 1st transient glitch rejected
+    const jump2 = smoothTrackingCorners(qA, qMoved, 480, 480, 0.34, 0.2, 1);
+    expect(jump2.jumped).toBe(false); // 2nd consecutive frame relocks smoothly!
+    expect(jump2.relocked).toBe(true);
+    expect(jump2.corners[0].x).toBe(240);
   });
 });

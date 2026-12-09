@@ -75,8 +75,11 @@ import DrillCoachBar from '@/components/DrillCoachBar';
 import ShotLabBar from '@/components/ShotLabBar';
 import StudioDrawer, { type DrawerTab } from '@/components/StudioDrawer';
 import TableScannerModal, { type ScanImportPayload } from '@/components/TableScannerModal';
-import ArSpotterModal from '@/components/ArSpotterModal';
-import RadialNavWheel from '@/components/RadialNavWheel';
+import ArSpotterModal, {
+  type ArSnapshotImport,
+  type ArSpotterHandle,
+} from '@/components/ArSpotterModal';
+import RadialNavWheel, { type ArEntryIntent } from '@/components/RadialNavWheel';
 
 const MAX_HISTORY = 40;
 
@@ -164,7 +167,6 @@ export default function App() {
 
   // Camera Table Scanner + Cinematic Real->Virtual Crossfade + Before/After Drill Grade
   const [scannerOpen, setScannerOpen] = useState(false);
-  const [arSpotterOpen, setArSpotterOpen] = useState(false);
   const [scannerDrillMode, setScannerDrillMode] = useState(false);
   const [scanOverlayUrl, setScanOverlayUrl] = useState<string | null>(null);
   const [scanOverlayOpacity, setScanOverlayOpacity] = useState(0);
@@ -178,6 +180,7 @@ export default function App() {
   const [isOverRemoveZone, setIsOverRemoveZone] = useState(false);
 
   const tableRef = useRef<TableCanvasHandle>(null);
+  const arSpotterRef = useRef<ArSpotterHandle>(null);
   const removeZoneRef = useRef<HTMLDivElement>(null);
   const framesRef = useRef(frames);
   framesRef.current = frames;
@@ -841,6 +844,61 @@ export default function App() {
     ]
   );
 
+  // Import live 3D AR snapshot (replace table, append next shot frame, or grade active drill!)
+  const handleArSnapshotImport = useCallback(
+    ({ balls: rawBalls, warpedPhotoUrl, detectedClothColor, mode, drill }: ArSnapshotImport) => {
+      if (mode === 'append-frame') {
+        clearReplay();
+        pushUndo();
+        const sanitized = sanitizeAllBalls(rawBalls, prefs.tableSizeId);
+        if (detectedClothColor) {
+          setPrefs((p) => ({ ...p, clothColorId: detectedClothColor }));
+        }
+        setActiveDrill(null);
+        setFrames((prev) => {
+          const nextFrame: ShotFrame = {
+            id: `frame-${Date.now()}`,
+            label: `Shot ${prev.length + 1}`,
+            balls: sanitized,
+            annotations: [],
+            cueTip: { tipX: 0, tipY: 0, speed: 3, enabled: false },
+          };
+          const updated = [...prev, nextFrame];
+          setActiveFrameIndex(updated.length - 1);
+          return updated;
+        });
+        notify(`Added AR snapshot frame (${sanitized.length} balls)`);
+        return;
+      }
+
+      if (mode === 'grade-drill' && drill) {
+        if (!activeDrill || activeDrill.id !== drill.id) {
+          setActiveDrill(drill);
+          setDrillStepIndex(0);
+        }
+        handleScannerImport({
+          balls: rawBalls,
+          warpedPhotoUrl,
+          detectedClothColor,
+          isDrillAfterShot: true,
+        });
+        return;
+      }
+
+      handleScannerImport({
+        balls: rawBalls,
+        warpedPhotoUrl,
+        detectedClothColor,
+        isDrillAfterShot: false,
+      });
+    },
+    [activeDrill, clearReplay, handleScannerImport, notify, prefs.tableSizeId, pushUndo]
+  );
+
+  const handleLaunchAr = useCallback((intent: ArEntryIntent) => {
+    arSpotterRef.current?.launch(intent);
+  }, []);
+
   const handleSaveDiagram = useCallback(
     (name: string) => {
       const item: SavedDiagram = {
@@ -1139,13 +1197,13 @@ export default function App() {
               <button
                 type="button"
                 data-testid="ar-spot-button"
-                onClick={() => setArSpotterOpen(true)}
+                onClick={() => handleLaunchAr('spot')}
                 title="Live 3D AR Ball Spotter (Virtual → Real Table)"
                 aria-label="AR Ball Spotter"
                 className="hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium text-emerald-300 hover:text-white hover:bg-emerald-500/20 transition-colors"
               >
                 <ScanEye className="w-3.5 h-3.5" />
-                <span>AR Spot</span>
+                <span>AR</span>
               </button>
 
               <button
@@ -1281,7 +1339,7 @@ export default function App() {
                   setScanOverlayUrl(null);
                   loadDrillStep(activeDrill, drillStepIndex);
                 }}
-                onArSpotSetup={() => setArSpotterOpen(true)}
+                onArSpotSetup={() => handleLaunchAr('drill')}
                 onScanAfterShot={() => {
                   setScannerDrillMode(true);
                   setScannerOpen(true);
@@ -1664,8 +1722,8 @@ export default function App() {
                 showDiamondGrid={prefs.showDiamondGrid}
                 isPortrait={isPortrait}
                 canClear={activeFrame.balls.length > 0 || activeFrame.annotations.length > 0}
-                onOpenArSpotter={() => setArSpotterOpen(true)}
-                onOpenScanner={() => {
+                onLaunchAr={handleLaunchAr}
+                onOpenPhotoScanner={() => {
                   setScannerDrillMode(false);
                   setScannerOpen(true);
                 }}
@@ -1731,9 +1789,9 @@ export default function App() {
         onImport={handleScannerImport}
       />
 
-      {/* Live 3D AR Ball Spotter (Virtual -> Real Table with Green-Ring Verification) */}
+      {/* Unified Full-Screen Live 3D AR Experience (WebXR 6-DoF + Camera Vision + Simulator) */}
       <ArSpotterModal
-        open={arSpotterOpen}
+        ref={arSpotterRef}
         balls={activeFrame.balls}
         annotations={
           currentDrillStep && showDrillGuide
@@ -1742,8 +1800,13 @@ export default function App() {
         }
         tableSizeId={prefs.tableSizeId}
         clothColorId={prefs.clothColorId}
-        activeDrillName={activeDrill?.name ?? null}
-        onClose={() => setArSpotterOpen(false)}
+        activeDrill={activeDrill}
+        onImportSnapshot={handleArSnapshotImport}
+        onSelectDrillFromAr={handleSelectDrill}
+        onSyncVirtualBalls={(nextBalls) => {
+          const sanitized = sanitizeAllBalls(nextBalls, prefs.tableSizeId);
+          updateActiveFrame((f) => ({ ...f, balls: sanitized }));
+        }}
       />
 
       {toastMsg && (

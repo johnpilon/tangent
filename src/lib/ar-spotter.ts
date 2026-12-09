@@ -4,11 +4,24 @@ import {
   projectBallAR,
   projectTable3D,
   projectTableCircle,
+  projectWorldPointWithMat4,
+  tableToWebXrWorld,
   unprojectPixelToHeight,
+  unprojectWebXrPixelToPlane,
+  webXrWorldToTable,
   type ProjectedBallAR,
   type TableCameraPose,
+  type WebXrTableFrame,
 } from './ar-pose';
-import type { ImagePoint } from './table-scanner';
+import {
+  detectBallsFromWarpedPixels,
+  detectClothColorPreset,
+  WARP_HEIGHT,
+  WARP_WIDTH,
+  warpPixelsPerspective,
+  type ImagePoint,
+  type QuadCorners,
+} from './table-scanner';
 
 export type ArToleranceId = 'league' | 'tight' | 'pro';
 
@@ -719,6 +732,546 @@ export function verifyTargetBallsInFrame(
     allLocked: targetBalls.length > 0 && lockedCount === targetBalls.length,
     cloth,
   };
+}
+
+/**
+ * Real-time green-ring ball verifier designed specifically for Android Chrome WebXR 6-DoF walk-up!
+ * Works both from across the table AND when leaning 8 inches over a single ball with zero rails in view.
+ * Preserves already-locked GREEN balls when you walk down the table to spot the next ball!
+ */
+export function verifyWebXrBallsInFrame(
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number,
+  frame: WebXrTableFrame,
+  viewMatrixColMajor: Float32Array | readonly number[],
+  projMatrixColMajor: Float32Array | readonly number[],
+  viewProjColMajor: Float32Array | readonly number[],
+  targetBalls: readonly PlacedBall[],
+  options: {
+    toleranceId?: ArToleranceId;
+    previousMemory?: ReadonlyMap<string, BallSpotTrackMemory>;
+    requiredLockFrames?: number;
+    fallbackCloth?: ClothColorProfile | null;
+  } = {}
+): ArFrameVerificationResult {
+  const toleranceMm = AR_TOLERANCES[options.toleranceId ?? 'league'].maxErrorMm;
+  const requiredLockFrames = options.requiredLockFrames ?? 2;
+  const prevMemMap = options.previousMemory;
+
+  // Sample cloth from visible interior points of the WebXR table frame
+  const clothRs: number[] = [];
+  const clothGs: number[] = [];
+  const clothBs: number[] = [];
+  for (let iv = 1; iv <= 5; iv++) {
+    for (let iu = 1; iu <= 8; iu++) {
+      const u = iu / 9;
+      const v = iv / 6;
+      const nearBall = targetBalls.some((b) => {
+        const dx = (u - b.u) * frame.bedWidthM;
+        const dy = (v - b.v) * frame.bedHeightM;
+        return dx * dx + dy * dy < (frame.ballRadiusM * 3.2) ** 2;
+      });
+      if (nearBall) continue;
+      const sp = projectWorldPointWithMat4(
+        tableToWebXrWorld(frame, u, v, 0),
+        viewProjColMajor,
+        w,
+        h
+      );
+      if (!sp.visible) continue;
+      const px = Math.round(sp.x);
+      const py = Math.round(sp.y);
+      if (px < 2 || px >= w - 2 || py < 2 || py >= h - 2) continue;
+      const idx = (py * w + px) * 4;
+      clothRs.push(pixels[idx]);
+      clothGs.push(pixels[idx + 1]);
+      clothBs.push(pixels[idx + 2]);
+    }
+  }
+
+  let cloth: ClothColorProfile;
+  if (clothRs.length >= 6) {
+    const r = medianOf(clothRs);
+    const g = medianOf(clothGs);
+    const b = medianOf(clothBs);
+    const [ch, cs, cv] = rgbToHsv(r, g, b);
+    cloth = { r, g, b, h: ch, s: cs, v: cv };
+  } else if (options.fallbackCloth) {
+    cloth = options.fallbackCloth;
+  } else {
+    const [ch, cs, cv] = rgbToHsv(22, 145, 130);
+    cloth = { r: 22, g: 145, b: 130, h: ch, s: cs, v: cv };
+  }
+
+  const results: BallSpotVerification[] = [];
+  let lockedCount = 0;
+
+  for (const target of targetBalls) {
+    const prevMem: BallSpotTrackMemory = prevMemMap?.get(target.id) ?? {
+      locked: false,
+      inRangeFrames: 0,
+      missingFrames: 0,
+    };
+
+    const feltCenter = projectWorldPointWithMat4(
+      tableToWebXrWorld(frame, target.u, target.v, 0),
+      viewProjColMajor,
+      w,
+      h
+    );
+    const sphereCenter = projectWorldPointWithMat4(
+      tableToWebXrWorld(frame, target.u, target.v, frame.ballRadiusM),
+      viewProjColMajor,
+      w,
+      h
+    );
+    const edgeU = projectWorldPointWithMat4(
+      tableToWebXrWorld(
+        frame,
+        target.u + frame.ballRadiusM / frame.bedWidthM,
+        target.v,
+        frame.ballRadiusM
+      ),
+      viewProjColMajor,
+      w,
+      h
+    );
+    const edgeV = projectWorldPointWithMat4(
+      tableToWebXrWorld(
+        frame,
+        target.u,
+        target.v + frame.ballRadiusM / frame.bedHeightM,
+        frame.ballRadiusM
+      ),
+      viewProjColMajor,
+      w,
+      h
+    );
+
+    const estR = Math.max(
+      Math.hypot(edgeU.x - sphereCenter.x, edgeU.y - sphereCenter.y),
+      Math.hypot(edgeV.x - sphereCenter.x, edgeV.y - sphereCenter.y)
+    );
+    const rPx = Math.max(5, Math.min(Math.min(w, h) * 0.24, estR || 12));
+
+    const projection: ProjectedBallAR = {
+      feltCenter,
+      sphereCenter,
+      radiusPx: rPx,
+      feltRing: [],
+      parallaxShiftPx: Math.hypot(
+        sphereCenter.x - feltCenter.x,
+        sphereCenter.y - feltCenter.y
+      ),
+    };
+
+    // If ball is outside the current close-up camera view, PRESERVE its locked state!
+    const margin = rPx * 0.6;
+    if (
+      !sphereCenter.visible ||
+      sphereCenter.x < margin ||
+      sphereCenter.x > w - margin ||
+      sphereCenter.y < margin ||
+      sphereCenter.y > h - margin
+    ) {
+      if (prevMem.locked) lockedCount++;
+      results.push({
+        ballId: target.id,
+        ballType: target.ballType,
+        targetFelt: { u: target.u, v: target.v },
+        projection,
+        status: prevMem.locked ? 'locked' : 'missing',
+        justLocked: false,
+        detectedFelt: prevMem.lastDetectedFelt ?? null,
+        detectedPx: null,
+        errorMm: null,
+        errorInches: null,
+        errorBallWidths: null,
+        nudgeDxPx: 0,
+        nudgeDyPx: 0,
+        nudgeText: prevMem.locked ? 'Locked ✓' : null,
+        colorWarning: null,
+        nextMemory: prevMem,
+      });
+      continue;
+    }
+
+    // Tight ROI around expected 3D sphere center
+    const sx = sphereCenter.x;
+    const sy = sphereCenter.y;
+    const roiRadius = Math.round(Math.max(20, Math.min(Math.min(w, h) * 0.36, rPx * 2.75)));
+    const x0 = Math.max(0, Math.floor(sx - roiRadius));
+    const y0 = Math.max(0, Math.floor(sy - roiRadius));
+    const x1 = Math.min(w - 1, Math.ceil(sx + roiRadius));
+    const y1 = Math.min(h - 1, Math.ceil(sy + roiRadius));
+    const stride = roiRadius > 46 ? 2 : 1;
+    const gw = Math.max(1, Math.floor((x1 - x0) / stride) + 1);
+    const gh = Math.max(1, Math.floor((y1 - y0) / stride) + 1);
+
+    // Sample open felt right around the ROI ring (crucial when zoomed 8 inches from one ball!)
+    const ringRs: number[] = [];
+    const ringGs: number[] = [];
+    const ringBs: number[] = [];
+    for (let a = 0; a < 24; a++) {
+      const ang = (a / 24) * Math.PI * 2;
+      const rx = Math.round(sx + Math.cos(ang) * roiRadius * 0.92);
+      const ry = Math.round(sy + Math.sin(ang) * roiRadius * 0.92);
+      if (rx < 1 || rx >= w - 1 || ry < 1 || ry >= h - 1) continue;
+      const idx = (ry * w + rx) * 4;
+      const pr = pixels[idx];
+      const pg = pixels[idx + 1];
+      const pb = pixels[idx + 2];
+      const dCloth = Math.hypot(pr - cloth.r, pg - cloth.g, pb - cloth.b);
+      if (dCloth < 62) {
+        ringRs.push(pr);
+        ringGs.push(pg);
+        ringBs.push(pb);
+      }
+    }
+    const localCloth: ClothColorProfile =
+      ringRs.length >= 6
+        ? (() => {
+            const lr = medianOf(ringRs);
+            const lg = medianOf(ringGs);
+            const lb = medianOf(ringBs);
+            const [lh, ls, lv] = rgbToHsv(lr, lg, lb);
+            return { r: lr, g: lg, b: lb, h: lh, s: ls, v: lv };
+          })()
+        : cloth;
+
+    const mask = new Uint8Array(gw * gh);
+    let fgTotal = 0;
+    let searchTotal = 0;
+    const roiR2 = roiRadius * roiRadius;
+
+    for (let gy = 0; gy < gh; gy++) {
+      const py = y0 + gy * stride;
+      const dy = py - sy;
+      for (let gx = 0; gx < gw; gx++) {
+        const px = x0 + gx * stride;
+        const dx = px - sx;
+        if (dx * dx + dy * dy > roiR2) continue;
+        searchTotal++;
+        const idx = (py * w + px) * 4;
+        if (
+          isBallForegroundPixel(
+            pixels[idx],
+            pixels[idx + 1],
+            pixels[idx + 2],
+            localCloth,
+            34
+          )
+        ) {
+          mask[gy * gw + gx] = 1;
+          fgTotal++;
+        }
+      }
+    }
+
+    const fgRatio = fgTotal / Math.max(1, searchTotal);
+    const expectedGridArea = (Math.PI * rPx * rPx) / (stride * stride);
+    if (fgRatio > 0.48) {
+      if (prevMem.locked) lockedCount++;
+      results.push({
+        ballId: target.id,
+        ballType: target.ballType,
+        targetFelt: { u: target.u, v: target.v },
+        projection,
+        status: 'occluded',
+        justLocked: false,
+        detectedFelt: prevMem.lastDetectedFelt ?? null,
+        detectedPx: null,
+        errorMm: null,
+        errorInches: null,
+        errorBallWidths: null,
+        nudgeDxPx: 0,
+        nudgeDyPx: 0,
+        nudgeText: 'Hand',
+        colorWarning: null,
+        nextMemory: prevMem,
+      });
+      continue;
+    }
+
+    // Connected components inside ROI
+    const visited = new Uint8Array(gw * gh);
+    const queue = new Int32Array(gw * gh);
+    let best: {
+      cx: number;
+      cy: number;
+      score: number;
+      whiteRatio: number;
+      darkRatio: number;
+      satRatio: number;
+    } | null = null;
+    let giantBorderBlob = false;
+
+    for (let gy = 0; gy < gh; gy++) {
+      for (let gx = 0; gx < gw; gx++) {
+        const start = gy * gw + gx;
+        if (mask[start] !== 1 || visited[start]) continue;
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = start;
+        visited[start] = 1;
+        let count = 0;
+        let sumX = 0;
+        let sumY = 0;
+        let minGX = gx;
+        let maxGX = gx;
+        let minGY = gy;
+        let maxGY = gy;
+        let borderHits = 0;
+        let whiteCnt = 0;
+        let darkCnt = 0;
+        let satCnt = 0;
+
+        while (head < tail) {
+          const cur = queue[head++];
+          const cgx = cur % gw;
+          const cgy = (cur - cgx) / gw;
+          const px = x0 + cgx * stride;
+          const py = y0 + cgy * stride;
+          count++;
+          sumX += px;
+          sumY += py;
+          if (cgx < minGX) minGX = cgx;
+          if (cgx > maxGX) maxGX = cgx;
+          if (cgy < minGY) minGY = cgy;
+          if (cgy > maxGY) maxGY = cgy;
+          if (cgx <= 1 || cgx >= gw - 2 || cgy <= 1 || cgy >= gh - 2) borderHits++;
+
+          const idx = (py * w + px) * 4;
+          const [, ps, pv] = rgbToHsv(pixels[idx], pixels[idx + 1], pixels[idx + 2]);
+          if (pv > 0.72 && ps < 0.28) whiteCnt++;
+          else if (pv < 0.22 && ps < 0.42) darkCnt++;
+          else if (ps > 0.36) satCnt++;
+
+          const ns = [
+            cgy > 0 ? cur - gw : -1,
+            cgy < gh - 1 ? cur + gw : -1,
+            cgx > 0 ? cur - 1 : -1,
+            cgx < gw - 1 ? cur + 1 : -1,
+          ];
+          for (let n = 0; n < 4; n++) {
+            const ni = ns[n];
+            if (ni >= 0 && mask[ni] === 1 && !visited[ni]) {
+              visited[ni] = 1;
+              queue[tail++] = ni;
+            }
+          }
+        }
+
+        if (borderHits > 10 && count > expectedGridArea * 4.0) {
+          giantBorderBlob = true;
+          continue;
+        }
+        if (count < Math.max(6, expectedGridArea * 0.2)) continue;
+        if (count > expectedGridArea * 4.2) continue;
+
+        const bw = (maxGX - minGX + 1) * stride;
+        const bh = (maxGY - minGY + 1) * stride;
+        const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
+        if (aspect > 2.2) continue;
+
+        const cx = (sumX / count) * 0.55 + (x0 + (minGX + maxGX) * 0.5 * stride) * 0.45;
+        const cy = (sumY / count) * 0.55 + (y0 + (minGY + maxGY) * 0.5 * stride) * 0.45;
+        const distPx = Math.hypot(cx - sx, cy - sy);
+        const areaRatio = Math.min(count / expectedGridArea, expectedGridArea / count);
+        const score = areaRatio * 0.5 + Math.max(0, 1 - distPx / roiRadius) * 0.5;
+        if (!best || score > best.score) {
+          best = {
+            cx,
+            cy,
+            score,
+            whiteRatio: whiteCnt / count,
+            darkRatio: darkCnt / count,
+            satRatio: satCnt / count,
+          };
+        }
+      }
+    }
+
+    if (giantBorderBlob && !best) {
+      if (prevMem.locked) lockedCount++;
+      results.push({
+        ballId: target.id,
+        ballType: target.ballType,
+        targetFelt: { u: target.u, v: target.v },
+        projection,
+        status: 'occluded',
+        justLocked: false,
+        detectedFelt: prevMem.lastDetectedFelt ?? null,
+        detectedPx: null,
+        errorMm: null,
+        errorInches: null,
+        errorBallWidths: null,
+        nudgeDxPx: 0,
+        nudgeDyPx: 0,
+        nudgeText: 'Hand',
+        colorWarning: null,
+        nextMemory: prevMem,
+      });
+      continue;
+    }
+
+    if (!best) {
+      const keepLocked = prevMem.locked && prevMem.missingFrames < 2;
+      if (keepLocked) lockedCount++;
+      results.push({
+        ballId: target.id,
+        ballType: target.ballType,
+        targetFelt: { u: target.u, v: target.v },
+        projection,
+        status: keepLocked ? 'locked' : 'missing',
+        justLocked: false,
+        detectedFelt: null,
+        detectedPx: null,
+        errorMm: null,
+        errorInches: null,
+        errorBallWidths: null,
+        nudgeDxPx: 0,
+        nudgeDyPx: 0,
+        nudgeText: null,
+        colorWarning: null,
+        nextMemory: {
+          locked: keepLocked,
+          inRangeFrames: 0,
+          missingFrames: prevMem.missingFrames + 1,
+        },
+      });
+      continue;
+    }
+
+    // Zero-parallax unproject onto horizontal ball-center plane y = tableY + ballRadiusM!
+    const worldBall = unprojectWebXrPixelToPlane(
+      best.cx,
+      best.cy,
+      w,
+      h,
+      viewMatrixColMajor,
+      projMatrixColMajor,
+      frame.origin.y + frame.ballRadiusM
+    );
+
+    if (!worldBall) continue;
+    const detectedFelt = webXrWorldToTable(frame, worldBall);
+    const dxM = (detectedFelt.u - target.u) * frame.bedWidthM;
+    const dyM = (detectedFelt.v - target.v) * frame.bedHeightM;
+    const errorMm = Math.hypot(dxM, dyM) * 1000;
+    const errorInches = errorMm / 25.4;
+    const errorBallWidths = errorMm / 1000 / (frame.ballRadiusM * 2);
+
+    const effectiveTol = prevMem.locked ? toleranceMm * 1.22 : toleranceMm;
+    const inRange = errorMm <= effectiveTol;
+    const nextInRange = inRange ? prevMem.inRangeFrames + 1 : 0;
+    const nowLocked = prevMem.locked ? inRange : nextInRange >= requiredLockFrames;
+    const justLocked = nowLocked && !prevMem.locked;
+    if (nowLocked) lockedCount++;
+
+    const nudgeDxPx = sx - best.cx;
+    const nudgeDyPx = sy - best.cy;
+    const arrow = directionArrow(nudgeDxPx, nudgeDyPx);
+    const nudgeText = nowLocked
+      ? '✓'
+      : `${arrow} ${errorInches >= 0.15 ? `${errorInches.toFixed(1)}"` : `${Math.round(errorMm)}mm`}`;
+
+    results.push({
+      ballId: target.id,
+      ballType: target.ballType,
+      targetFelt: { u: target.u, v: target.v },
+      projection,
+      status: nowLocked ? 'locked' : 'close',
+      justLocked,
+      detectedFelt,
+      detectedPx: { x: best.cx, y: best.cy },
+      errorMm: Number(errorMm.toFixed(1)),
+      errorInches: Number(errorInches.toFixed(2)),
+      errorBallWidths: Number(errorBallWidths.toFixed(2)),
+      nudgeDxPx,
+      nudgeDyPx,
+      nudgeText,
+      colorWarning: checkObviousColorMismatch(
+        target.ballType,
+        best.whiteRatio,
+        best.darkRatio,
+        best.satRatio
+      ),
+      nextMemory: {
+        locked: nowLocked,
+        inRangeFrames: nextInRange,
+        missingFrames: 0,
+        lastDetectedFelt: detectedFelt,
+      },
+    });
+  }
+
+  return {
+    balls: results,
+    lockedCount,
+    totalCount: targetBalls.length,
+    allLocked: targetBalls.length > 0 && lockedCount === targetBalls.length,
+    cloth,
+  };
+}
+
+/**
+ * Capture a 1-tap live AR Snapshot of the physical table + all balls currently on it,
+ * flattening via homography, detecting every ball & cloth color, and producing a warped
+ * photo URL ready for Tangent's cinematic Real -> Virtual crossfade!
+ */
+export function snapshotTableFromCameraPixels(
+  srcPixels: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  corners: QuadCorners,
+  tableSizeId: TableSizeId
+): {
+  balls: PlacedBall[];
+  warpedPhotoUrl: string;
+  detectedClothColor: ClothColorId;
+} | null {
+  const warped = warpPixelsPerspective(
+    srcPixels,
+    srcW,
+    srcH,
+    corners,
+    WARP_WIDTH,
+    WARP_HEIGHT
+  );
+  if (!warped) return null;
+
+  const detected = detectBallsFromWarpedPixels(
+    warped,
+    WARP_WIDTH,
+    WARP_HEIGHT,
+    tableSizeId,
+    0.52
+  );
+  const detectedClothColor = detectClothColorPreset(warped, WARP_WIDTH, WARP_HEIGHT);
+
+  const balls: PlacedBall[] = detected.map((d, idx) => ({
+    id: `ar-snap-${Date.now()}-${idx}`,
+    ballType: d.ballType,
+    u: d.u,
+    v: d.v,
+  }));
+
+  let warpedPhotoUrl = '';
+  if (typeof document !== 'undefined') {
+    const c = document.createElement('canvas');
+    c.width = WARP_WIDTH;
+    c.height = WARP_HEIGHT;
+    const ctx = c.getContext('2d');
+    if (ctx) {
+      const imgData = new ImageData(new Uint8ClampedArray(warped), WARP_WIDTH, WARP_HEIGHT);
+      ctx.putImageData(imgData, 0, 0);
+      warpedPhotoUrl = c.toDataURL('image/jpeg', 0.88);
+    }
+  }
+
+  return { balls, warpedPhotoUrl, detectedClothColor };
 }
 
 // ---------- Realistic 3D Oblique Live AR Simulator (for Desktop & Off-Table Practice!) ----------

@@ -635,6 +635,209 @@ export function computeWebXrTableFrame(
 }
 
 /**
+ * Zero-toggle automatic 2-corner WebXR table anchor:
+ * Infers whether the user pinned a Short Rail (< 1.56m) or Long Rail (>= 1.56m) directly from
+ * ARCore's physical meter distance, auto-selects the matching standard table size if desired,
+ * and auto-orients the table interior toward a hint point (e.g. felt center or camera).
+ */
+export function computeWebXrTableFrameAuto(
+  p0: Vec3,
+  p1: Vec3,
+  preferredTableSizeId: TableSizeId,
+  options: {
+    flipSide?: boolean;
+    interiorHintWorld?: Vec3 | null;
+    autoMatchTableSize?: boolean;
+  } = {}
+): (WebXrTableFrame & { inferredRailMode: WebXrRailAnchorMode }) | null {
+  const measuredM = Math.hypot(p1.x - p0.x, p1.z - p0.z);
+  if (measuredM < 0.35) return null;
+
+  const inferredRailMode: WebXrRailAnchorMode = measuredM < 1.56 ? 'short-rail' : 'long-rail';
+
+  // Optionally snap table size to whichever regulation pool table fits ARCore's measurement best
+  let chosenSize: TableSizeId = preferredTableSizeId;
+  if (options.autoMatchTableSize !== false && preferredTableSizeId !== '12ft-snooker') {
+    const poolSizes: TableSizeId[] = ['7ft', '8ft', '9ft'];
+    let bestDiff = Infinity;
+    for (const id of poolSizes) {
+      const s = TABLE_SIZES[id];
+      const expected = inferredRailMode === 'long-rail' ? s.bedWidthM : s.bedHeightM;
+      const diff = Math.abs(measuredM - expected);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        chosenSize = id;
+      }
+    }
+  }
+
+  let autoFlip = options.flipSide ?? false;
+  if (options.interiorHintWorld && options.flipSide === undefined) {
+    const dx = p1.x - p0.x;
+    const dz = p1.z - p0.z;
+    const perpX = -dz / measuredM;
+    const perpZ = dx / measuredM;
+    const midX = (p0.x + p1.x) * 0.5;
+    const midZ = (p0.z + p1.z) * 0.5;
+    const toHintX = options.interiorHintWorld.x - midX;
+    const toHintZ = options.interiorHintWorld.z - midZ;
+    // Flip perpendicular so the table extends TOWARD the interior hint!
+    if (toHintX * perpX + toHintZ * perpZ < 0) {
+      autoFlip = true;
+    }
+  }
+
+  const base = computeWebXrTableFrame(p0, p1, inferredRailMode, chosenSize, autoFlip);
+  if (!base) return null;
+  return { ...base, inferredRailMode };
+}
+
+/**
+ * Build a full 6-DoF WebXR table frame directly from 4 auto-detected felt corners
+ * unprojected onto ARCore's horizontal table plane Y = planeY!
+ */
+export function computeWebXrTableFrameFrom4WorldCorners(
+  worldCorners: readonly [Vec3, Vec3, Vec3, Vec3],
+  preferredTableSizeId: TableSizeId
+): WebXrTableFrame | null {
+  const [c0, c1, c2, c3] = worldCorners;
+  const e01 = Math.hypot(c1.x - c0.x, c1.z - c0.z);
+  const e12 = Math.hypot(c2.x - c1.x, c2.z - c1.z);
+  const e23 = Math.hypot(c3.x - c2.x, c3.z - c2.z);
+  const e30 = Math.hypot(c0.x - c3.x, c0.z - c3.z);
+
+  const avgA = (e01 + e23) * 0.5;
+  const avgB = (e12 + e30) * 0.5;
+  if (avgA < 0.5 || avgB < 0.5) return null;
+
+  // Pool table aspect ratio is 2:1 (allow generous 1.45 .. 2.65 for oblique noise)
+  const longLen = Math.max(avgA, avgB);
+  const shortLen = Math.min(avgA, avgB);
+  const ratio = longLen / shortLen;
+  if (ratio < 1.35 || ratio > 2.75) return null;
+
+  // Determine which pair is the long rail (+u) vs short rail (+v)
+  const aIsLong = avgA >= avgB;
+  const uRaw = aIsLong
+    ? { x: (c1.x - c0.x + (c2.x - c3.x)) * 0.5, y: 0, z: (c1.z - c0.z + (c2.z - c3.z)) * 0.5 }
+    : { x: (c3.x - c0.x + (c2.x - c1.x)) * 0.5, y: 0, z: (c3.z - c0.z + (c2.z - c1.z)) * 0.5 };
+  const vRaw = aIsLong
+    ? { x: (c3.x - c0.x + (c2.x - c1.x)) * 0.5, y: 0, z: (c3.z - c0.z + (c2.z - c1.z)) * 0.5 }
+    : { x: (c1.x - c0.x + (c2.x - c3.x)) * 0.5, y: 0, z: (c1.z - c0.z + (c2.z - c3.z)) * 0.5 };
+
+  const uLen = Math.hypot(uRaw.x, uRaw.z) || 1;
+  const uAxis: Vec3 = { x: uRaw.x / uLen, y: 0, z: uRaw.z / uLen };
+  // Enforce exact horizontal orthogonality for vAxis while preserving its handedness
+  let vAxis: Vec3 = { x: -uAxis.z, y: 0, z: uAxis.x };
+  if (vAxis.x * vRaw.x + vAxis.z * vRaw.z < 0) {
+    vAxis = { x: -vAxis.x, y: 0, z: -vAxis.z };
+  }
+
+  // Pick closest regulation table size from measured long rail
+  let bestSize: TableSizeId = preferredTableSizeId;
+  const candidates: TableSizeId[] =
+    preferredTableSizeId === '12ft-snooker' ? ['12ft-snooker'] : ['7ft', '8ft', '9ft'];
+  let bestDiff = Infinity;
+  for (const id of candidates) {
+    const diff = Math.abs(longLen - TABLE_SIZES[id].bedWidthM);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      bestSize = id;
+    }
+  }
+
+  const spec = TABLE_SIZES[bestSize];
+  // Re-center origin cleanly on the quad's exact centroid so any tiny edge asymmetry is balanced!
+  const cx = (c0.x + c1.x + c2.x + c3.x) * 0.25;
+  const cy = (c0.y + c1.y + c2.y + c3.y) * 0.25;
+  const cz = (c0.z + c1.z + c2.z + c3.z) * 0.25;
+  const balancedOrigin: Vec3 = {
+    x: cx - uAxis.x * (spec.bedWidthM * 0.5) - vAxis.x * (spec.bedHeightM * 0.5),
+    y: cy,
+    z: cz - uAxis.z * (spec.bedWidthM * 0.5) - vAxis.z * (spec.bedHeightM * 0.5),
+  };
+
+  const scaleMatchPct = Math.max(
+    0,
+    Math.round((1 - Math.abs(1 - longLen / spec.bedWidthM)) * 100)
+  );
+
+  return {
+    origin: balancedOrigin,
+    uAxis,
+    vAxis,
+    upAxis: { x: 0, y: 1, z: 0 },
+    bedWidthM: spec.bedWidthM,
+    bedHeightM: spec.bedHeightM,
+    ballRadiusM: spec.ballDiameterM * 0.5,
+    tableSizeId: bestSize,
+    measuredRailM: longLen,
+    expectedRailM: spec.bedWidthM,
+    scaleMatchPct,
+    suggestedTableSizeId: bestSize,
+  };
+}
+
+/**
+ * Exact closed-form WebXR ray-to-horizontal-plane unprojection:
+ * Casts a ray from the WebXR camera through pixel (px, py) (top-left origin!) and intersects
+ * the horizontal world plane y = planeY. Used for both auto-locking tables AND zero-parallax
+ * 3D ball verification at planeY = tableY + ballRadiusM!
+ */
+export function unprojectWebXrPixelToPlane(
+  px: number,
+  py: number,
+  viewportW: number,
+  viewportH: number,
+  viewMatrixColMajor: Float32Array | readonly number[],
+  projMatrixColMajor: Float32Array | readonly number[],
+  planeY: number
+): Vec3 | null {
+  const p0 = projMatrixColMajor[0];
+  const p5 = projMatrixColMajor[5];
+  if (Math.abs(p0) < 1e-6 || Math.abs(p5) < 1e-6) return null;
+
+  const ndcX = (px / viewportW) * 2 - 1;
+  const ndcY = 1 - (py / viewportH) * 2;
+  const xEye = (ndcX + projMatrixColMajor[8]) / p0;
+  const yEye = (ndcY + projMatrixColMajor[9]) / p5;
+  const zEye = -1;
+
+  const m = viewMatrixColMajor;
+  const ox = m[12];
+  const oy = m[13];
+  const oz = m[14];
+
+  const dx = m[0] * xEye + m[4] * yEye + m[8] * zEye;
+  const dy = m[1] * xEye + m[5] * yEye + m[9] * zEye;
+  const dz = m[2] * xEye + m[6] * yEye + m[10] * zEye;
+
+  if (Math.abs(dy) < 1e-6) return null;
+  const s = (planeY - oy) / dy;
+  if (s <= 0.05 || s > 15) return null;
+
+  return {
+    x: ox + s * dx,
+    y: planeY,
+    z: oz + s * dz,
+  };
+}
+
+/**
+ * Convert a 3D WebXR world-space point back into normalized table felt coordinates (u, v).
+ */
+export function webXrWorldToTable(frame: WebXrTableFrame, worldPt: Vec3): FeltPoint {
+  const rx = worldPt.x - frame.origin.x;
+  const rz = worldPt.z - frame.origin.z;
+  const X = rx * frame.uAxis.x + rz * frame.uAxis.z;
+  const Y = rx * frame.vAxis.x + rz * frame.vAxis.z;
+  return {
+    u: X / frame.bedWidthM,
+    v: Y / frame.bedHeightM,
+  };
+}
+
+/**
  * Convert normalized table coordinates (u, v, zMetersUp) into WebXR 3D world space (Y-up meters).
  */
 export function tableToWebXrWorld(
@@ -742,16 +945,22 @@ export function isValidTrackingQuad(corners: QuadCorners, w: number, h: number):
 
 /**
  * Smoothly blend two corner quads using EMA factor alpha in (0, 1],
- * while rejecting sudden wild jumps (> maxJumpFrac * imageDiag) caused by occlusion.
+ * while rejecting single-frame occlusion glitches — AND never permanently freezing when
+ * the user genuinely moves or rotates the camera (`consecutiveJumps >= 2` snaps smoothly!).
  */
 export function smoothTrackingCorners(
   prev: QuadCorners,
   next: QuadCorners,
   imgW: number,
   imgH: number,
-  alpha: number = 0.28,
-  maxJumpFrac: number = 0.08
-): { corners: QuadCorners; jumped: boolean } {
+  alpha: number = 0.34,
+  maxJumpFrac: number = 0.22,
+  consecutiveJumps: number = 0
+): { corners: QuadCorners; jumped: boolean; relocked: boolean } {
+  if (!isValidTrackingQuad(next, imgW, imgH)) {
+    return { corners: prev, jumped: true, relocked: false };
+  }
+
   const diag = Math.hypot(imgW, imgH);
   const maxJumpPx = diag * maxJumpFrac;
   let maxDelta = 0;
@@ -760,17 +969,23 @@ export function smoothTrackingCorners(
     if (d > maxDelta) maxDelta = d;
   }
 
-  if (maxDelta > maxJumpPx || !isValidTrackingQuad(next, imgW, imgH)) {
-    return { corners: prev, jumped: true };
+  if (maxDelta > maxJumpPx) {
+    // Allow 1 transient jump frame for occlusion rejection, then immediately follow real camera motion!
+    if (consecutiveJumps >= 1) {
+      return { corners: next, jumped: false, relocked: true };
+    }
+    return { corners: prev, jumped: true, relocked: false };
   }
 
+  // Adaptive blend: move faster when panning quickly, ultra-steady when holding still
+  const adaptiveAlpha = Math.min(0.68, Math.max(alpha, maxDelta / (diag * 0.14)));
   const out: QuadCorners = [
-    { x: prev[0].x + (next[0].x - prev[0].x) * alpha, y: prev[0].y + (next[0].y - prev[0].y) * alpha },
-    { x: prev[1].x + (next[1].x - prev[1].x) * alpha, y: prev[1].y + (next[1].y - prev[1].y) * alpha },
-    { x: prev[2].x + (next[2].x - prev[2].x) * alpha, y: prev[2].y + (next[2].y - prev[2].y) * alpha },
-    { x: prev[3].x + (next[3].x - prev[3].x) * alpha, y: prev[3].y + (next[3].y - prev[3].y) * alpha },
+    { x: prev[0].x + (next[0].x - prev[0].x) * adaptiveAlpha, y: prev[0].y + (next[0].y - prev[0].y) * adaptiveAlpha },
+    { x: prev[1].x + (next[1].x - prev[1].x) * adaptiveAlpha, y: prev[1].y + (next[1].y - prev[1].y) * adaptiveAlpha },
+    { x: prev[2].x + (next[2].x - prev[2].x) * adaptiveAlpha, y: prev[2].y + (next[2].y - prev[2].y) * adaptiveAlpha },
+    { x: prev[3].x + (next[3].x - prev[3].x) * adaptiveAlpha, y: prev[3].y + (next[3].y - prev[3].y) * adaptiveAlpha },
   ];
-  return { corners: out, jumped: false };
+  return { corners: out, jumped: false, relocked: false };
 }
 
 /** Map a point on a rectified overhead canvas back to the skewed source image via homography */
