@@ -1,0 +1,243 @@
+import { useRef, useState } from 'react';
+import { Trash2 } from 'lucide-react';
+import type { BallStyleId, BallType } from '@/types/tangent';
+import Ball from './Ball';
+
+const ALL_BALLS: BallType[] = [
+  'cue', '1', '2', '3', '4', '5', '6', '7',
+  '8', '9', '10', '11', '12', '13', '14', '15',
+];
+
+interface RackDragState {
+  ballType: BallType;
+  pointerId: number;
+  startX: number;
+  startY: number;
+  clientX: number;
+  clientY: number;
+  isLifted: boolean;
+  isTouch: boolean;
+  abortedToScroll: boolean;
+}
+
+interface BallRackProps {
+  activeBallTypes: readonly BallType[];
+  ballStyleId: BallStyleId;
+  isDraggingTableBall: boolean;
+  isOverRemoveZone: boolean;
+  removeZoneRef: React.RefObject<HTMLDivElement>;
+  onToggleBall: (ballType: BallType) => void;
+  onDropFromRack: (ballType: BallType, clientX: number, clientY: number) => void;
+}
+
+export default function BallRack({
+  activeBallTypes,
+  ballStyleId,
+  isDraggingTableBall,
+  isOverRemoveZone,
+  removeZoneRef,
+  onToggleBall,
+  onDropFromRack,
+}: BallRackProps) {
+  const activeSet = new Set(activeBallTypes);
+  const dragRef = useRef<RackDragState | null>(null);
+  const [liftedBall, setLiftedBall] = useState<{
+    ballType: BallType;
+    x: number;
+    y: number;
+  } | null>(null);
+
+  const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>, ballType: BallType) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
+    const isTouch = e.pointerType === 'touch';
+    dragRef.current = {
+      ballType,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      clientX: e.clientX,
+      clientY: e.clientY,
+      isLifted: false,
+      isTouch,
+      abortedToScroll: false,
+    };
+
+    if (!isTouch) {
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId || drag.abortedToScroll) return;
+
+    const dx = e.clientX - drag.startX;
+    const dy = e.clientY - drag.startY;
+    drag.clientX = e.clientX;
+    drag.clientY = e.clientY;
+
+    if (!drag.isLifted) {
+      if (drag.isTouch) {
+        if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
+          drag.abortedToScroll = true;
+          return;
+        }
+        if (dy < -14 && Math.abs(dy) > Math.abs(dx)) {
+          drag.isLifted = true;
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+          setLiftedBall({ ballType: drag.ballType, x: e.clientX, y: e.clientY });
+        }
+      } else if (Math.hypot(dx, dy) > 6) {
+        drag.isLifted = true;
+        setLiftedBall({ ballType: drag.ballType, x: e.clientX, y: e.clientY });
+      }
+    } else {
+      e.preventDefault();
+      setLiftedBall({ ballType: drag.ballType, x: e.clientX, y: e.clientY });
+    }
+  };
+
+  const handlePointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const drag = dragRef.current;
+    if (!drag || drag.pointerId !== e.pointerId) return;
+
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+
+    const wasLifted = drag.isLifted;
+    const wasScrolled = drag.abortedToScroll;
+    const { ballType, clientX, clientY } = drag;
+
+    dragRef.current = null;
+    setLiftedBall(null);
+
+    if (wasLifted) {
+      onDropFromRack(ballType, clientX, clientY);
+    } else if (!wasScrolled) {
+      onToggleBall(ballType);
+    }
+  };
+
+  const handlePointerCancel = () => {
+    dragRef.current = null;
+    setLiftedBall(null);
+  };
+
+  return (
+    <>
+      {liftedBall && (
+        <div
+          className="fixed pointer-events-none z-[80]"
+          style={{
+            left: liftedBall.x,
+            top: liftedBall.y,
+            transform: 'translate(-50%, -50%) scale(1.18)',
+          }}
+        >
+          <svg width="46" height="46" viewBox="-23 -23 46 46">
+            <Ball
+              ballType={liftedBall.ballType}
+              radius={18}
+              ballStyle={ballStyleId}
+              showShadow={false}
+            />
+          </svg>
+        </div>
+      )}
+
+      <div
+        ref={removeZoneRef}
+        data-testid="ball-rack"
+        className="relative flex-shrink-0 z-30 px-2 sm:px-4 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1"
+      >
+        <div className="mx-auto max-w-3xl relative">
+          {isDraggingTableBall ? (
+            <div
+              data-testid="remove-drop-zone"
+              className={`h-[52px] rounded-2xl border flex items-center justify-center gap-2 text-sm font-medium transition-all duration-150 ${
+                isOverRemoveZone
+                  ? 'bg-rose-500/25 border-rose-400/70 text-rose-100 scale-[1.01] shadow-lg shadow-rose-950/50'
+                  : 'bg-zinc-900/90 border-white/10 text-zinc-400 backdrop-blur-md'
+              }`}
+            >
+              <Trash2 className={`w-4 h-4 ${isOverRemoveZone ? 'text-rose-300' : 'text-zinc-400'}`} />
+              <span>
+                {isOverRemoveZone ? 'Release to return ball to rack' : 'Drag down here to return to rack'}
+              </span>
+            </div>
+          ) : (
+            <div className="relative rounded-2xl bg-zinc-900/90 border border-white/10 backdrop-blur-md shadow-2xl overflow-hidden">
+              <div className="pointer-events-none absolute inset-y-0 left-0 w-4 bg-gradient-to-r from-zinc-900/95 to-transparent z-10 md:hidden" />
+              <div className="pointer-events-none absolute inset-y-0 right-0 w-4 bg-gradient-to-l from-zinc-900/95 to-transparent z-10 md:hidden" />
+
+              <div className="flex items-center md:justify-center gap-0.5 sm:gap-1 px-2 py-1 overflow-x-auto no-scrollbar">
+                {ALL_BALLS.map((ballType) => {
+                  const isOnTable = activeSet.has(ballType);
+                  const label = ballType === 'cue' ? 'Cue ball' : `Ball ${ballType}`;
+
+                  return (
+                    <button
+                      key={ballType}
+                      type="button"
+                      data-testid={`rack-ball-${ballType}`}
+                      aria-label={isOnTable ? `Return ${label} to rack` : `Place ${label} on table`}
+                      title={
+                        isOnTable
+                          ? `${label} is on table — tap to return to rack`
+                          : `Tap or drag up to place ${label}`
+                      }
+                      onPointerDown={(e) => handlePointerDown(e, ballType)}
+                      onPointerMove={handlePointerMove}
+                      onPointerUp={handlePointerUp}
+                      onPointerCancel={handlePointerCancel}
+                      className={`relative flex-shrink-0 w-10 h-10 sm:w-11 sm:h-11 rounded-xl flex items-center justify-center transition-all duration-150 select-none ${
+                        isOnTable
+                          ? 'opacity-35 hover:opacity-75 hover:bg-white/5'
+                          : 'opacity-100 hover:bg-white/10 hover:-translate-y-0.5 active:scale-95'
+                      }`}
+                      style={{ touchAction: 'pan-x' }}
+                    >
+                      <svg
+                        width="34"
+                        height="34"
+                        viewBox="-17 -17 34 34"
+                        className="pointer-events-none"
+                      >
+                        <Ball
+                          ballType={ballType}
+                          radius={14.5}
+                          ballStyle={ballStyleId}
+                          showShadow={false}
+                        />
+                      </svg>
+                      {isOnTable && (
+                        <span
+                          className="absolute bottom-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </>
+  );
+}

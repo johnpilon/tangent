@@ -1,0 +1,587 @@
+import type {
+  Annotation,
+  FeltPoint,
+  TablePoint,
+  TableSizeId,
+} from '@/types/tangent';
+import {
+  computeGhostBallGeometry,
+  getStrokeDashArray,
+  pointsToSmoothSvgPath,
+} from '@/lib/geometry';
+import {
+  feltToTablePx,
+  getBallRadiusPx,
+  TABLE_ARTWORK,
+} from '@/lib/table-spec';
+
+const MARKER_COLORS = [
+  '#f8fafc',
+  '#fbbf24',
+  '#38bdf8',
+  '#34d399',
+  '#fb7185',
+  '#fb923c',
+  '#94a3b8',
+];
+
+function markerIdForColor(color: string): string {
+  return `arrow-${color.replace('#', '')}`;
+}
+
+export interface DraftAnnotationPreview {
+  annotation: Annotation;
+  snapPx?: TablePoint;
+  snapKind?: 'ball' | 'pocket';
+}
+
+interface DiagramLayerProps {
+  annotations: readonly Annotation[];
+  draft?: DraftAnnotationPreview | null;
+  selectedId?: string | null;
+  tableSizeId: TableSizeId;
+  counterRotateDeg: number;
+  interactiveHandles?: boolean;
+  onStartDragCurveControl?: (e: React.PointerEvent<SVGCircleElement>, annotationId: string) => void;
+  onSelectAnnotation?: (id: string) => void;
+}
+
+export function DiagramMarkerDefs() {
+  return (
+    <defs>
+      {MARKER_COLORS.map((color) => (
+        <marker
+          key={color}
+          id={markerIdForColor(color)}
+          viewBox="0 0 12 12"
+          refX="9.2"
+          refY="6"
+          markerWidth="5.4"
+          markerHeight="5.4"
+          orient="auto-start-reverse"
+        >
+          <path d="M 1 1.6 L 10.6 6 L 1 10.4 L 3.2 6 Z" fill={color} />
+        </marker>
+      ))}
+    </defs>
+  );
+}
+
+function renderSingleAnnotation(
+  ann: Annotation,
+  tableSizeId: TableSizeId,
+  counterRotateDeg: number,
+  isSelected: boolean,
+  isDraft: boolean,
+  interactiveHandles: boolean,
+  onStartDragCurveControl?: (e: React.PointerEvent<SVGCircleElement>, id: string) => void,
+  onSelectAnnotation?: (id: string) => void
+) {
+  const ballR = getBallRadiusPx(tableSizeId);
+  const opacity = isDraft ? 0.85 : 1;
+  const selectProps =
+    !isDraft && !ann.locked && onSelectAnnotation
+      ? {
+          onClick: (e: React.MouseEvent) => {
+            e.stopPropagation();
+            onSelectAnnotation(ann.id);
+          },
+        }
+      : {};
+
+  switch (ann.type) {
+    case 'line': {
+      const pts = ann.points.map(feltToTablePx);
+      if (pts.length < 2) return null;
+      const pointsStr = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+      const dash = getStrokeDashArray(ann.strokeStyle, ann.width);
+      const markerEnd = ann.arrowEnd ? `url(#${markerIdForColor(ann.color)})` : undefined;
+
+      return (
+        <g key={ann.id} opacity={opacity} {...selectProps}>
+          {isSelected && (
+            <polyline
+              points={pointsStr}
+              fill="none"
+              stroke="rgba(56, 189, 248, 0.45)"
+              strokeWidth={ann.width + 8}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              data-export-ignore="true"
+            />
+          )}
+          <polyline
+            points={pointsStr}
+            fill="none"
+            stroke="rgba(0,0,0,0.45)"
+            strokeWidth={ann.width + 2.4}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeDasharray={dash}
+          />
+          <polyline
+            points={pointsStr}
+            fill="none"
+            stroke={ann.color}
+            strokeWidth={ann.width}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeDasharray={dash}
+            markerEnd={markerEnd}
+          />
+          {/* Subtle bounce dots on intermediate vertices for multi-rail paths */}
+          {pts.slice(1, -1).map((pt, idx) => (
+            <circle
+              key={idx}
+              cx={pt.x}
+              cy={pt.y}
+              r={ann.width * 1.45}
+              fill={ann.color}
+              stroke="#090b0f"
+              strokeWidth={1.6}
+            />
+          ))}
+        </g>
+      );
+    }
+
+    case 'curve': {
+      const s = feltToTablePx(ann.start);
+      const c = feltToTablePx(ann.control);
+      const e = feltToTablePx(ann.end);
+      const d = `M ${s.x.toFixed(1)} ${s.y.toFixed(1)} Q ${c.x.toFixed(1)} ${c.y.toFixed(1)} ${e.x.toFixed(1)} ${e.y.toFixed(1)}`;
+      const dash = getStrokeDashArray(ann.strokeStyle, ann.width);
+      const markerEnd = ann.arrowEnd ? `url(#${markerIdForColor(ann.color)})` : undefined;
+
+      return (
+        <g key={ann.id} opacity={opacity} {...selectProps}>
+          {isSelected && (
+            <path
+              d={d}
+              fill="none"
+              stroke="rgba(56, 189, 248, 0.45)"
+              strokeWidth={ann.width + 8}
+              strokeLinecap="round"
+              data-export-ignore="true"
+            />
+          )}
+          <path
+            d={d}
+            fill="none"
+            stroke="rgba(0,0,0,0.45)"
+            strokeWidth={ann.width + 2.4}
+            strokeLinecap="round"
+            strokeDasharray={dash}
+          />
+          <path
+            d={d}
+            fill="none"
+            stroke={ann.color}
+            strokeWidth={ann.width}
+            strokeLinecap="round"
+            strokeDasharray={dash}
+            markerEnd={markerEnd}
+          />
+          {isSelected && interactiveHandles && !ann.locked && !isDraft && (
+            <g data-export-ignore="true">
+              <line
+                x1={s.x}
+                y1={s.y}
+                x2={c.x}
+                y2={c.y}
+                stroke="rgba(255,255,255,0.35)"
+                strokeWidth={1.5}
+                strokeDasharray="4 4"
+              />
+              <line
+                x1={e.x}
+                y1={e.y}
+                x2={c.x}
+                y2={c.y}
+                stroke="rgba(255,255,255,0.35)"
+                strokeWidth={1.5}
+                strokeDasharray="4 4"
+              />
+              <circle
+                cx={c.x}
+                cy={c.y}
+                r={13}
+                fill="#38bdf8"
+                stroke="#090b0f"
+                strokeWidth={2.5}
+                style={{ cursor: 'grab', pointerEvents: 'all' }}
+                onPointerDown={(ev) => onStartDragCurveControl?.(ev, ann.id)}
+              />
+            </g>
+          )}
+        </g>
+      );
+    }
+
+    case 'zone': {
+      const center = feltToTablePx(ann.center);
+      const rx = Math.max(14, ann.rx * TABLE_ARTWORK.felt.width);
+      const ry = Math.max(14, ann.ry * TABLE_ARTWORK.felt.height);
+      const fill =
+        ann.variant === 'danger'
+          ? 'rgba(251, 113, 133, 0.22)'
+          : ann.variant === 'target'
+            ? 'rgba(52, 211, 153, 0.22)'
+            : 'rgba(248, 250, 252, 0.16)';
+      const stroke =
+        ann.variant === 'danger'
+          ? '#fb7185'
+          : ann.variant === 'target'
+            ? '#34d399'
+            : ann.color;
+
+      return (
+        <g key={ann.id} opacity={opacity} {...selectProps}>
+          <ellipse
+            cx={center.x}
+            cy={center.y}
+            rx={rx}
+            ry={ry}
+            fill={fill}
+            stroke={stroke}
+            strokeWidth={isSelected ? 3.8 : 2.6}
+            strokeDasharray="8 6"
+          />
+          <circle cx={center.x} cy={center.y} r={3.5} fill={stroke} opacity={0.8} />
+          {ann.label && (
+            <g transform={`translate(${center.x}, ${center.y + ry + 18}) rotate(${counterRotateDeg})`}>
+              <rect
+                x={-(ann.label.length * 4.5 + 12)}
+                y={-12}
+                width={ann.label.length * 9 + 24}
+                height={24}
+                rx={12}
+                fill="rgba(9, 11, 15, 0.84)"
+                stroke={stroke}
+                strokeWidth={1.3}
+              />
+              <text
+                x="0"
+                y="0.5"
+                textAnchor="middle"
+                dominantBaseline="central"
+                fontSize={12}
+                fontWeight="700"
+                letterSpacing="0.06em"
+                fill={stroke}
+                fontFamily="Inter, -apple-system, sans-serif"
+              >
+                {ann.label}
+              </text>
+            </g>
+          )}
+        </g>
+      );
+    }
+
+    case 'ghost': {
+      const g = computeGhostBallGeometry(ann.objectPos, ann.targetPos, tableSizeId, ann.cuePos);
+      const objColor = ann.color || '#fbbf24';
+      const tangentColor = '#34d399';
+      const aimColor = '#38bdf8';
+
+      return (
+        <g key={ann.id} opacity={opacity} {...selectProps}>
+          {/* Object ball -> Target pocket solid shot line */}
+          <line
+            x1={g.objectPx.x}
+            y1={g.objectPx.y}
+            x2={g.targetPx.x}
+            y2={g.targetPx.y}
+            stroke="rgba(0,0,0,0.45)"
+            strokeWidth={5.5}
+            strokeLinecap="round"
+          />
+          <line
+            x1={g.objectPx.x}
+            y1={g.objectPx.y}
+            x2={g.targetPx.x}
+            y2={g.targetPx.y}
+            stroke={objColor}
+            strokeWidth={3.4}
+            strokeLinecap="round"
+            markerEnd={`url(#${markerIdForColor(objColor)})`}
+          />
+
+          {/* Cue ball -> Ghost ball dashed aim line */}
+          {g.cuePx && (
+            <line
+              x1={g.cuePx.x}
+              y1={g.cuePx.y}
+              x2={g.ghostPx.x}
+              y2={g.ghostPx.y}
+              stroke={g.isBackCut ? '#fb7185' : aimColor}
+              strokeWidth={2.6}
+              strokeDasharray="8 6"
+              strokeLinecap="round"
+            />
+          )}
+
+          {/* Signature 90-degree Tangent Line */}
+          {ann.showTangent && !g.isBackCut && (
+            <>
+              <line
+                x1={g.tangentA.x}
+                y1={g.tangentA.y}
+                x2={g.tangentB.x}
+                y2={g.tangentB.y}
+                stroke="rgba(0,0,0,0.4)"
+                strokeWidth={4.8}
+                strokeDasharray="9 6"
+                strokeLinecap="round"
+              />
+              <line
+                x1={g.tangentA.x}
+                y1={g.tangentA.y}
+                x2={g.tangentB.x}
+                y2={g.tangentB.y}
+                stroke={tangentColor}
+                strokeWidth={2.8}
+                strokeDasharray="9 6"
+                strokeLinecap="round"
+                markerEnd={`url(#${markerIdForColor(tangentColor)})`}
+              />
+            </>
+          )}
+
+          {/* Dotted translucent Ghost Ball */}
+          <circle
+            cx={g.ghostPx.x}
+            cy={g.ghostPx.y}
+            r={ballR}
+            fill="rgba(255, 255, 255, 0.16)"
+            stroke={isSelected ? '#38bdf8' : 'rgba(255, 255, 255, 0.92)'}
+            strokeWidth={isSelected ? 3 : 2.1}
+            strokeDasharray="5 4"
+          />
+          <circle cx={g.ghostPx.x} cy={g.ghostPx.y} r={3} fill="#ffffff" />
+
+          {/* Exact Contact Point highlight */}
+          <circle
+            cx={g.contactPx.x}
+            cy={g.contactPx.y}
+            r={4.2}
+            fill="#fb7185"
+            stroke="#ffffff"
+            strokeWidth={1.5}
+          />
+
+          {/* Cut angle badge */}
+          {g.cutAngleDeg !== null && (
+            <g
+              transform={`translate(${g.ghostPx.x}, ${g.ghostPx.y - ballR - 18}) rotate(${counterRotateDeg})`}
+            >
+              <rect
+                x={g.isBackCut ? -44 : -26}
+                y={-12}
+                width={g.isBackCut ? 88 : 52}
+                height={24}
+                rx={12}
+                fill="rgba(9, 11, 15, 0.88)"
+                stroke={g.isBackCut ? '#fb7185' : '#38bdf8'}
+                strokeWidth={1.4}
+              />
+              <text
+                x="0"
+                y="0.5"
+                textAnchor="middle"
+                dominantBaseline="central"
+                fontSize={12.5}
+                fontWeight="800"
+                fill={g.isBackCut ? '#fda4af' : '#e0f2fe'}
+                fontFamily="Inter, -apple-system, sans-serif"
+              >
+                {g.isBackCut ? 'BACK CUT' : `${g.cutAngleDeg}°`}
+              </text>
+            </g>
+          )}
+        </g>
+      );
+    }
+
+    case 'freehand': {
+      const pts = ann.points.map(feltToTablePx);
+      if (pts.length < 2) return null;
+      const d = pointsToSmoothSvgPath(pts);
+      const dash = getStrokeDashArray(ann.strokeStyle, ann.width);
+      return (
+        <g key={ann.id} opacity={opacity} {...selectProps}>
+          {isSelected && (
+            <path
+              d={d}
+              fill="none"
+              stroke="rgba(56, 189, 248, 0.45)"
+              strokeWidth={ann.width + 8}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              data-export-ignore="true"
+            />
+          )}
+          <path
+            d={d}
+            fill="none"
+            stroke="rgba(0,0,0,0.4)"
+            strokeWidth={ann.width + 2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeDasharray={dash}
+          />
+          <path
+            d={d}
+            fill="none"
+            stroke={ann.color}
+            strokeWidth={ann.width}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+            strokeDasharray={dash}
+          />
+        </g>
+      );
+    }
+
+    case 'text': {
+      const pos = feltToTablePx(ann.position);
+      const padW = Math.max(36, ann.text.length * 10 + 24);
+      return (
+        <g
+          key={ann.id}
+          opacity={opacity}
+          transform={`translate(${pos.x}, ${pos.y}) rotate(${counterRotateDeg})`}
+          {...selectProps}
+        >
+          <rect
+            x={-padW / 2}
+            y={-15}
+            width={padW}
+            height={30}
+            rx={15}
+            fill="rgba(9, 11, 15, 0.88)"
+            stroke={isSelected ? '#38bdf8' : ann.color}
+            strokeWidth={isSelected ? 2.6 : 1.6}
+          />
+          <text
+            x="0"
+            y="1"
+            textAnchor="middle"
+            dominantBaseline="central"
+            fontSize={15}
+            fontWeight="700"
+            fill={ann.color}
+            fontFamily="Inter, -apple-system, sans-serif"
+          >
+            {ann.text}
+          </text>
+        </g>
+      );
+    }
+  }
+}
+
+export default function DiagramLayer({
+  annotations,
+  draft,
+  selectedId,
+  tableSizeId,
+  counterRotateDeg,
+  interactiveHandles = true,
+  onStartDragCurveControl,
+  onSelectAnnotation,
+}: DiagramLayerProps) {
+  return (
+    <g>
+      {annotations.map((ann) =>
+        renderSingleAnnotation(
+          ann,
+          tableSizeId,
+          counterRotateDeg,
+          selectedId === ann.id,
+          false,
+          interactiveHandles,
+          onStartDragCurveControl,
+          onSelectAnnotation
+        )
+      )}
+
+      {draft &&
+        renderSingleAnnotation(
+          draft.annotation,
+          tableSizeId,
+          counterRotateDeg,
+          false,
+          true,
+          false
+        )}
+
+      {/* Visual snap target magnet indicator while drawing */}
+      {draft?.snapPx && (
+        <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
+          <circle
+            cx={draft.snapPx.x}
+            cy={draft.snapPx.y}
+            r={draft.snapKind === 'pocket' ? 28 : getBallRadiusPx(tableSizeId) + 7}
+            fill="none"
+            stroke="#34d399"
+            strokeWidth={2.5}
+            strokeDasharray="6 4"
+          />
+        </g>
+      )}
+    </g>
+  );
+}
+
+/** Helper to render an in-progress multi-point cue path preview */
+export function MultiPointCuePreview({
+  points,
+  cursor,
+  color,
+  strokeStyle,
+}: {
+  points: readonly FeltPoint[];
+  cursor: FeltPoint | null;
+  color: string;
+  strokeStyle: 'solid' | 'dashed' | 'dotted';
+}) {
+  if (points.length === 0) return null;
+  const allPts = cursor ? [...points, cursor] : points;
+  const pxPts = allPts.map(feltToTablePx);
+  const pointsStr = pxPts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  const dash = getStrokeDashArray(strokeStyle, 3);
+
+  return (
+    <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
+      {pxPts.length >= 2 && (
+        <polyline
+          points={pointsStr}
+          fill="none"
+          stroke={color}
+          strokeWidth={3}
+          strokeDasharray={dash}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          opacity={0.9}
+          markerEnd={`url(#${markerIdForColor(color)})`}
+        />
+      )}
+      {points.map((pt, i) => {
+        const p = feltToTablePx(pt);
+        return (
+          <circle
+            key={i}
+            cx={p.x}
+            cy={p.y}
+            r={6.5}
+            fill={color}
+            stroke="#090b0f"
+            strokeWidth={2}
+          />
+        );
+      })}
+    </g>
+  );
+}
