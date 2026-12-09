@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Bookmark,
+  Camera,
   ChevronDown,
   Disc,
   Download,
@@ -11,6 +12,7 @@ import {
   Target,
   Trash2,
   Undo2,
+  X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -39,6 +41,7 @@ import {
   sanitizeAllBalls,
 } from '@/lib/ball-placement';
 import { simulateShot } from '@/lib/billiards-physics';
+import { gradeDrillOutcome, type DrillScanGrade } from '@/lib/table-scanner';
 import { TABLE_SIZES } from '@/lib/table-spec';
 import {
   decodeShareHash,
@@ -64,6 +67,7 @@ import SceneStrip from '@/components/SceneStrip';
 import DrillCoachBar from '@/components/DrillCoachBar';
 import ShotLabBar from '@/components/ShotLabBar';
 import StudioDrawer, { type DrawerTab } from '@/components/StudioDrawer';
+import TableScannerModal, { type ScanImportPayload } from '@/components/TableScannerModal';
 
 const MAX_HISTORY = 40;
 
@@ -121,6 +125,14 @@ export default function App() {
   const [spinPadOpen, setSpinPadOpen] = useState(false);
   const [pendingTextPoint, setPendingTextPoint] = useState<FeltPoint | null>(null);
   const [pendingTextValue, setPendingTextValue] = useState('');
+
+  // Camera Table Scanner + Cinematic Real->Virtual Crossfade + Before/After Drill Grade
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [scannerDrillMode, setScannerDrillMode] = useState(false);
+  const [scanOverlayUrl, setScanOverlayUrl] = useState<string | null>(null);
+  const [scanOverlayOpacity, setScanOverlayOpacity] = useState(0);
+  const [scanOverlayAnimated, setScanOverlayAnimated] = useState(false);
+  const [drillScanGrade, setDrillScanGrade] = useState<DrillScanGrade | null>(null);
 
   const [savedDiagrams, setSavedDiagrams] = useState<SavedDiagram[]>(() => loadSavedDiagrams());
   const [toastMsg, setToastMsg] = useState<string | null>(null);
@@ -692,6 +704,8 @@ export default function App() {
   const handleSelectDrill = useCallback(
     (drill: Drill) => {
       pushUndo();
+      setDrillScanGrade(null);
+      setScanOverlayUrl(null);
       loadDrillStep(drill, 0);
     },
     [loadDrillStep, pushUndo]
@@ -701,6 +715,8 @@ export default function App() {
     clearReplay();
     pushUndo();
     setActiveDrill(null);
+    setDrillScanGrade(null);
+    setScanOverlayUrl(null);
     setTitle('Untitled Shot');
     setFrames([createEmptyFrame('Shot 1')]);
     setActiveFrameIndex(0);
@@ -724,6 +740,54 @@ export default function App() {
       });
     },
     [activeDrill]
+  );
+
+  // Import scanned real table photo: populate balls + run smooth Real -> Virtual crossfade!
+  const handleScannerImport = useCallback(
+    ({ balls, warpedPhotoUrl, isDrillAfterShot }: ScanImportPayload) => {
+      clearReplay();
+      pushUndo();
+      const sanitized = sanitizeAllBalls(balls, prefs.tableSizeId);
+
+      // Start with the real flattened table photo at 100%, then smoothly dissolve to virtual cloth!
+      setScanOverlayUrl(warpedPhotoUrl);
+      setScanOverlayAnimated(false);
+      setScanOverlayOpacity(1);
+      requestAnimationFrame(() => {
+        setTimeout(() => {
+          setScanOverlayAnimated(true);
+          setScanOverlayOpacity(0);
+        }, 180);
+      });
+
+      if (isDrillAfterShot && activeDrill) {
+        const step = activeDrill.steps[drillStepIndex] ?? activeDrill.steps[0];
+        const grade = gradeDrillOutcome(sanitized, step, prefs.tableSizeId);
+        setDrillScanGrade(grade);
+        recordDrillAttempt(grade.passed);
+        updateActiveFrame((f) => ({ ...f, balls: sanitized }));
+        notify(`${grade.title}${grade.distanceInches !== null ? ` (${grade.distanceInches}")` : ''}`);
+      } else {
+        setActiveDrill(null);
+        setDrillScanGrade(null);
+        setTitle('Scanned Table');
+        setFrames([{ ...createEmptyFrame('Shot 1'), balls: sanitized }]);
+        setActiveFrameIndex(0);
+        setSelectedAnnotationId(null);
+        setToolMode('move');
+        notify(`Imported ${sanitized.length} balls from table photo`);
+      }
+    },
+    [
+      activeDrill,
+      clearReplay,
+      drillStepIndex,
+      notify,
+      prefs.tableSizeId,
+      pushUndo,
+      recordDrillAttempt,
+      updateActiveFrame,
+    ]
   );
 
   const handleSaveDiagram = useCallback(
@@ -928,6 +992,21 @@ export default function App() {
 
             <button
               type="button"
+              data-testid="scan-table-button"
+              onClick={() => {
+                setScannerDrillMode(false);
+                setScannerOpen(true);
+              }}
+              title="Scan Real Table Photo (Camera → Virtual)"
+              aria-label="Scan table photo"
+              className="h-7 px-2 rounded-lg flex items-center gap-1 text-xs font-medium text-sky-300 hover:text-white hover:bg-sky-500/20 transition-colors"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">Scan</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => openDrawer('drills')}
               title="Drills Library"
               aria-label="Drills Library"
@@ -1051,11 +1130,25 @@ export default function App() {
           stepIndex={drillStepIndex}
           showGuide={showDrillGuide}
           progress={currentDrillProg}
-          onSelectStep={(idx) => loadDrillStep(activeDrill, idx)}
+          scanGrade={drillScanGrade}
+          onSelectStep={(idx) => {
+            setDrillScanGrade(null);
+            setScanOverlayUrl(null);
+            loadDrillStep(activeDrill, idx);
+          }}
           onToggleGuide={() => setShowDrillGuide((v) => !v)}
           onRecordMade={() => recordDrillAttempt(true)}
           onRecordMissed={() => recordDrillAttempt(false)}
-          onResetStepBalls={() => loadDrillStep(activeDrill, drillStepIndex)}
+          onResetStepBalls={() => {
+            setDrillScanGrade(null);
+            setScanOverlayUrl(null);
+            loadDrillStep(activeDrill, drillStepIndex);
+          }}
+          onScanAfterShot={() => {
+            setScannerDrillMode(true);
+            setScannerOpen(true);
+          }}
+          onDismissGrade={() => setDrillScanGrade(null)}
           onExitDrill={handleExitDrill}
         />
       )}
@@ -1086,6 +1179,10 @@ export default function App() {
           liveSimPreview={liveSimPreview}
           replaySimulation={replaySim}
           replayTime={replayTime}
+          scanOverlayUrl={scanOverlayUrl}
+          scanOverlayOpacity={scanOverlayOpacity}
+          scanOverlayAnimated={scanOverlayAnimated}
+          drillScanGrade={drillScanGrade}
           onAimChange={setAimTargetFelt}
           onSelectAnnotation={setSelectedAnnotationId}
           onBallDragStart={handleBallDragStart}
@@ -1133,8 +1230,38 @@ export default function App() {
           </button>
         </div>
 
+        {/* Real ↔ Virtual Photo Crossfade Peek Pill (appears after scanning a real table photo) */}
+        {scanOverlayUrl && (
+          <div className="absolute bottom-2 left-2 sm:left-4 z-20 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-900/92 border border-sky-400/35 backdrop-blur-md shadow-lg">
+            <span className="text-[11px] font-semibold text-sky-200 whitespace-nowrap">
+              Real ↔ Virtual
+            </span>
+            <input
+              type="range"
+              aria-label="Blend scanned real photo with virtual table"
+              min={0}
+              max={1}
+              step={0.02}
+              value={scanOverlayOpacity}
+              onChange={(e) => {
+                setScanOverlayAnimated(false);
+                setScanOverlayOpacity(parseFloat(e.target.value));
+              }}
+              className="w-20 sm:w-24 accent-sky-400 cursor-pointer"
+            />
+            <button
+              type="button"
+              onClick={() => setScanOverlayUrl(null)}
+              aria-label="Hide scanned photo backdrop"
+              className="w-5 h-5 rounded-md hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
         {/* Active Cue-Spin Indicator Pill (in diagram mode when spin enabled & pad closed) */}
-        {activeFrame.cueTip.enabled && !spinPadOpen && !activeDrill && toolMode !== 'shoot' && (
+        {activeFrame.cueTip.enabled && !spinPadOpen && !activeDrill && toolMode !== 'shoot' && !scanOverlayUrl && (
           <button
             type="button"
             onClick={() => setSpinPadOpen(true)}
@@ -1314,6 +1441,18 @@ export default function App() {
         onToggleDiamondGrid={() =>
           setPrefs((p) => ({ ...p, showDiamondGrid: !p.showDiamondGrid }))
         }
+      />
+
+      {/* Camera Photo -> Virtual Table Scanner Modal */}
+      <TableScannerModal
+        open={scannerOpen}
+        tableSizeId={prefs.tableSizeId}
+        ballStyleId={prefs.ballStyleId}
+        activeDrillName={activeDrill?.name ?? null}
+        activeDrillStep={currentDrillStep}
+        isDrillAfterShotMode={scannerDrillMode}
+        onClose={() => setScannerOpen(false)}
+        onImport={handleScannerImport}
       />
 
       {toastMsg && (

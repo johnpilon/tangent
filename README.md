@@ -17,6 +17,11 @@ A mobile-first pool & billiards shot diagrammer, real-physics shot lab, play-by-
   - **Sizes & Games**: *7ft Bar Box, 8ft League, 9ft Pro Pool, 12ft Championship Snooker* (with authentic Baulk line, "D", 6 spots & 22-ball Snooker rack)
   - **Ball Styles**: *Classic Aramith, Pro-Cup TV (measles cue), Diagram Flat*
 - **Curated Coaching Drills**: Geometrically sound drills (*Stop Shot Ladder, Mighty X, Progressive Cut Angles, Wagon Wheel Control, Cross-Side Bank, 3-Ball Corner Run-Out*) with toggleable visual guides, target zones, spin guidance, Make/Miss streak tracking — and you can even test-shoot any drill directly in **Shoot** mode!
+- **Camera Table Scanner & Before/After Drill Grading (`Scan` mode)**:
+  - Snap a phone photo from any angle (or load a gallery image / instant skewed demo table) — exact 3×3 projective homography flattens perspective skew 100% on-device with draggable 4-corner handles and a 2.5× magnifying loupe.
+  - Cloth-agnostic adaptive ball detector identifies cue, 8-ball, solids, stripes, or Snooker balls with 1-tap swap/add correction.
+  - **Cinematic Real ↔ Virtual Crossfade**: Warped real table cloth smoothly dissolves into the virtual Tangent table right underneath the balls, with a live peek slider to compare real vs. virtual anytime.
+  - **Before/After Drill Grading**: Snap an after-shot photo inside any drill to grade your cue-ball landing accuracy in physical **inches & ball-widths** against the target landing zone.
 - **Local-First Saving, Shareable URLs & High-Res PNG Export**.
 
 ## Quick Start

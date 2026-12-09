@@ -20,6 +20,16 @@ import { BUILT_IN_DRILLS } from './drills';
 import { decodeShareHash, encodeShareHash } from './storage';
 import { simulateShot } from './billiards-physics';
 import { generateSnookerRack } from './ball-placement';
+import {
+  applyHomography,
+  computeHomography,
+  detectBallsFromWarpedPixels,
+  gradeDrillOutcome,
+  WARP_HEIGHT,
+  WARP_WIDTH,
+  warpPixelsPerspective,
+  type QuadCorners,
+} from './table-scanner';
 import type { TableSizeId } from '@/types/tangent';
 
 describe('table-spec coordinates', () => {
@@ -274,5 +284,123 @@ describe('3D-spin billiards physics engine', () => {
     const rack = generateSnookerRack();
     expect(rack.length).toBe(22);
     expect(rack.filter((b) => b.ballType === 'red').length).toBe(15);
+  });
+});
+
+describe('table scanner: homography, ball detection & drill grading', () => {
+  it('computes exact 3x3 homography mapping skewed quad corners to top-down rectangle', () => {
+    const skewed: QuadCorners = [
+      { x: 140, y: 120 },
+      { x: 780, y: 100 },
+      { x: 890, y: 520 },
+      { x: 60, y: 540 },
+    ];
+    const rect: QuadCorners = [
+      { x: 0, y: 0 },
+      { x: WARP_WIDTH, y: 0 },
+      { x: WARP_WIDTH, y: WARP_HEIGHT },
+      { x: 0, y: WARP_HEIGHT },
+    ];
+    const H = computeHomography(skewed, rect)!;
+    expect(H).not.toBeNull();
+    skewed.forEach((pt, idx) => {
+      const mapped = applyHomography(H, pt);
+      expect(mapped.x).toBeCloseTo(rect[idx].x, 3);
+      expect(mapped.y).toBeCloseTo(rect[idx].y, 3);
+    });
+  });
+
+  it('detects & classifies cue, yellow solid, red solid, and 8-ball on warped cloth buffer', () => {
+    const W = WARP_WIDTH;
+    const H = WARP_HEIGHT;
+    const buf = new Uint8ClampedArray(W * H * 4);
+    // Fill tournament-blue cloth background
+    for (let i = 0; i < W * H; i++) {
+      buf[i * 4] = 24;
+      buf[i * 4 + 1] = 88;
+      buf[i * 4 + 2] = 148;
+      buf[i * 4 + 3] = 255;
+    }
+
+    const drawBall = (u: number, v: number, r: number, rgb: [number, number, number]) => {
+      const cx = u * W;
+      const cy = v * H;
+      for (let y = Math.floor(cy - r); y <= Math.ceil(cy + r); y++) {
+        for (let x = Math.floor(cx - r); x <= Math.ceil(cx + r); x++) {
+          if (x < 0 || x >= W || y < 0 || y >= H) continue;
+          if ((x - cx) ** 2 + (y - cy) ** 2 <= r * r) {
+            const idx = (y * W + x) * 4;
+            buf[idx] = rgb[0];
+            buf[idx + 1] = rgb[1];
+            buf[idx + 2] = rgb[2];
+          }
+        }
+      }
+    };
+
+    // Paint 4 distinct balls (cue, yellow 1, red 3, black 8)
+    drawBall(0.25, 0.5, 10.5, [248, 245, 236]); // Cue
+    drawBall(0.55, 0.35, 10.5, [245, 198, 10]); // 1 Yellow
+    drawBall(0.7, 0.65, 10.5, [216, 32, 32]); // 3 Red
+    drawBall(0.42, 0.72, 10.5, [18, 18, 22]); // 8 Black
+
+    // Round-trip through perspective warp identity to exercise warpPixelsPerspective
+    const warped = warpPixelsPerspective(
+      buf,
+      W,
+      H,
+      [
+        { x: 0, y: 0 },
+        { x: W - 1, y: 0 },
+        { x: W - 1, y: H - 1 },
+        { x: 0, y: H - 1 },
+      ],
+      W,
+      H
+    )!;
+    expect(warped).not.toBeNull();
+
+    const detected = detectBallsFromWarpedPixels(warped, W, H, '8ft', 0.5);
+    expect(detected.length).toBe(4);
+    const cue = detected.find((b) => b.ballType === 'cue');
+    const eight = detected.find((b) => b.ballType === '8');
+    const yellow = detected.find((b) => b.ballType === '1');
+    const red = detected.find((b) => b.ballType === '3');
+    expect(cue).toBeDefined();
+    expect(eight).toBeDefined();
+    expect(yellow).toBeDefined();
+    expect(red).toBeDefined();
+    expect(Math.hypot(cue!.u - 0.25, cue!.v - 0.5)).toBeLessThan(0.02);
+  });
+
+  it('grades a Before/After drill scan accurately in physical inches & ball-widths', () => {
+    const stopDrillStep = BUILT_IN_DRILLS[0].steps[0]; // Stop Shot Ladder Step 1 (1-ball at ~0.74, 0.26)
+    const targetZone = stopDrillStep.guideAnnotations.find((a) => a.type === 'zone')!;
+    if (targetZone.type !== 'zone') throw new Error('Expected zone');
+
+    // Case 1: 1-ball pocketed & cue ball stopped dead-center inside target zone
+    const perfect = gradeDrillOutcome(
+      [{ id: 'c', ballType: 'cue', u: targetZone.center.u, v: targetZone.center.v }],
+      stopDrillStep,
+      '8ft'
+    );
+    expect(perfect.verdict).toBe('perfect');
+    expect(perfect.passed).toBe(true);
+    expect(perfect.distanceInches).toBe(0);
+
+    // Case 2: 1-ball pocketed but cue ball rolled way off position
+    const offTarget = gradeDrillOutcome(
+      [{ id: 'c', ballType: 'cue', u: 0.2, v: 0.8 }],
+      stopDrillStep,
+      '8ft'
+    );
+    expect(offTarget.verdict).toBe('miss');
+    expect(offTarget.passed).toBe(false);
+    expect(offTarget.distanceInches!).toBeGreaterThan(20);
+
+    // Case 3: Scratched (no cue ball on table)
+    const scratch = gradeDrillOutcome([], stopDrillStep, '8ft');
+    expect(scratch.verdict).toBe('scratch');
+    expect(scratch.passed).toBe(false);
   });
 });

@@ -37,6 +37,7 @@ import {
 } from '@/lib/table-spec';
 import { resolveDraggedBallPx } from '@/lib/ball-placement';
 import { hitTestAnnotation, snapTablePoint } from '@/lib/geometry';
+import type { DrillScanGrade } from '@/lib/table-scanner';
 import Ball from './Ball';
 import DiagramLayer, {
   DiagramMarkerDefs,
@@ -76,6 +77,11 @@ interface TableCanvasProps {
   liveSimPreview: ShotSimulationResult | null;
   replaySimulation: ShotSimulationResult | null;
   replayTime: number;
+  /** Camera scan real-to-virtual crossfade props */
+  scanOverlayUrl?: string | null;
+  scanOverlayOpacity?: number;
+  scanOverlayAnimated?: boolean;
+  drillScanGrade?: DrillScanGrade | null;
   onAimChange: (felt: FeltPoint) => void;
   onSelectAnnotation: (id: string | null) => void;
   onBallDragStart: () => void;
@@ -181,6 +187,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     liveSimPreview,
     replaySimulation,
     replayTime,
+    scanOverlayUrl,
+    scanOverlayOpacity = 0,
+    scanOverlayAnimated = false,
+    drillScanGrade,
     onAimChange,
     onSelectAnnotation,
     onBallDragStart,
@@ -1048,6 +1058,27 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             draggable={false}
           />
 
+          {/* Layer 1.5: Scanned Real Table Photo Crossfade (aligned 1:1 to exact felt rectangle, underneath rails!) */}
+          {scanOverlayUrl && (
+            <img
+              src={scanOverlayUrl}
+              alt=""
+              aria-hidden="true"
+              className="block absolute pointer-events-none select-none"
+              style={{
+                left: `${(TABLE_ARTWORK.felt.left / TABLE_ARTWORK.width) * 100}%`,
+                top: `${(TABLE_ARTWORK.felt.top / TABLE_ARTWORK.height) * 100}%`,
+                width: `${(TABLE_ARTWORK.felt.width / TABLE_ARTWORK.width) * 100}%`,
+                height: `${(TABLE_ARTWORK.felt.height / TABLE_ARTWORK.height) * 100}%`,
+                opacity: scanOverlayOpacity,
+                transition: scanOverlayAnimated
+                  ? 'opacity 1450ms cubic-bezier(0.22, 1, 0.36, 1)'
+                  : 'none',
+              }}
+              draggable={false}
+            />
+          )}
+
           {/* Layer 2: Wood Rails, Castings, Diamonds, Pockets (brand finish applied here!) */}
           <img
             src={brunswickRailsPng}
@@ -1261,6 +1292,62 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               color={drawColor}
               strokeStyle={drawStrokeStyle === 'solid' ? 'dashed' : drawStrokeStyle}
             />
+
+            {/* Before/After Drill Scan Measurement Line (cue ball -> target zone center) */}
+            {drillScanGrade?.cueFelt && drillScanGrade.targetCenter && (
+              <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
+                {(() => {
+                  const a = feltToTablePx(drillScanGrade.cueFelt);
+                  const b = feltToTablePx(drillScanGrade.targetCenter);
+                  const mid = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+                  const color = drillScanGrade.passed ? '#34d399' : '#fbbf24';
+                  const label =
+                    drillScanGrade.distanceInches !== null
+                      ? `${drillScanGrade.distanceInches}" (${drillScanGrade.distanceBallWidths} balls)`
+                      : drillScanGrade.title;
+                  const lblW = Math.max(96, label.length * 9 * visualScale + 22 * visualScale);
+                  const lblH = 26 * visualScale;
+                  return (
+                    <>
+                      <line
+                        x1={a.x}
+                        y1={a.y}
+                        x2={b.x}
+                        y2={b.y}
+                        stroke={color}
+                        strokeWidth={3.2 * (isPortrait ? 1.25 : 1)}
+                        strokeDasharray="7 5"
+                      />
+                      <circle cx={a.x} cy={a.y} r={ballRadiusPx + 8} fill="none" stroke={color} strokeWidth={2.5} />
+                      <g transform={`translate(${mid.x}, ${mid.y - 20 * visualScale}) rotate(${counterRotateDeg})`}>
+                        <rect
+                          x={-lblW / 2}
+                          y={-lblH / 2}
+                          width={lblW}
+                          height={lblH}
+                          rx={lblH / 2}
+                          fill="rgba(9, 11, 15, 0.92)"
+                          stroke={color}
+                          strokeWidth={1.8}
+                        />
+                        <text
+                          x="0"
+                          y="0.5"
+                          textAnchor="middle"
+                          dominantBaseline="central"
+                          fontSize={13 * visualScale}
+                          fontWeight="800"
+                          fill={color}
+                          fontFamily="Inter, -apple-system, sans-serif"
+                        >
+                          {label}
+                        </text>
+                      </g>
+                    </>
+                  );
+                })()}
+              </g>
+            )}
 
             {/* Balls Layer */}
             <g clipPath={`url(#${feltClipId})`}>

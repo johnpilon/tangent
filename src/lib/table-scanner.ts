@@ -1,0 +1,1129 @@
+import type {
+  BallType,
+  DrillStep,
+  FeltPoint,
+  PlacedBall,
+  TableSizeId,
+  ZoneAnnotation,
+} from '@/types/tangent';
+import { TABLE_SIZES } from './table-spec';
+
+export interface ImagePoint {
+  x: number;
+  y: number;
+}
+
+export type QuadCorners = [ImagePoint, ImagePoint, ImagePoint, ImagePoint]; // TL, TR, BR, BL
+export type Matrix3x3 = [
+  number, number, number,
+  number, number, number,
+  number, number, number,
+];
+
+export interface DetectedBall {
+  id: string;
+  ballType: BallType;
+  u: number;
+  v: number;
+  confidence: number;
+  meanRgb: [number, number, number];
+}
+
+export interface DrillScanGrade {
+  verdict: 'perfect' | 'in-zone' | 'close' | 'miss' | 'scratch';
+  title: string;
+  detail: string;
+  distanceInches: number | null;
+  distanceBallWidths: number | null;
+  objectBallPocketed: boolean;
+  cueBallFound: boolean;
+  cueFelt: FeltPoint | null;
+  targetCenter: FeltPoint | null;
+  passed: boolean;
+}
+
+export const WARP_WIDTH = 800;
+export const WARP_HEIGHT = 400;
+
+// ---------- 3x3 Projective Homography Solver (Gaussian Elimination w/ Partial Pivoting) ----------
+
+function solveLinear8(A: number[][], b: number[]): number[] | null {
+  const n = 8;
+  const M = A.map((row, i) => [...row, b[i]]);
+
+  for (let col = 0; col < n; col++) {
+    let pivotRow = col;
+    let maxAbs = Math.abs(M[col][col]);
+    for (let r = col + 1; r < n; r++) {
+      const v = Math.abs(M[r][col]);
+      if (v > maxAbs) {
+        maxAbs = v;
+        pivotRow = r;
+      }
+    }
+    if (maxAbs < 1e-10) return null;
+
+    if (pivotRow !== col) {
+      const tmp = M[col];
+      M[col] = M[pivotRow];
+      M[pivotRow] = tmp;
+    }
+
+    const pivot = M[col][col];
+    for (let c = col; c <= n; c++) M[col][c] /= pivot;
+
+    for (let r = 0; r < n; r++) {
+      if (r === col) continue;
+      const factor = M[r][col];
+      if (Math.abs(factor) < 1e-12) continue;
+      for (let c = col; c <= n; c++) {
+        M[r][c] -= factor * M[col][c];
+      }
+    }
+  }
+
+  return M.map((row) => row[n]);
+}
+
+/**
+ * Compute exact 3x3 homography mapping 4 source points -> 4 destination points.
+ * For image warping, pass src = dstRectCorners and dst = photoQuadCorners to get the inverse map!
+ */
+export function computeHomography(src: QuadCorners, dst: QuadCorners): Matrix3x3 | null {
+  const A: number[][] = [];
+  const b: number[] = [];
+
+  for (let i = 0; i < 4; i++) {
+    const x = src[i].x;
+    const y = src[i].y;
+    const u = dst[i].x;
+    const v = dst[i].y;
+
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]);
+    b.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]);
+    b.push(v);
+  }
+
+  const h = solveLinear8(A, b);
+  if (!h) return null;
+  return [h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7], 1];
+}
+
+export function applyHomography(H: Matrix3x3, pt: ImagePoint): ImagePoint {
+  const w = H[6] * pt.x + H[7] * pt.y + H[8];
+  const invW = Math.abs(w) > 1e-9 ? 1 / w : 1;
+  return {
+    x: (H[0] * pt.x + H[1] * pt.y + H[2]) * invW,
+    y: (H[3] * pt.x + H[4] * pt.y + H[5]) * invW,
+  };
+}
+
+/**
+ * Inverse-warps a skewed pool table photo into an exact top-down orthographic rectangle
+ * using bilinear interpolation (runs directly on RGBA pixel buffers, zero dependencies).
+ */
+export function warpPixelsPerspective(
+  srcPixels: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  photoCorners: QuadCorners,
+  dstW: number = WARP_WIDTH,
+  dstH: number = WARP_HEIGHT
+): Uint8ClampedArray | null {
+  const dstRect: QuadCorners = [
+    { x: 0, y: 0 },
+    { x: dstW - 1, y: 0 },
+    { x: dstW - 1, y: dstH - 1 },
+    { x: 0, y: dstH - 1 },
+  ];
+
+  // Map destination overhead pixel -> source photo pixel
+  const Hinv = computeHomography(dstRect, photoCorners);
+  if (!Hinv) return null;
+
+  const out = new Uint8ClampedArray(dstW * dstH * 4);
+  const h0 = Hinv[0], h1 = Hinv[1], h2 = Hinv[2];
+  const h3 = Hinv[3], h4 = Hinv[4], h5 = Hinv[5];
+  const h6 = Hinv[6], h7 = Hinv[7], h8 = Hinv[8];
+
+  for (let y = 0; y < dstH; y++) {
+    const rowBaseX = h1 * y + h2;
+    const rowBaseY = h4 * y + h5;
+    const rowBaseW = h7 * y + h8;
+
+    for (let x = 0; x < dstW; x++) {
+      const w = h6 * x + rowBaseW;
+      const sx = (h0 * x + rowBaseX) / w;
+      const sy = (h3 * x + rowBaseY) / w;
+
+      const x0 = Math.floor(sx);
+      const y0 = Math.floor(sy);
+      const outIdx = (y * dstW + x) * 4;
+
+      if (x0 < 0 || y0 < 0 || x0 >= srcW - 1 || y0 >= srcH - 1) {
+        const cx = Math.max(0, Math.min(srcW - 1, Math.round(sx)));
+        const cy = Math.max(0, Math.min(srcH - 1, Math.round(sy)));
+        const sIdx = (cy * srcW + cx) * 4;
+        out[outIdx] = srcPixels[sIdx];
+        out[outIdx + 1] = srcPixels[sIdx + 1];
+        out[outIdx + 2] = srcPixels[sIdx + 2];
+        out[outIdx + 3] = 255;
+        continue;
+      }
+
+      const fx = sx - x0;
+      const fy = sy - y0;
+      const fx1 = 1 - fx;
+      const fy1 = 1 - fy;
+
+      const w00 = fx1 * fy1;
+      const w10 = fx * fy1;
+      const w01 = fx1 * fy;
+      const w11 = fx * fy;
+
+      const i00 = (y0 * srcW + x0) * 4;
+      const i10 = i00 + 4;
+      const i01 = i00 + srcW * 4;
+      const i11 = i01 + 4;
+
+      out[outIdx] = Math.round(
+        srcPixels[i00] * w00 + srcPixels[i10] * w10 + srcPixels[i01] * w01 + srcPixels[i11] * w11
+      );
+      out[outIdx + 1] = Math.round(
+        srcPixels[i00 + 1] * w00 +
+          srcPixels[i10 + 1] * w10 +
+          srcPixels[i01 + 1] * w01 +
+          srcPixels[i11 + 1] * w11
+      );
+      out[outIdx + 2] = Math.round(
+        srcPixels[i00 + 2] * w00 +
+          srcPixels[i10 + 2] * w10 +
+          srcPixels[i01 + 2] * w01 +
+          srcPixels[i11 + 2] * w11
+      );
+      out[outIdx + 3] = 255;
+    }
+  }
+
+  return out;
+}
+
+// ---------- Color Helpers (RGB -> HSV & Perceptual Distance) ----------
+
+function rgbToHsv(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const d = max - min;
+  let h = 0;
+  if (d > 1e-5) {
+    if (max === rn) h = ((gn - bn) / d) % 6;
+    else if (max === gn) h = (bn - rn) / d + 2;
+    else h = (rn - gn) / d + 4;
+    h *= 60;
+    if (h < 0) h += 360;
+  }
+  const s = max > 1e-5 ? d / max : 0;
+  return [h, s, max];
+}
+
+function hueDiff(a: number, b: number): number {
+  const d = Math.abs(a - b) % 360;
+  return d > 180 ? 360 - d : d;
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  return sorted[sorted.length >> 1];
+}
+
+/**
+ * Cloth-agnostic automatic 4-corner estimator for a skewed table photo.
+ * Learns the dominant cloth color from the center region, masks cloth pixels,
+ * and finds extreme TL, TR, BR, BL vertices as a smart starting quad for user fine-tuning.
+ */
+export function estimateTableCorners(
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number
+): QuadCorners {
+  const fallback: QuadCorners = [
+    { x: w * 0.16, y: h * 0.2 },
+    { x: w * 0.84, y: h * 0.2 },
+    { x: w * 0.9, y: h * 0.82 },
+    { x: w * 0.1, y: h * 0.82 },
+  ];
+
+  // Sample central 36% of image to learn cloth color robustly
+  const rs: number[] = [];
+  const gs: number[] = [];
+  const bs: number[] = [];
+  const step = Math.max(2, Math.floor(Math.min(w, h) / 90));
+
+  for (let y = Math.floor(h * 0.32); y < Math.floor(h * 0.68); y += step) {
+    for (let x = Math.floor(w * 0.32); x < Math.floor(w * 0.68); x += step) {
+      const i = (y * w + x) * 4;
+      rs.push(pixels[i]);
+      gs.push(pixels[i + 1]);
+      bs.push(pixels[i + 2]);
+    }
+  }
+
+  const clothR = median(rs);
+  const clothG = median(gs);
+  const clothB = median(bs);
+  const [clothH, clothS, clothV] = rgbToHsv(clothR, clothG, clothB);
+
+  // Collect cloth-matching pixels on a coarse grid
+  const clothPts: ImagePoint[] = [];
+  const scanStep = Math.max(2, Math.floor(Math.min(w, h) / 140));
+
+  for (let y = scanStep; y < h - scanStep; y += scanStep) {
+    for (let x = scanStep; x < w - scanStep; x += scanStep) {
+      const i = (y * w + x) * 4;
+      const r = pixels[i];
+      const g = pixels[i + 1];
+      const b = pixels[i + 2];
+      const [ph, ps, pv] = rgbToHsv(r, g, b);
+
+      const isCloth =
+        clothS > 0.16
+          ? hueDiff(ph, clothH) < 28 && Math.abs(ps - clothS) < 0.35 && Math.abs(pv - clothV) < 0.35
+          : Math.hypot(r - clothR, g - clothG, b - clothB) < 42;
+
+      if (isCloth) clothPts.push({ x, y });
+    }
+  }
+
+  if (clothPts.length < 60) return fallback;
+
+  // Reject outliers (5th/95th percentile bounding check via extreme diagonal projections)
+  let tl = clothPts[0];
+  let tr = clothPts[0];
+  let br = clothPts[0];
+  let bl = clothPts[0];
+  let minSum = Infinity;
+  let maxSum = -Infinity;
+  let maxDiff = -Infinity;
+  let minDiff = Infinity;
+
+  for (let i = 0; i < clothPts.length; i++) {
+    const p = clothPts[i];
+    const sum = p.x + p.y;
+    const diff = p.x - p.y;
+    if (sum < minSum) {
+      minSum = sum;
+      tl = p;
+    }
+    if (sum > maxSum) {
+      maxSum = sum;
+      br = p;
+    }
+    if (diff > maxDiff) {
+      maxDiff = diff;
+      tr = p;
+    }
+    if (diff < minDiff) {
+      minDiff = diff;
+      bl = p;
+    }
+  }
+
+  // Sanity check: quad area should be at least 12% of photo area
+  const quadArea =
+    0.5 *
+    Math.abs(
+      tl.x * tr.y + tr.x * br.y + br.x * bl.y + bl.x * tl.y -
+        (tl.y * tr.x + tr.y * br.x + br.y * bl.x + bl.y * tl.x)
+    );
+  if (quadArea < w * h * 0.12) return fallback;
+
+  return [tl, tr, br, bl];
+}
+
+// ---------- Adaptive Ball Detector & Classifier on Warped Overhead Felt ----------
+
+interface ColorPrototype {
+  solid: BallType;
+  stripe?: BallType;
+  h: number;
+  s: number;
+  v: number;
+}
+
+const POOL_COLOR_PROTOS: readonly ColorPrototype[] = [
+  { solid: '1', stripe: '9', h: 48, s: 0.92, v: 0.95 }, // Yellow
+  { solid: '2', stripe: '10', h: 215, s: 0.9, v: 0.68 }, // Royal Blue
+  { solid: '3', stripe: '11', h: 2, s: 0.88, v: 0.84 }, // Red
+  { solid: '4', stripe: '12', h: 278, s: 0.72, v: 0.48 }, // Purple
+  { solid: '5', stripe: '13', h: 20, s: 0.92, v: 0.95 }, // Orange
+  { solid: '6', stripe: '14', h: 146, s: 0.86, v: 0.46 }, // Green
+  { solid: '7', stripe: '15', h: 354, s: 0.8, v: 0.46 }, // Maroon / Burgundy
+];
+
+const SNOOKER_COLOR_PROTOS: ReadonlyArray<{ type: BallType; h: number; s: number; v: number }> = [
+  { type: 'red', h: 2, s: 0.88, v: 0.78 },
+  { type: 'yellow', h: 49, s: 0.92, v: 0.95 },
+  { type: 'green', h: 145, s: 0.85, v: 0.45 },
+  { type: 'brown', h: 24, s: 0.76, v: 0.48 },
+  { type: 'blue', h: 214, s: 0.88, v: 0.7 },
+  { type: 'pink', h: 334, s: 0.54, v: 0.92 },
+];
+
+interface RawCandidate {
+  cx: number;
+  cy: number;
+  area: number;
+  score: number;
+  meanRgb: [number, number, number];
+  whiteRatio: number;
+  darkRatio: number;
+  colorH: number;
+  colorS: number;
+  colorV: number;
+  colorCount: number;
+}
+
+/**
+ * Detect & classify all balls on a perspective-rectified overhead table canvas.
+ * Handles any cloth color, uneven pool-hall overhead lighting, and tight ball clusters.
+ */
+export function detectBallsFromWarpedPixels(
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number,
+  tableSizeId: TableSizeId,
+  sensitivity: number = 0.5 // 0 (strict) .. 1 (sensitive)
+): DetectedBall[] {
+  const spec = TABLE_SIZES[tableSizeId];
+  const expectedR = (spec.ballDiameterM / 2 / spec.bedWidthM) * w;
+  const minR = Math.max(4, expectedR * 0.65);
+  const maxR = expectedR * 1.48;
+  const expectedArea = Math.PI * expectedR * expectedR;
+
+  // 1. Estimate local cloth color in a 4x2 tile grid (adapts to overhead lamp brightness gradients!)
+  const tilesX = 4;
+  const tilesY = 2;
+  const tileCloth: Array<{ r: number; g: number; b: number; h: number; s: number; v: number }> = [];
+
+  for (let ty = 0; ty < tilesY; ty++) {
+    for (let tx = 0; tx < tilesX; tx++) {
+      const x0 = Math.floor((tx / tilesX) * w);
+      const x1 = Math.floor(((tx + 1) / tilesX) * w);
+      const y0 = Math.floor((ty / tilesY) * h);
+      const y1 = Math.floor(((ty + 1) / tilesY) * h);
+      const rs: number[] = [];
+      const gs: number[] = [];
+      const bs: number[] = [];
+      for (let y = y0 + 12; y < y1 - 12; y += 5) {
+        for (let x = x0 + 12; x < x1 - 12; x += 5) {
+          const i = (y * w + x) * 4;
+          rs.push(pixels[i]);
+          gs.push(pixels[i + 1]);
+          bs.push(pixels[i + 2]);
+        }
+      }
+      const mr = median(rs);
+      const mg = median(gs);
+      const mb = median(bs);
+      const [mh, ms, mv] = rgbToHsv(mr, mg, mb);
+      tileCloth.push({ r: mr, g: mg, b: mb, h: mh, s: ms, v: mv });
+    }
+  }
+
+  // 2. Build foreground mask (pixels significantly different from local cloth, excluding pocket cutouts)
+  const pocketCutouts = [
+    { x: 0, y: 0, r: expectedR * 2.1 },
+    { x: w * 0.5, y: 0, r: expectedR * 1.9 },
+    { x: w, y: 0, r: expectedR * 2.1 },
+    { x: 0, y: h, r: expectedR * 2.1 },
+    { x: w * 0.5, y: h, r: expectedR * 1.9 },
+    { x: w, y: h, r: expectedR * 2.1 },
+  ];
+
+  // Lower threshold = more sensitive
+  const rgbThresh = 54 - sensitivity * 24; // 54 (strict) -> 30 (sensitive)
+  const hueThresh = 28 - sensitivity * 10;
+
+  const fg = new Uint8Array(w * h);
+  const borderPad = Math.max(3, Math.floor(expectedR * 0.35));
+
+  for (let y = borderPad; y < h - borderPad; y++) {
+    const ty = Math.min(tilesY - 1, Math.floor((y / h) * tilesY));
+    for (let x = borderPad; x < w - borderPad; x++) {
+      // Skip pocket holes
+      let inPocket = false;
+      for (let p = 0; p < pocketCutouts.length; p++) {
+        const pc = pocketCutouts[p];
+        const dx = x - pc.x;
+        const dy = y - pc.y;
+        if (dx * dx + dy * dy < pc.r * pc.r) {
+          inPocket = true;
+          break;
+        }
+      }
+      if (inPocket) continue;
+
+      const tx = Math.min(tilesX - 1, Math.floor((x / w) * tilesX));
+      const cloth = tileCloth[ty * tilesX + tx];
+      const idx = (y * w + x) * 4;
+      const r = pixels[idx];
+      const g = pixels[idx + 1];
+      const b = pixels[idx + 2];
+
+      const rgbDist = Math.hypot(r - cloth.r, g - cloth.g, b - cloth.b);
+      if (rgbDist < rgbThresh) continue;
+
+      const [ph, ps, pv] = rgbToHsv(r, g, b);
+      // Reject soft cloth shadows (same hue as cloth, just slightly darker)
+      const isClothShadow =
+        cloth.s > 0.18 &&
+        ps > 0.18 &&
+        hueDiff(ph, cloth.h) < hueThresh &&
+        pv < cloth.v &&
+        pv > cloth.v * 0.42;
+
+      if (!isClothShadow) {
+        fg[y * w + x] = 1;
+      }
+    }
+  }
+
+  // 3. Light morphological clean (3x3 erosion + dilation removes 1px specular dust)
+  const clean = new Uint8Array(w * h);
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      if (!fg[idx]) continue;
+      let neighbors = 0;
+      if (fg[idx - 1]) neighbors++;
+      if (fg[idx + 1]) neighbors++;
+      if (fg[idx - w]) neighbors++;
+      if (fg[idx + w]) neighbors++;
+      if (neighbors >= 3) clean[idx] = 1;
+    }
+  }
+
+  // 4. Connected components + multi-ball peak splitting for touching balls
+  const visited = new Uint8Array(w * h);
+  const candidates: RawCandidate[] = [];
+  const queue = new Int32Array(w * h);
+
+  const inspectCircle = (cx: number, cy: number, radius: number, area: number): RawCandidate | null => {
+    const rScan = Math.max(3, Math.floor(radius * 0.84));
+    let sumR = 0, sumG = 0, sumB = 0, total = 0;
+    let whiteCount = 0;
+    let darkCount = 0;
+    let colorSin = 0, colorCos = 0, colorS = 0, colorV = 0, colorCount = 0;
+
+    for (let dy = -rScan; dy <= rScan; dy++) {
+      const py = Math.round(cy + dy);
+      if (py < 0 || py >= h) continue;
+      for (let dx = -rScan; dx <= rScan; dx++) {
+        if (dx * dx + dy * dy > rScan * rScan) continue;
+        const px = Math.round(cx + dx);
+        if (px < 0 || px >= w) continue;
+        const pIdx = (py * w + px) * 4;
+        const r = pixels[pIdx];
+        const g = pixels[pIdx + 1];
+        const b = pixels[pIdx + 2];
+        sumR += r;
+        sumG += g;
+        sumB += b;
+        total++;
+
+        const [ph, ps, pv] = rgbToHsv(r, g, b);
+        if (pv > 0.72 && ps < 0.24) {
+          whiteCount++;
+        } else if (pv < 0.23 && ps < 0.45) {
+          darkCount++;
+        } else if (ps >= 0.24 && pv >= 0.22) {
+          const rad = (ph * Math.PI) / 180;
+          colorCos += Math.cos(rad);
+          colorSin += Math.sin(rad);
+          colorS += ps;
+          colorV += pv;
+          colorCount++;
+        }
+      }
+    }
+
+    if (total < 12) return null;
+    let colorH = (Math.atan2(colorSin, colorCos) * 180) / Math.PI;
+    if (colorH < 0) colorH += 360;
+
+    return {
+      cx,
+      cy,
+      area,
+      score: Math.min(1, area / expectedArea),
+      meanRgb: [Math.round(sumR / total), Math.round(sumG / total), Math.round(sumB / total)],
+      whiteRatio: whiteCount / total,
+      darkRatio: darkCount / total,
+      colorH,
+      colorS: colorCount > 0 ? colorS / colorCount : 0,
+      colorV: colorCount > 0 ? colorV / colorCount : 0,
+      colorCount,
+    };
+  };
+
+  for (let y = borderPad; y < h - borderPad; y++) {
+    for (let x = borderPad; x < w - borderPad; x++) {
+      const startIdx = y * w + x;
+      if (!clean[startIdx] || visited[startIdx]) continue;
+
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = startIdx;
+      visited[startIdx] = 1;
+
+      let sumX = 0, sumY = 0;
+      let minX = x, maxX = x, minY = y, maxY = y;
+      const compPts: number[] = [];
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % w;
+        const cy = (cur - cx) / w;
+        compPts.push(cur);
+        sumX += cx;
+        sumY += cy;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+
+        const n1 = cur - 1;
+        const n2 = cur + 1;
+        const n3 = cur - w;
+        const n4 = cur + w;
+        if (cx > 0 && clean[n1] && !visited[n1]) { visited[n1] = 1; queue[tail++] = n1; }
+        if (cx < w - 1 && clean[n2] && !visited[n2]) { visited[n2] = 1; queue[tail++] = n2; }
+        if (cy > 0 && clean[n3] && !visited[n3]) { visited[n3] = 1; queue[tail++] = n3; }
+        if (cy < h - 1 && clean[n4] && !visited[n4]) { visited[n4] = 1; queue[tail++] = n4; }
+      }
+
+      const area = compPts.length;
+      if (area < expectedArea * 0.32) continue; // Too small (noise/chalk speck)
+      if (area > expectedArea * 18) continue; // Huge artifact (cue stick / player arm)
+
+      const bw = maxX - minX + 1;
+      const bh = maxY - minY + 1;
+      const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
+
+      // Single isolated ball blob
+      if (area <= expectedArea * 1.75 && bw <= maxR * 2.5 && bh <= maxR * 2.5 && aspect < 1.85) {
+        const cx = sumX / area;
+        const cy = sumY / area;
+        const estR = Math.max(minR, Math.min(maxR, Math.sqrt(area / Math.PI)));
+        const cand = inspectCircle(cx, cy, estR, area);
+        if (cand) candidates.push(cand);
+      } else {
+        // Multi-ball touching cluster: greedy circular peak extraction
+        const clusterMask = new Set<number>(compPts);
+        const stepGrid = Math.max(2, Math.floor(expectedR * 0.35));
+        const maxPeaks = Math.min(16, Math.ceil(area / (expectedArea * 0.65)));
+
+        for (let k = 0; k < maxPeaks; k++) {
+          let bestX = -1, bestY = -1, bestFill = 0;
+          const rCheck = Math.floor(expectedR * 0.85);
+
+          for (let py = minY + Math.floor(minR); py <= maxY - Math.floor(minR); py += stepGrid) {
+            for (let px = minX + Math.floor(minR); px <= maxX - Math.floor(minR); px += stepGrid) {
+              if (!clusterMask.has(py * w + px)) continue;
+              let hits = 0;
+              let total = 0;
+              for (let dy = -rCheck; dy <= rCheck; dy += 2) {
+                for (let dx = -rCheck; dx <= rCheck; dx += 2) {
+                  if (dx * dx + dy * dy > rCheck * rCheck) continue;
+                  total++;
+                  if (clusterMask.has((py + dy) * w + (px + dx))) hits++;
+                }
+              }
+              const fill = total > 0 ? hits / total : 0;
+              if (fill > bestFill) {
+                bestFill = fill;
+                bestX = px;
+                bestY = py;
+              }
+            }
+          }
+
+          if (bestFill < 0.55 || bestX < 0) break;
+          const cand = inspectCircle(bestX, bestY, expectedR, expectedArea * bestFill);
+          if (cand) candidates.push(cand);
+
+          // Erase claimed ball footprint from cluster mask
+          const clearR = Math.ceil(expectedR * 1.35);
+          for (let dy = -clearR; dy <= clearR; dy++) {
+            for (let dx = -clearR; dx <= clearR; dx++) {
+              if (dx * dx + dy * dy <= clearR * clearR) {
+                clusterMask.delete((bestY + dy) * w + (bestX + dx));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Non-maximum suppression: ensure no two detected centers are closer than 1.65 * expectedR
+  candidates.sort((a, b) => b.score - a.score);
+  const kept: RawCandidate[] = [];
+  const minSep = expectedR * 1.65;
+  for (const c of candidates) {
+    if (kept.every((k) => Math.hypot(c.cx - k.cx, c.cy - k.cy) >= minSep)) {
+      kept.push(c);
+    }
+  }
+
+  // 5. Classify detected balls cleanly (unique assignment in Pool; multi-red in Snooker)
+  const results: DetectedBall[] = [];
+  const usedPoolTypes = new Set<BallType>();
+
+  // Identify Cue Ball first (highest pure-white coverage with low chroma)
+  let cueIdx = -1;
+  let bestCueScore = 0.56;
+  kept.forEach((c, i) => {
+    const score = c.whiteRatio - c.colorS * 0.45 - c.darkRatio * 0.5;
+    if (score > bestCueScore) {
+      bestCueScore = score;
+      cueIdx = i;
+    }
+  });
+
+  if (cueIdx >= 0) {
+    const c = kept[cueIdx];
+    usedPoolTypes.add('cue');
+    results.push({
+      id: `scan-cue-${Date.now()}`,
+      ballType: 'cue',
+      u: Number((c.cx / w).toFixed(4)),
+      v: Number((c.cy / h).toFixed(4)),
+      confidence: Math.min(0.99, Math.max(0.6, bestCueScore)),
+      meanRgb: c.meanRgb,
+    });
+  }
+
+  kept.forEach((c, i) => {
+    if (i === cueIdx) return;
+    let ballType: BallType;
+    let conf = 0.78;
+
+    if (spec.isSnooker) {
+      if (c.darkRatio > 0.45 && c.colorCount < 18) {
+        ballType = 'black';
+        conf = 0.9;
+      } else {
+        let bestProto = SNOOKER_COLOR_PROTOS[0];
+        let bestDist = Infinity;
+        for (const p of SNOOKER_COLOR_PROTOS) {
+          const d = hueDiff(c.colorH, p.h) * 1.2 + Math.abs(c.colorS - p.s) * 45 + Math.abs(c.colorV - p.v) * 65;
+          if (d < bestDist) {
+            bestDist = d;
+            bestProto = p;
+          }
+        }
+        ballType = bestProto.type;
+        conf = Math.max(0.55, Math.min(0.95, 1 - bestDist / 160));
+      }
+    } else {
+      // Pool ball classification (8-ball, solids 1-7, stripes 9-15)
+      if (c.darkRatio > 0.45 && c.colorCount < 20 && !usedPoolTypes.has('8')) {
+        ballType = '8';
+        conf = 0.92;
+      } else {
+        const isStripe = c.whiteRatio >= 0.34;
+        const ranked = [...POOL_COLOR_PROTOS]
+          .map((p) => ({
+            proto: p,
+            dist:
+              hueDiff(c.colorH, p.h) * 1.3 +
+              Math.abs(c.colorS - p.s) * 40 +
+              Math.abs(c.colorV - p.v) * 55,
+          }))
+          .sort((a, b) => a.dist - b.dist);
+
+        let chosen: BallType | null = null;
+        for (const entry of ranked) {
+          const primary = isStripe && entry.proto.stripe ? entry.proto.stripe : entry.proto.solid;
+          const secondary = isStripe ? entry.proto.solid : entry.proto.stripe;
+          if (!usedPoolTypes.has(primary)) {
+            chosen = primary;
+            conf = Math.max(0.55, Math.min(0.95, 1 - entry.dist / 160));
+            break;
+          }
+          if (secondary && !usedPoolTypes.has(secondary)) {
+            chosen = secondary;
+            conf = Math.max(0.5, Math.min(0.88, 1 - entry.dist / 180));
+            break;
+          }
+        }
+
+        if (!chosen) {
+          const fallbackPool: BallType[] = [
+            '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15',
+          ];
+          chosen = fallbackPool.find((t) => !usedPoolTypes.has(t)) ?? '1';
+          conf = 0.5;
+        }
+        ballType = chosen;
+      }
+      usedPoolTypes.add(ballType);
+    }
+
+    results.push({
+      id: `scan-${ballType}-${i}-${Date.now()}`,
+      ballType,
+      u: Number((c.cx / w).toFixed(4)),
+      v: Number((c.cy / h).toFixed(4)),
+      confidence: Number(conf.toFixed(2)),
+      meanRgb: c.meanRgb,
+    });
+  });
+
+  return results;
+}
+
+// ---------- Before / After Drill Outcome Grader ----------
+
+export function gradeDrillOutcome(
+  scannedBalls: readonly PlacedBall[],
+  step: DrillStep,
+  tableSizeId: TableSizeId
+): DrillScanGrade {
+  const spec = TABLE_SIZES[tableSizeId];
+  const cueBall = scannedBalls.find((b) => b.ballType === 'cue') ?? null;
+
+  // Target object ball(s) from the drill step
+  const stepObjTypes = step.balls.filter((b) => b.ballType !== 'cue').map((b) => b.ballType);
+  const firstTargetType = stepObjTypes[0];
+  const objectBallPocketed = firstTargetType
+    ? !scannedBalls.some((b) => b.ballType === firstTargetType)
+    : true;
+
+  // Find target landing zone & any danger zone in the drill step's guide annotations
+  const targetZone = step.guideAnnotations.find(
+    (a): a is ZoneAnnotation => a.type === 'zone' && a.variant === 'target'
+  );
+  const dangerZone = step.guideAnnotations.find(
+    (a): a is ZoneAnnotation => a.type === 'zone' && a.variant === 'danger'
+  );
+
+  if (!cueBall) {
+    return {
+      verdict: 'scratch',
+      title: 'Scratch Detected',
+      detail: 'No cue ball found on the table after the shot.',
+      distanceInches: null,
+      distanceBallWidths: null,
+      objectBallPocketed,
+      cueBallFound: false,
+      cueFelt: null,
+      targetCenter: targetZone ? targetZone.center : null,
+      passed: false,
+    };
+  }
+
+  const cueFelt: FeltPoint = { u: cueBall.u, v: cueBall.v };
+
+  if (dangerZone) {
+    const dNorm =
+      ((cueBall.u - dangerZone.center.u) / Math.max(0.01, dangerZone.rx)) ** 2 +
+      ((cueBall.v - dangerZone.center.v) / Math.max(0.01, dangerZone.ry)) ** 2;
+    if (dNorm <= 1) {
+      return {
+        verdict: 'miss',
+        title: 'In Danger Zone',
+        detail: `Cue ball finished inside "${dangerZone.label || 'Danger Zone'}".`,
+        distanceInches: null,
+        distanceBallWidths: null,
+        objectBallPocketed,
+        cueBallFound: true,
+        cueFelt,
+        targetCenter: targetZone ? targetZone.center : null,
+        passed: false,
+      };
+    }
+  }
+
+  if (!targetZone) {
+    return {
+      verdict: objectBallPocketed ? 'in-zone' : 'miss',
+      title: objectBallPocketed ? 'Shot Made!' : 'Object Ball Still on Table',
+      detail: objectBallPocketed
+        ? 'Target object ball was pocketed cleanly.'
+        : 'Target object ball was still detected on the felt.',
+      distanceInches: null,
+      distanceBallWidths: null,
+      objectBallPocketed,
+      cueBallFound: true,
+      cueFelt,
+      targetCenter: null,
+      passed: objectBallPocketed,
+    };
+  }
+
+  // Exact physical distance in meters -> inches and ball-widths!
+  const dxM = (cueBall.u - targetZone.center.u) * spec.bedWidthM;
+  const dyM = (cueBall.v - targetZone.center.v) * spec.bedHeightM;
+  const distM = Math.hypot(dxM, dyM);
+  const distInches = Number((distM / 0.0254).toFixed(1));
+  const distBallWidths = Number((distM / spec.ballDiameterM).toFixed(1));
+
+  const rxM = targetZone.rx * spec.bedWidthM;
+  const ryM = targetZone.ry * spec.bedHeightM;
+  const normEllip = (dxM / Math.max(0.01, rxM)) ** 2 + (dyM / Math.max(0.01, ryM)) ** 2;
+
+  if (!objectBallPocketed) {
+    return {
+      verdict: 'miss',
+      title: 'Missed Object Ball',
+      detail: `Cue ball landed ${distInches}" (${distBallWidths} ball widths) from target center, but the ${firstTargetType}-ball stayed on the table.`,
+      distanceInches: distInches,
+      distanceBallWidths: distBallWidths,
+      objectBallPocketed: false,
+      cueBallFound: true,
+      cueFelt,
+      targetCenter: targetZone.center,
+      passed: false,
+    };
+  }
+
+  if (normEllip <= 0.32) {
+    return {
+      verdict: 'perfect',
+      title: 'Bullseye · Perfect Shape!',
+      detail: `Pocketed the ${firstTargetType}-ball and parked the cue ball ${distInches}" (${distBallWidths} balls) from dead center!`,
+      distanceInches: distInches,
+      distanceBallWidths: distBallWidths,
+      objectBallPocketed: true,
+      cueBallFound: true,
+      cueFelt,
+      targetCenter: targetZone.center,
+      passed: true,
+    };
+  }
+
+  if (normEllip <= 1.05) {
+    return {
+      verdict: 'in-zone',
+      title: 'Great Shot · Inside Target Zone',
+      detail: `Pocketed the ${firstTargetType}-ball and landed inside ${targetZone.label || 'the target zone'} (${distInches}" from center).`,
+      distanceInches: distInches,
+      distanceBallWidths: distBallWidths,
+      objectBallPocketed: true,
+      cueBallFound: true,
+      cueFelt,
+      targetCenter: targetZone.center,
+      passed: true,
+    };
+  }
+
+  if (normEllip <= 2.4) {
+    return {
+      verdict: 'close',
+      title: 'Close · Slightly Outside Zone',
+      detail: `Pocketed the ${firstTargetType}-ball, cue ball finished ${distInches}" (${distBallWidths} balls) from target center.`,
+      distanceInches: distInches,
+      distanceBallWidths: distBallWidths,
+      objectBallPocketed: true,
+      cueBallFound: true,
+      cueFelt,
+      targetCenter: targetZone.center,
+      passed: false,
+    };
+  }
+
+  return {
+    verdict: 'miss',
+    title: 'Off Position',
+    detail: `Pocketed the ${firstTargetType}-ball, but cue ball rolled ${distInches}" (${distBallWidths} balls) away from target.`,
+    distanceInches: distInches,
+    distanceBallWidths: distBallWidths,
+    objectBallPocketed: true,
+    cueBallFound: true,
+    cueFelt,
+    targetCenter: targetZone.center,
+    passed: false,
+  };
+}
+
+// ---------- Synthetic Realistic Skewed Demo Table Photo Generator ----------
+
+/**
+ * Generates a realistic skewed perspective photo of a pool table (simulating standing
+ * beside a league table holding your phone at an angle) so users can test the full
+ * homography warp, ball detector, and real-to-virtual crossfade in 1 tap!
+ */
+export function createDemoSkewedTablePhoto(): {
+  dataUrl: string;
+  width: number;
+  height: number;
+  corners: QuadCorners;
+} {
+  const W = 960;
+  const H = 640;
+  const canvas = document.createElement('canvas');
+  canvas.width = W;
+  canvas.height = H;
+  const ctx = canvas.getContext('2d')!;
+
+  // Dim pool hall floor backdrop
+  const bg = ctx.createRadialGradient(W * 0.5, H * 0.35, 80, W * 0.5, H * 0.5, W * 0.72);
+  bg.addColorStop(0, '#2a221d');
+  bg.addColorStop(1, '#110f12');
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  // Realistic oblique perspective quad (phone held at ~38 deg elevation off to the side)
+  const feltQuad: QuadCorners = [
+    { x: 175, y: 158 }, // TL
+    { x: 795, y: 132 }, // TR
+    { x: 888, y: 505 }, // BR
+    { x: 82, y: 525 },  // BL
+  ];
+
+  // Outer wood rails (expanded quad)
+  const expand = (pt: ImagePoint, dx: number, dy: number) => ({ x: pt.x + dx, y: pt.y + dy });
+  const outerQuad: QuadCorners = [
+    expand(feltQuad[0], -36, -30),
+    expand(feltQuad[1], 36, -30),
+    expand(feltQuad[2], 44, 40),
+    expand(feltQuad[3], -44, 40),
+  ];
+
+  // Wood frame
+  ctx.beginPath();
+  ctx.moveTo(outerQuad[0].x, outerQuad[0].y);
+  ctx.lineTo(outerQuad[1].x, outerQuad[1].y);
+  ctx.lineTo(outerQuad[2].x, outerQuad[2].y);
+  ctx.lineTo(outerQuad[3].x, outerQuad[3].y);
+  ctx.closePath();
+  const wood = ctx.createLinearGradient(0, 100, 0, 560);
+  wood.addColorStop(0, '#6a260e');
+  wood.addColorStop(0.5, '#4c1808');
+  wood.addColorStop(1, '#3b1206');
+  ctx.fillStyle = wood;
+  ctx.fill();
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = '#240b03';
+  ctx.stroke();
+
+  // Inner tournament-blue felt with realistic overhead lamp gradient
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(feltQuad[0].x, feltQuad[0].y);
+  ctx.lineTo(feltQuad[1].x, feltQuad[1].y);
+  ctx.lineTo(feltQuad[2].x, feltQuad[2].y);
+  ctx.lineTo(feltQuad[3].x, feltQuad[3].y);
+  ctx.closePath();
+  ctx.clip();
+
+  const clothGrad = ctx.createRadialGradient(W * 0.49, H * 0.46, 40, W * 0.5, H * 0.52, W * 0.52);
+  clothGrad.addColorStop(0, '#2269a8');
+  clothGrad.addColorStop(0.65, '#19558d');
+  clothGrad.addColorStop(1, '#123e6b');
+  ctx.fillStyle = clothGrad;
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle woven felt grain
+  ctx.fillStyle = 'rgba(255,255,255,0.025)';
+  for (let i = 0; i < 600; i++) {
+    ctx.fillRect((i * 173) % W, (i * 97) % H, 2, 1);
+  }
+
+  // Compute forward homography from normalized felt (0..1, 0..1) -> skewed photo coords
+  const unitRect: QuadCorners = [
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 1, y: 1 },
+    { x: 0, y: 1 },
+  ];
+  const Hfwd = computeHomography(unitRect, feltQuad)!;
+
+  // Faint head string
+  const hsTop = applyHomography(Hfwd, { x: 0.25, y: 0 });
+  const hsBot = applyHomography(Hfwd, { x: 0.25, y: 1 });
+  ctx.beginPath();
+  ctx.moveTo(hsTop.x, hsTop.y);
+  ctx.lineTo(hsBot.x, hsBot.y);
+  ctx.strokeStyle = 'rgba(255,255,255,0.18)';
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  // Draw 6 dark pocket cutouts at the corners/sides
+  const pocketNorms: ImagePoint[] = [
+    { x: 0, y: 0 }, { x: 0.5, y: 0 }, { x: 1, y: 0 },
+    { x: 0, y: 1 }, { x: 0.5, y: 1 }, { x: 1, y: 1 },
+  ];
+  for (const pn of pocketNorms) {
+    const pp = applyHomography(Hfwd, pn);
+    ctx.beginPath();
+    ctx.arc(pp.x, pp.y, 17, 0, Math.PI * 2);
+    ctx.fillStyle = '#090a0d';
+    ctx.fill();
+  }
+
+  // Draw 5 realistic pool balls (Cue, 1-Yellow, 3-Red, 8-Black, 10-Blue Stripe) with shadows & highlights
+  const demoBalls: Array<{ u: number; v: number; color: string; stripe?: boolean; isCue?: boolean }> = [
+    { u: 0.26, v: 0.58, color: '#f7f4ec', isCue: true },
+    { u: 0.56, v: 0.34, color: '#f5c400' },
+    { u: 0.72, v: 0.26, color: '#d61f1f' },
+    { u: 0.64, v: 0.72, color: '#16161a' },
+    { u: 0.42, v: 0.24, color: '#0b4fa8', stripe: true },
+  ];
+
+  for (const b of demoBalls) {
+    const p = applyHomography(Hfwd, { x: b.u, y: b.v });
+    // Perspective foreshortening: closer to bottom = slightly larger radius
+    const r = 9.5 + b.v * 3.8;
+
+    // Grounded shadow
+    ctx.beginPath();
+    ctx.ellipse(p.x + 2.5, p.y + 3.5, r * 1.04, r * 0.85, 0, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.42)';
+    ctx.fill();
+
+    // Ball body
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, r, 0, Math.PI * 2);
+    ctx.clip();
+    if (b.stripe) {
+      ctx.fillStyle = '#faf7ef';
+      ctx.fillRect(p.x - r, p.y - r, r * 2, r * 2);
+      ctx.fillStyle = b.color;
+      ctx.fillRect(p.x - r, p.y - r * 0.46, r * 2, r * 0.92);
+    } else {
+      ctx.fillStyle = b.color;
+      ctx.fillRect(p.x - r, p.y - r, r * 2, r * 2);
+    }
+    // White number dot on non-cue balls
+    if (!b.isCue) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, r * 0.36, 0, Math.PI * 2);
+      ctx.fillStyle = '#faf7ef';
+      ctx.fill();
+    }
+    // Specular overhead lamp highlight
+    ctx.beginPath();
+    ctx.arc(p.x - r * 0.3, p.y - r * 0.32, r * 0.22, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+    ctx.fill();
+    ctx.restore();
+  }
+
+  ctx.restore();
+
+  return {
+    dataUrl: canvas.toDataURL('image/jpeg', 0.92),
+    width: W,
+    height: H,
+    corners: feltQuad,
+  };
+}

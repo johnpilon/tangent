@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import {
+  Camera,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -10,6 +11,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { Drill, DrillProgress } from '@/types/tangent';
+import type { DrillScanGrade } from '@/lib/table-scanner';
 import { describeCueTip, SPEED_LABELS } from '@/lib/geometry';
 
 interface DrillCoachBarProps {
@@ -17,11 +19,14 @@ interface DrillCoachBarProps {
   stepIndex: number;
   showGuide: boolean;
   progress: DrillProgress;
+  scanGrade?: DrillScanGrade | null;
   onSelectStep: (index: number) => void;
   onToggleGuide: () => void;
   onRecordMade: () => void;
   onRecordMissed: () => void;
   onResetStepBalls: () => void;
+  onScanAfterShot: () => void;
+  onDismissGrade?: () => void;
   onExitDrill: () => void;
 }
 
@@ -30,11 +35,14 @@ export default function DrillCoachBar({
   stepIndex,
   showGuide,
   progress,
+  scanGrade,
   onSelectStep,
   onToggleGuide,
   onRecordMade,
   onRecordMissed,
   onResetStepBalls,
+  onScanAfterShot,
+  onDismissGrade,
   onExitDrill,
 }: DrillCoachBarProps) {
   const [expanded, setExpanded] = useState(false);
@@ -106,6 +114,16 @@ export default function DrillCoachBar({
 
             <button
               type="button"
+              onClick={onScanAfterShot}
+              title="Scan real table after shot to grade accuracy"
+              className="h-7 px-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-xs font-semibold flex items-center gap-1 transition-colors"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Grade Photo</span>
+            </button>
+
+            <button
+              type="button"
               onClick={onToggleGuide}
               title={showGuide ? 'Hide drill guide overlay' : 'Show drill guide overlay'}
               className={`w-7 h-7 rounded-lg flex items-center justify-center transition-colors ${
@@ -164,6 +182,32 @@ export default function DrillCoachBar({
                 {s.label}
               </button>
             ))}
+          </div>
+        )}
+
+        {/* Before / After Photo Scan Grade Result Banner */}
+        {scanGrade && (
+          <div
+            className={`px-3 py-2 border-t flex items-center justify-between gap-2 text-xs ${
+              scanGrade.passed
+                ? 'bg-emerald-950/60 border-emerald-500/35 text-emerald-100'
+                : 'bg-amber-950/50 border-amber-500/35 text-amber-100'
+            }`}
+          >
+            <div className="min-w-0">
+              <span className="font-bold mr-1.5">{scanGrade.title}:</span>
+              <span className="text-zinc-200">{scanGrade.detail}</span>
+            </div>
+            {onDismissGrade && (
+              <button
+                type="button"
+                onClick={onDismissGrade}
+                aria-label="Dismiss grade"
+                className="w-6 h-6 rounded-md hover:bg-white/10 flex items-center justify-center flex-shrink-0 text-zinc-400 hover:text-white"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
         )}
 

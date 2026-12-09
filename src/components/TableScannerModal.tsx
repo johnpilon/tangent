@@ -1,0 +1,832 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Camera,
+  Check,
+  ChevronLeft,
+  Image as ImageIcon,
+  Plus,
+  RotateCw,
+  Sparkles,
+  Trash2,
+  Wand2,
+  X,
+} from 'lucide-react';
+import type {
+  BallStyleId,
+  BallType,
+  DrillStep,
+  PlacedBall,
+  TableSizeId,
+} from '@/types/tangent';
+import {
+  applyHomography,
+  computeHomography,
+  createDemoSkewedTablePhoto,
+  detectBallsFromWarpedPixels,
+  estimateTableCorners,
+  WARP_HEIGHT,
+  WARP_WIDTH,
+  warpPixelsPerspective,
+  type DetectedBall,
+  type ImagePoint,
+  type QuadCorners,
+} from '@/lib/table-scanner';
+import { TABLE_SIZES } from '@/lib/table-spec';
+import Ball from './Ball';
+
+const POOL_TYPES: BallType[] = [
+  'cue', '1', '2', '3', '4', '5', '6', '7',
+  '8', '9', '10', '11', '12', '13', '14', '15',
+];
+const SNOOKER_TYPES: BallType[] = [
+  'cue', 'red', 'yellow', 'green', 'brown', 'blue', 'pink', 'black',
+];
+
+export interface ScanImportPayload {
+  balls: PlacedBall[];
+  warpedPhotoUrl: string;
+  isDrillAfterShot: boolean;
+}
+
+interface TableScannerModalProps {
+  open: boolean;
+  tableSizeId: TableSizeId;
+  ballStyleId: BallStyleId;
+  activeDrillName?: string | null;
+  activeDrillStep?: DrillStep | null;
+  isDrillAfterShotMode?: boolean;
+  onClose: () => void;
+  onImport: (payload: ScanImportPayload) => void;
+}
+
+type StepPhase = 'capture' | 'align' | 'verify';
+
+const CORNER_LABELS = ['TL', 'TR', 'BR', 'BL'] as const;
+
+export default function TableScannerModal({
+  open,
+  tableSizeId,
+  ballStyleId,
+  activeDrillName,
+  activeDrillStep,
+  isDrillAfterShotMode = false,
+  onClose,
+  onImport,
+}: TableScannerModalProps) {
+  const [phase, setPhase] = useState<StepPhase>('capture');
+  const [photoSrc, setPhotoSrc] = useState<string | null>(null);
+  const [photoSize, setPhotoSize] = useState<{ w: number; h: number }>({ w: 960, h: 640 });
+  const [corners, setCorners] = useState<QuadCorners>([
+    { x: 140, y: 140 },
+    { x: 820, y: 140 },
+    { x: 860, y: 500 },
+    { x: 100, y: 500 },
+  ]);
+  const [activeCornerIdx, setActiveCornerIdx] = useState<number | null>(null);
+
+  const [warpedDataUrl, setWarpedDataUrl] = useState<string | null>(null);
+  const [warpedPixels, setWarpedPixels] = useState<Uint8ClampedArray | null>(null);
+  const [sensitivity, setSensitivity] = useState(0.5);
+  const [detectedBalls, setDetectedBalls] = useState<DetectedBall[]>([]);
+  const [editingBallId, setEditingBallId] = useState<string | null>(null);
+  const [overlayOpacity, setOverlayOpacity] = useState(0.9);
+  const [isProcessing, setIsProcessing] = useState(false);
+
+  const cameraInputRef = useRef<HTMLInputElement>(null);
+  const galleryInputRef = useRef<HTMLInputElement>(null);
+  const alignContainerRef = useRef<HTMLDivElement>(null);
+  const loupeCanvasRef = useRef<HTMLCanvasElement>(null);
+  const sourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  const isSnooker = TABLE_SIZES[tableSizeId].isSnooker;
+  const selectableBallTypes = isSnooker ? SNOOKER_TYPES : POOL_TYPES;
+
+  // Reset modal cleanly when reopened
+  useEffect(() => {
+    if (!open) return;
+    setPhase('capture');
+    setPhotoSrc(null);
+    setWarpedDataUrl(null);
+    setWarpedPixels(null);
+    setDetectedBalls([]);
+    setEditingBallId(null);
+    setActiveCornerIdx(null);
+  }, [open]);
+
+  // Load any photo URL/File onto an offscreen canvas (downscaled cleanly to <= 1200px wide for instant speed)
+  const loadPhotoFromUrl = useCallback(
+    (url: string, presetCorners?: QuadCorners) => {
+      setIsProcessing(true);
+      const img = new Image();
+      img.onload = () => {
+        const maxSide = 1200;
+        const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
+        const w = Math.max(200, Math.round(img.naturalWidth * scale));
+        const h = Math.max(200, Math.round(img.naturalHeight * scale));
+
+        const off = document.createElement('canvas');
+        off.width = w;
+        off.height = h;
+        const ctx = off.getContext('2d')!;
+        ctx.drawImage(img, 0, 0, w, h);
+        sourceCanvasRef.current = off;
+
+        const imgData = ctx.getImageData(0, 0, w, h);
+        const estimated = presetCorners
+          ? (presetCorners.map((p) => ({ x: p.x * scale, y: p.y * scale })) as QuadCorners)
+          : estimateTableCorners(imgData.data, w, h);
+
+        setPhotoSrc(off.toDataURL('image/jpeg', 0.92));
+        setPhotoSize({ w, h });
+        setCorners(estimated);
+        setPhase('align');
+        setIsProcessing(false);
+      };
+      img.onerror = () => {
+        setIsProcessing(false);
+      };
+      img.src = url;
+    },
+    []
+  );
+
+  const handleFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        loadPhotoFromUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+    e.target.value = '';
+  };
+
+  const handleTryDemoPhoto = () => {
+    const demo = createDemoSkewedTablePhoto();
+    loadPhotoFromUrl(demo.dataUrl, demo.corners);
+  };
+
+  // Draw live 2.5x magnifying loupe while dragging a corner handle on mobile!
+  useEffect(() => {
+    if (activeCornerIdx === null || !sourceCanvasRef.current || !loupeCanvasRef.current) return;
+    const pt = corners[activeCornerIdx];
+    const lCanvas = loupeCanvasRef.current;
+    const lCtx = lCanvas.getContext('2d');
+    if (!lCtx) return;
+
+    const size = lCanvas.width;
+    const zoom = 2.6;
+    const cropSize = size / zoom;
+
+    lCtx.fillStyle = '#090b0f';
+    lCtx.fillRect(0, 0, size, size);
+    lCtx.drawImage(
+      sourceCanvasRef.current,
+      pt.x - cropSize / 2,
+      pt.y - cropSize / 2,
+      cropSize,
+      cropSize,
+      0,
+      0,
+      size,
+      size
+    );
+
+    // Crisp crosshair
+    lCtx.strokeStyle = 'rgba(52, 211, 153, 0.95)';
+    lCtx.lineWidth = 1.5;
+    lCtx.beginPath();
+    lCtx.moveTo(size / 2 - 14, size / 2);
+    lCtx.lineTo(size / 2 + 14, size / 2);
+    lCtx.moveTo(size / 2, size / 2 - 14);
+    lCtx.lineTo(size / 2, size / 2 + 14);
+    lCtx.stroke();
+    lCtx.beginPath();
+    lCtx.arc(size / 2, size / 2, 4, 0, Math.PI * 2);
+    lCtx.stroke();
+  }, [activeCornerIdx, corners]);
+
+  const clientToPhotoPt = (clientX: number, clientY: number): ImagePoint | null => {
+    const el = alignContainerRef.current;
+    if (!el) return null;
+    const rect = el.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0) return null;
+    const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+    const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+    return { x: nx * photoSize.w, y: ny * photoSize.h };
+  };
+
+  // Internal warped 8x4 diamond grid lines projected onto the skewed photo quad!
+  const previewGridLines = useMemo(() => {
+    const unitRect: QuadCorners = [
+      { x: 0, y: 0 },
+      { x: 1, y: 0 },
+      { x: 1, y: 1 },
+      { x: 0, y: 1 },
+    ];
+    const H = computeHomography(unitRect, corners);
+    if (!H) return [];
+    const lines: Array<{ a: ImagePoint; b: ImagePoint; strong?: boolean }> = [];
+    for (const d of [0.25, 0.5, 0.75]) {
+      lines.push({
+        a: applyHomography(H, { x: d, y: 0 }),
+        b: applyHomography(H, { x: d, y: 1 }),
+        strong: d === 0.5,
+      });
+    }
+    lines.push({
+      a: applyHomography(H, { x: 0, y: 0.5 }),
+      b: applyHomography(H, { x: 1, y: 0.5 }),
+      strong: true,
+    });
+    return lines;
+  }, [corners]);
+
+  const handleRotateCorners = () => {
+    // Cycle TL -> TR -> BR -> BL so end-rail photos align cleanly with long axis
+    setCorners(([tl, tr, br, bl]) => [bl, tl, tr, br]);
+  };
+
+  const handleResetAutoCorners = () => {
+    const src = sourceCanvasRef.current;
+    if (!src) return;
+    const ctx = src.getContext('2d')!;
+    const data = ctx.getImageData(0, 0, src.width, src.height);
+    setCorners(estimateTableCorners(data.data, src.width, src.height));
+  };
+
+  const handleWarpAndDetect = () => {
+    const src = sourceCanvasRef.current;
+    if (!src) return;
+    setIsProcessing(true);
+
+    requestAnimationFrame(() => {
+      const ctx = src.getContext('2d')!;
+      const srcData = ctx.getImageData(0, 0, src.width, src.height);
+      const warped = warpPixelsPerspective(
+        srcData.data,
+        src.width,
+        src.height,
+        corners,
+        WARP_WIDTH,
+        WARP_HEIGHT
+      );
+      if (!warped) {
+        setIsProcessing(false);
+        return;
+      }
+
+      const wCanvas = document.createElement('canvas');
+      wCanvas.width = WARP_WIDTH;
+      wCanvas.height = WARP_HEIGHT;
+      const wCtx = wCanvas.getContext('2d')!;
+      const outImgData = new ImageData(new Uint8ClampedArray(warped), WARP_WIDTH, WARP_HEIGHT);
+      wCtx.putImageData(outImgData, 0, 0);
+
+      setWarpedPixels(warped);
+      setWarpedDataUrl(wCanvas.toDataURL('image/jpeg', 0.92));
+
+      const detected = detectBallsFromWarpedPixels(
+        warped,
+        WARP_WIDTH,
+        WARP_HEIGHT,
+        tableSizeId,
+        sensitivity
+      );
+      setDetectedBalls(detected);
+      setEditingBallId(null);
+      setPhase('verify');
+      setIsProcessing(false);
+    });
+  };
+
+  // Live re-run detection when user adjusts sensitivity slider
+  const handleSensitivityChange = (nextVal: number) => {
+    setSensitivity(nextVal);
+    if (!warpedPixels) return;
+    const detected = detectBallsFromWarpedPixels(
+      warpedPixels,
+      WARP_WIDTH,
+      WARP_HEIGHT,
+      tableSizeId,
+      nextVal
+    );
+    setDetectedBalls(detected);
+    setEditingBallId(null);
+  };
+
+  const handleAddBallOnWarpedClick = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (editingBallId) {
+      setEditingBallId(null);
+      return;
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    const u = Math.max(0.02, Math.min(0.98, (e.clientX - rect.left) / rect.width));
+    const v = Math.max(0.04, Math.min(0.96, (e.clientY - rect.top) / rect.height));
+    const used = new Set(detectedBalls.map((b) => b.ballType));
+    const nextType = isSnooker
+      ? !used.has('cue')
+        ? 'cue'
+        : 'red'
+      : selectableBallTypes.find((t) => !used.has(t)) ?? '1';
+
+    const added: DetectedBall = {
+      id: `manual-${nextType}-${Date.now()}`,
+      ballType: nextType,
+      u: Number(u.toFixed(4)),
+      v: Number(v.toFixed(4)),
+      confidence: 1,
+      meanRgb: [240, 240, 240],
+    };
+    setDetectedBalls((prev) => [...prev, added]);
+    setEditingBallId(added.id);
+  };
+
+  const handleChangeBallType = (ballId: string, nextType: BallType) => {
+    setDetectedBalls((prev) =>
+      prev.map((b) => (b.id === ballId ? { ...b, ballType: nextType } : b))
+    );
+    setEditingBallId(null);
+  };
+
+  const handleRemoveDetectedBall = (ballId: string) => {
+    setDetectedBalls((prev) => prev.filter((b) => b.id !== ballId));
+    setEditingBallId(null);
+  };
+
+  const handleConfirmImport = () => {
+    if (!warpedDataUrl) return;
+    const balls: PlacedBall[] = detectedBalls.map((b) => ({
+      id: b.id,
+      ballType: b.ballType,
+      u: b.u,
+      v: b.v,
+    }));
+    onImport({
+      balls,
+      warpedPhotoUrl: warpedDataUrl,
+      isDrillAfterShot: isDrillAfterShotMode,
+    });
+    onClose();
+  };
+
+  if (!open) return null;
+
+  const editingBall = detectedBalls.find((b) => b.id === editingBallId) ?? null;
+  const spec = TABLE_SIZES[tableSizeId];
+  const verifyBallR = Math.max(9, ((spec.ballDiameterM / 2 / spec.bedWidthM) * WARP_WIDTH) * 1.15);
+
+  return (
+    <div
+      className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 backdrop-blur-sm p-2 sm:p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        role="dialog"
+        aria-label="Table Photo Scanner"
+        className="w-full max-w-2xl max-h-[94dvh] rounded-3xl bg-zinc-950 border border-white/15 shadow-2xl flex flex-col overflow-hidden"
+      >
+        {/* Modal Header */}
+        <div className="px-4 sm:px-5 py-3.5 border-b border-white/10 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2.5 min-w-0">
+            {phase !== 'capture' && (
+              <button
+                type="button"
+                onClick={() => setPhase(phase === 'verify' ? 'align' : 'capture')}
+                aria-label="Back step"
+                className="w-8 h-8 rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center text-zinc-300"
+              >
+                <ChevronLeft className="w-4 h-4" />
+              </button>
+            )}
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <h2 className="text-sm sm:text-base font-semibold text-white truncate">
+                  {isDrillAfterShotMode && activeDrillName
+                    ? `Scan After-Shot · ${activeDrillName}`
+                    : 'Scan Real Table Photo'}
+                </h2>
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-bold text-emerald-300 uppercase">
+                  {phase === 'capture' ? '1 / 3' : phase === 'align' ? '2 / 3' : '3 / 3'}
+                </span>
+              </div>
+              <p className="text-[11px] text-zinc-400 truncate">
+                {phase === 'capture' &&
+                  'Snap a photo from any angle — homography flattens skew automatically'}
+                {phase === 'align' &&
+                  'Drag the 4 green corner handles onto the inner corner pocket intersections'}
+                {phase === 'verify' &&
+                  `${detectedBalls.length} balls detected · tap any ball to change number or tap felt to add`}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close scanner"
+            className="w-8 h-8 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white flex-shrink-0"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Hidden Native Camera & Gallery Inputs */}
+        <input
+          ref={cameraInputRef}
+          type="file"
+          accept="image/*"
+          capture="environment"
+          className="hidden"
+          onChange={handleFileSelected}
+        />
+        <input
+          ref={galleryInputRef}
+          type="file"
+          accept="image/*"
+          className="hidden"
+          onChange={handleFileSelected}
+        />
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+          {/* STEP 1: CAPTURE / UPLOAD */}
+          {phase === 'capture' && (
+            <div className="space-y-3.5">
+              {isDrillAfterShotMode && activeDrillStep && (
+                <div className="rounded-2xl bg-emerald-950/35 border border-emerald-500/30 p-3 text-xs text-emerald-100">
+                  <div className="font-semibold text-emerald-300 mb-0.5">
+                    Before / After Drill Grading Active
+                  </div>
+                  Shoot <strong>{activeDrillStep.label}</strong> on your real table, snap a quick
+                  after-photo, and Tangent will measure how close your cue ball finished to the
+                  target landing zone in inches &amp; ball-widths!
+                </div>
+              )}
+
+              <div className="grid sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  data-testid="scanner-camera-btn"
+                  onClick={() => cameraInputRef.current?.click()}
+                  className="p-5 rounded-2xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 flex flex-col items-center justify-center gap-2 text-center transition-all"
+                >
+                  <div className="w-12 h-12 rounded-2xl bg-emerald-500 text-zinc-950 flex items-center justify-center shadow-lg">
+                    <Camera className="w-6 h-6" />
+                  </div>
+                  <div className="text-sm font-bold text-white">Take Table Photo</div>
+                  <div className="text-xs text-zinc-400">
+                    Opens your phone&apos;s rear camera right at the table
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="scanner-gallery-btn"
+                  onClick={() => galleryInputRef.current?.click()}
+                  className="p-5 rounded-2xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 hover:border-white/25 flex flex-col items-center justify-center gap-2 text-center transition-all"
+                >
+                  <div className="w-12 h-12 rounded-2xl bg-zinc-800 text-sky-300 flex items-center justify-center border border-white/10">
+                    <ImageIcon className="w-6 h-6" />
+                  </div>
+                  <div className="text-sm font-bold text-white">Upload Existing Photo</div>
+                  <div className="text-xs text-zinc-400">
+                    Pick any pool table picture from your camera roll
+                  </div>
+                </button>
+              </div>
+
+              <button
+                type="button"
+                data-testid="scanner-demo-btn"
+                onClick={handleTryDemoPhoto}
+                className="w-full py-3 px-4 rounded-2xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 flex items-center justify-center gap-2 text-xs sm:text-sm font-semibold text-sky-200 transition-colors"
+              >
+                <Sparkles className="w-4 h-4 text-sky-300" />
+                <span>Try Sample Skewed Table Photo (Instant Demo)</span>
+              </button>
+
+              <div className="rounded-xl bg-zinc-900/70 border border-white/10 p-3 text-[11px] text-zinc-400 leading-relaxed">
+                <strong className="text-zinc-200">Pro tip for best accuracy:</strong> Stand
+                chest-high near the side rail (or end rail) with all 4 corner pockets visible.
+                Works on any cloth color (green, blue, burgundy, grey) and 100% offline on-device.
+              </div>
+            </div>
+          )}
+
+          {/* STEP 2: 4-CORNER PERSPECTIVE ALIGNMENT */}
+          {phase === 'align' && photoSrc && (
+            <div className="space-y-3">
+              <div className="relative flex justify-center">
+                <div
+                  ref={alignContainerRef}
+                  className="relative w-full max-w-[600px] rounded-2xl overflow-hidden border border-white/15 select-none bg-black"
+                  style={{
+                    aspectRatio: `${photoSize.w} / ${photoSize.h}`,
+                    touchAction: 'none',
+                  }}
+                >
+                  <img
+                    src={photoSrc}
+                    alt="Captured table"
+                    className="block w-full h-full object-contain pointer-events-none select-none"
+                    draggable={false}
+                  />
+
+                  {/* Interactive Quadrilateral & Live Warped Diamond Preview Overlay */}
+                  <svg
+                    viewBox={`0 0 ${photoSize.w} ${photoSize.h}`}
+                    className="absolute inset-0 w-full h-full"
+                    style={{ touchAction: 'none' }}
+                  >
+                    {/* Shaded outside mask */}
+                    <polygon
+                      points={corners.map((p) => `${p.x},${p.y}`).join(' ')}
+                      fill="rgba(16, 185, 129, 0.1)"
+                      stroke="#34d399"
+                      strokeWidth={Math.max(2.5, photoSize.w * 0.0032)}
+                    />
+
+                    {/* Projected internal center & quarter lines so alignment with side pockets is obvious */}
+                    {previewGridLines.map((ln, idx) => (
+                      <line
+                        key={idx}
+                        x1={ln.a.x}
+                        y1={ln.a.y}
+                        x2={ln.b.x}
+                        y2={ln.b.y}
+                        stroke={ln.strong ? 'rgba(56, 189, 248, 0.7)' : 'rgba(255, 255, 255, 0.35)'}
+                        strokeWidth={ln.strong ? 2 : 1.3}
+                        strokeDasharray="6 6"
+                      />
+                    ))}
+
+                    {/* 4 Draggable Corner Handles */}
+                    {corners.map((pt, idx) => {
+                      const isActive = activeCornerIdx === idx;
+                      const handleR = Math.max(16, photoSize.w * 0.022);
+                      return (
+                        <g
+                          key={CORNER_LABELS[idx]}
+                          transform={`translate(${pt.x}, ${pt.y})`}
+                          style={{ cursor: 'grab' }}
+                          onPointerDown={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setActiveCornerIdx(idx);
+                            try {
+                              e.currentTarget.setPointerCapture(e.pointerId);
+                            } catch {
+                              // ignore
+                            }
+                          }}
+                          onPointerMove={(e) => {
+                            if (activeCornerIdx !== idx) return;
+                            e.preventDefault();
+                            const nextPt = clientToPhotoPt(e.clientX, e.clientY);
+                            if (!nextPt) return;
+                            setCorners((prev) => {
+                              const copy = [...prev] as QuadCorners;
+                              copy[idx] = nextPt;
+                              return copy;
+                            });
+                          }}
+                          onPointerUp={(e) => {
+                            if (activeCornerIdx !== idx) return;
+                            try {
+                              if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                                e.currentTarget.releasePointerCapture(e.pointerId);
+                              }
+                            } catch {
+                              // ignore
+                            }
+                            setActiveCornerIdx(null);
+                          }}
+                          onPointerCancel={() => setActiveCornerIdx(null)}
+                        >
+                          {/* Huge invisible touch hit area */}
+                          <circle cx="0" cy="0" r={handleR * 2.1} fill="transparent" />
+                          <circle
+                            cx="0"
+                            cy="0"
+                            r={handleR}
+                            fill={isActive ? '#34d399' : 'rgba(9, 11, 15, 0.85)'}
+                            stroke="#34d399"
+                            strokeWidth={3}
+                          />
+                          <text
+                            x="0"
+                            y="1"
+                            textAnchor="middle"
+                            dominantBaseline="central"
+                            fontSize={handleR * 0.72}
+                            fontWeight="800"
+                            fill={isActive ? '#090b0f' : '#34d399'}
+                          >
+                            {CORNER_LABELS[idx]}
+                          </text>
+                        </g>
+                      );
+                    })}
+                  </svg>
+
+                  {/* 2.5x Magnifying Loupe (top-left corner while dragging so finger never obscures pocket!) */}
+                  {activeCornerIdx !== null && (
+                    <div className="absolute top-2.5 left-2.5 z-20 rounded-2xl overflow-hidden border-2 border-emerald-400 shadow-2xl pointer-events-none bg-black">
+                      <canvas ref={loupeCanvasRef} width={104} height={104} className="block" />
+                      <div className="text-[10px] font-bold text-center bg-zinc-950/90 text-emerald-300 py-0.5">
+                        Corner {CORNER_LABELS[activeCornerIdx]}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleRotateCorners}
+                    className="h-9 px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-xs font-medium text-zinc-200 flex items-center gap-1.5"
+                  >
+                    <RotateCw className="w-3.5 h-3.5" />
+                    Rotate 90°
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleResetAutoCorners}
+                    className="h-9 px-3 rounded-xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 text-xs font-medium text-zinc-300"
+                  >
+                    Auto-Detect
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="scanner-warp-btn"
+                  disabled={isProcessing}
+                  onClick={handleWarpAndDetect}
+                  className="h-10 px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-sm font-bold flex items-center gap-1.5 shadow-lg transition-colors"
+                >
+                  <Wand2 className="w-4 h-4" />
+                  <span>{isProcessing ? 'Warping...' : 'Flatten & Detect Balls'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 3: VERIFY & 1-TAP BALL CORRECTION */}
+          {phase === 'verify' && warpedDataUrl && (
+            <div className="space-y-3.5">
+              <div className="relative rounded-2xl overflow-hidden border border-white/15 bg-black">
+                <img
+                  src={warpedDataUrl}
+                  alt="Perspective-corrected overhead table"
+                  className="block w-full h-auto pointer-events-none select-none"
+                  draggable={false}
+                />
+
+                {/* Detected Virtual Balls Overlaid 1:1 on Real Overhead Felt */}
+                <svg
+                  viewBox={`0 0 ${WARP_WIDTH} ${WARP_HEIGHT}`}
+                  className="absolute inset-0 w-full h-full cursor-crosshair"
+                  onClick={handleAddBallOnWarpedClick}
+                >
+                  {detectedBalls.map((b) => {
+                    const cx = b.u * WARP_WIDTH;
+                    const cy = b.v * WARP_HEIGHT;
+                    const isEditing = editingBallId === b.id;
+                    return (
+                      <g
+                        key={b.id}
+                        transform={`translate(${cx}, ${cy})`}
+                        opacity={overlayOpacity}
+                        style={{ cursor: 'pointer' }}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setEditingBallId(isEditing ? null : b.id);
+                        }}
+                      >
+                        <circle
+                          cx="0"
+                          cy="0"
+                          r={verifyBallR + 6}
+                          fill="transparent"
+                          stroke={isEditing ? '#38bdf8' : 'rgba(52, 211, 153, 0.75)'}
+                          strokeWidth={isEditing ? 3 : 1.8}
+                          strokeDasharray={isEditing ? undefined : '4 3'}
+                        />
+                        <Ball
+                          ballType={b.ballType}
+                          radius={verifyBallR}
+                          ballStyle={ballStyleId}
+                          showShadow={false}
+                        />
+                      </g>
+                    );
+                  })}
+                </svg>
+              </div>
+
+              {/* 1-Tap Ball Number Switcher / Deleter */}
+              {editingBall ? (
+                <div className="rounded-2xl bg-zinc-900 border border-sky-400/40 p-3 space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-sky-200">
+                      Swap ball type (currently {editingBall.ballType === 'cue' ? 'Cue' : `#${editingBall.ballType}`})
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveDetectedBall(editingBall.id)}
+                      className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 text-xs font-semibold"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Remove
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1 flex-wrap">
+                    {selectableBallTypes.map((bt) => (
+                      <button
+                        key={bt}
+                        type="button"
+                        onClick={() => handleChangeBallType(editingBall.id, bt)}
+                        className={`w-9 h-9 rounded-xl flex items-center justify-center border transition-all ${
+                          editingBall.ballType === bt
+                            ? 'bg-emerald-500/25 border-emerald-400 scale-105'
+                            : 'bg-zinc-950/70 border-white/10 hover:border-white/30'
+                        }`}
+                      >
+                        <svg width="28" height="28" viewBox="-15 -15 30 30">
+                          <Ball ballType={bt} radius={13} ballStyle={ballStyleId} showShadow={false} />
+                        </svg>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : (
+                <div className="grid sm:grid-cols-2 gap-3 rounded-2xl bg-zinc-900/80 border border-white/10 p-3">
+                  <label className="space-y-1 text-xs">
+                    <div className="flex justify-between text-zinc-400">
+                      <span>Detection Sensitivity</span>
+                      <span className="text-zinc-200 font-medium">
+                        {sensitivity < 0.35 ? 'Strict' : sensitivity > 0.65 ? 'Sensitive' : 'Balanced'}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0.1}
+                      max={0.9}
+                      step={0.05}
+                      value={sensitivity}
+                      onChange={(e) => handleSensitivityChange(parseFloat(e.target.value))}
+                      className="w-full accent-emerald-400"
+                    />
+                  </label>
+
+                  <label className="space-y-1 text-xs">
+                    <div className="flex justify-between text-zinc-400">
+                      <span>Virtual Ball Overlay</span>
+                      <span className="text-zinc-200 font-medium">{Math.round(overlayOpacity * 100)}%</span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={overlayOpacity}
+                      onChange={(e) => setOverlayOpacity(parseFloat(e.target.value))}
+                      className="w-full accent-sky-400"
+                    />
+                  </label>
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 pt-1">
+                <span className="text-[11px] text-zinc-400 flex items-center gap-1">
+                  <Plus className="w-3.5 h-3.5 text-emerald-400" />
+                  Tap empty felt to add a missed ball
+                </span>
+
+                <button
+                  type="button"
+                  data-testid="scanner-import-btn"
+                  onClick={handleConfirmImport}
+                  className="h-10 px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-sm font-extrabold flex items-center gap-1.5 shadow-lg shadow-emerald-950/50 transition-all"
+                >
+                  <Check className="w-4 h-4 stroke-[2.5]" />
+                  <span>
+                    {isDrillAfterShotMode ? 'Grade Shot & Crossfade' : 'Import & Crossfade'}
+                  </span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
