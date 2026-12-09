@@ -54,6 +54,7 @@ import {
   type WebXrSessionHandle,
   type WebXrSessionState,
 } from '@/lib/webxr-ar';
+import { playArLockChime } from '@/lib/pool-audio';
 
 type ArMode = 'launcher' | 'camera' | 'sim' | 'webxr';
 
@@ -753,11 +754,14 @@ export default function ArSpotterModal({
             memoryRef.current.set(b.ballId, b.nextMemory);
             if (b.justLocked) triggeredHaptic = true;
           }
-          if (triggeredHaptic && typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-            try {
-              navigator.vibrate(25);
-            } catch {
-              // ignore unsupported vibration
+          if (triggeredHaptic) {
+            playArLockChime();
+            if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+              try {
+                navigator.vibrate(25);
+              } catch {
+                // ignore unsupported vibration
+              }
             }
           }
           verificationRef.current = verif;
@@ -849,11 +853,14 @@ export default function ArSpotterModal({
               memoryRef.current.set(b.ballId, b.nextMemory);
               if (b.justLocked) triggeredHaptic = true;
             }
-            if (triggeredHaptic && typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-              try {
-                navigator.vibrate(25);
-              } catch {
-                // ignore
+            if (triggeredHaptic) {
+              playArLockChime();
+              if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+                try {
+                  navigator.vibrate(25);
+                } catch {
+                  // ignore
+                }
               }
             }
             verificationRef.current = verif;

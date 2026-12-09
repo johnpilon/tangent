@@ -7,6 +7,7 @@ import type {
   SimBallKeyframe,
   SimBallTrail,
   SimFrame,
+  SimSoundEvent,
   TableBrandId,
   TableSizeId,
 } from '@/types/tangent';
@@ -99,12 +100,12 @@ function buildPhysicalPockets(tableSizeId: TableSizeId, tableBrandId: TableBrand
   });
 }
 
-function resolveBallBallCollision(a: PhysBall, b: PhysBall, R: number): boolean {
+function resolveBallBallCollision(a: PhysBall, b: PhysBall, R: number): number {
   const dx = b.x - a.x;
   const dy = b.y - a.y;
   const distSq = dx * dx + dy * dy;
   const minDist = R * 2;
-  if (distSq >= minDist * minDist || distSq < 1e-12) return false;
+  if (distSq >= minDist * minDist || distSq < 1e-12) return 0;
 
   const dist = Math.sqrt(distSq);
   const nx = dx / dist;
@@ -121,7 +122,7 @@ function resolveBallBallCollision(a: PhysBall, b: PhysBall, R: number): boolean 
   const rvx = b.vx - a.vx;
   const rvy = b.vy - a.vy;
   const vn = rvx * nx + rvy * ny;
-  if (vn >= 0) return false; // Separating
+  if (vn >= 0) return 0; // Separating
 
   // Normal elastic impulse (equal mass balls)
   const jn = -0.5 * (1 + RESTITUTION_BALL) * vn;
@@ -154,7 +155,7 @@ function resolveBallBallCollision(a: PhysBall, b: PhysBall, R: number): boolean 
 
   // Note: horizontal spin (ux, uy) is preserved across impact!
   // That preservation is exactly what makes follow, stun, and draw curves emerge physically.
-  return true;
+  return Math.abs(vn);
 }
 
 function resolveCushionBounce(
@@ -164,12 +165,12 @@ function resolveCushionBounce(
   R: number,
   restitution: number,
   pockets: readonly PhysPocket[]
-): void {
+): number {
   // Check if ball is entering a pocket mouth; if so, let pocket capture handle it instead of bouncing
   for (let i = 0; i < pockets.length; i++) {
     const p = pockets[i];
     if (Math.hypot(b.x - p.x, b.y - p.y) <= p.mouthR) {
-      return;
+      return 0;
     }
   }
 
@@ -192,7 +193,7 @@ function resolveCushionBounce(
     if (b.vy > 0) hitNormalY = -1;
   }
 
-  if (hitNormalX === 0 && hitNormalY === 0) return;
+  if (hitNormalX === 0 && hitNormalY === 0) return 0;
 
   const nLen = Math.hypot(hitNormalX, hitNormalY);
   const nx = hitNormalX / nLen;
@@ -204,7 +205,7 @@ function resolveCushionBounce(
   const ty = -nx;
 
   const vn = b.vx * nx + b.vy * ny; // Negative (approaching rail)
-  if (vn >= 0) return;
+  if (vn >= 0) return 0;
 
   const vt = b.vx * tx + b.vy * ty;
   const jn = -(1 + restitution) * vn;
@@ -228,6 +229,7 @@ function resolveCushionBounce(
   const ut = b.ux * tx + b.uy * ty;
   b.ux = -un * 0.55 * nx + ut * 0.85 * tx;
   b.uy = -un * 0.55 * ny + ut * 0.85 * ty;
+  return Math.abs(vn);
 }
 
 /**
@@ -322,6 +324,9 @@ export function simulateShot({
 
   const frames: SimFrame[] = [];
   const pocketedEvents: ShotSimulationResult['pocketed'] = [];
+  const soundEvents: SimSoundEvent[] = recordFrames
+    ? [{ t: 0, kind: 'cue', intensity: Math.min(1, v0 / 4.2) }]
+    : [];
   let firstContactBallId: string | null = null;
   let scratched = false;
 
@@ -441,6 +446,9 @@ export function simulateShot({
           b.uy = 0;
           b.wz = 0;
           pocketedEvents.push({ id: b.id, ballType: b.ballType, t: elapsed, pocketId: p.id });
+          if (recordFrames) {
+            soundEvents.push({ t: elapsed, kind: 'pocket', intensity: 0.8 });
+          }
           if (b.ballType === 'cue') scratched = true;
           // Record final point into pocket for trail
           const tr = trailMap.get(b.id);
@@ -455,7 +463,14 @@ export function simulateShot({
       if (dropped) continue;
 
       // 3. Cushion bounce with English
-      resolveCushionBounce(b, W, H, R, brand.cushionRestitution, pockets);
+      const railImpact = resolveCushionBounce(b, W, H, R, brand.cushionRestitution, pockets);
+      if (recordFrames && railImpact > 0.12) {
+        soundEvents.push({
+          t: elapsed,
+          kind: 'cushion',
+          intensity: Math.min(1, railImpact / 3.4),
+        });
+      }
     }
 
     // 4. Pairwise ball-ball collisions (2 solver passes handle tight racks cleanly)
@@ -466,10 +481,19 @@ export function simulateShot({
         for (let j = i + 1; j < physBalls.length; j++) {
           const b = physBalls[j];
           if (b.pocketed) continue;
-          const collided = resolveBallBallCollision(a, b, R);
-          if (collided && !firstContactBallId) {
-            if (a.ballType === 'cue') firstContactBallId = b.id;
-            else if (b.ballType === 'cue') firstContactBallId = a.id;
+          const impactSpeed = resolveBallBallCollision(a, b, R);
+          if (impactSpeed > 0) {
+            if (recordFrames && impactSpeed > 0.08) {
+              soundEvents.push({
+                t: elapsed,
+                kind: 'ball',
+                intensity: Math.min(1, impactSpeed / 3.2),
+              });
+            }
+            if (!firstContactBallId) {
+              if (a.ballType === 'cue') firstContactBallId = b.id;
+              else if (b.ballType === 'cue') firstContactBallId = a.id;
+            }
           }
         }
       }
@@ -535,6 +559,7 @@ export function simulateShot({
     frames,
     trails,
     pocketed: pocketedEvents,
+    soundEvents,
     finalBalls,
     scratched,
     firstContactBallId,

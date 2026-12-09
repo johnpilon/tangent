@@ -222,11 +222,18 @@ export interface SimBallTrail {
   points: FeltPoint[];
 }
 
+export interface SimSoundEvent {
+  t: number;
+  kind: 'cue' | 'ball' | 'cushion' | 'pocket';
+  intensity: number;
+}
+
 export interface ShotSimulationResult {
   duration: number;
   frames: SimFrame[];
   trails: SimBallTrail[];
   pocketed: Array<{ id: string; ballType: BallType; t: number; pocketId: string }>;
+  soundEvents?: SimSoundEvent[];
   finalBalls: PlacedBall[];
   scratched: boolean;
   firstContactBallId: string | null;

@@ -2,13 +2,13 @@
   "name": "Tangent — Pool Shot Lab",
   "short_name": "Tangent",
   "description": "Mobile-first pool & billiards shot diagrammer, play-by-play studio, and drill coach.",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
   "background_color": "#090b0f",
   "theme_color": "#090b0f",
   "icons": [
     {
-      "src": "/icon.svg",
+      "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any maskable"

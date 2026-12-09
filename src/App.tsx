@@ -47,6 +47,7 @@ import {
   sanitizeAllBalls,
 } from '@/lib/ball-placement';
 import { simulateShot } from '@/lib/billiards-physics';
+import { playCueStrike, playSimSoundEvent } from '@/lib/pool-audio';
 import { gradeDrillOutcome, type DrillScanGrade } from '@/lib/table-scanner';
 import { TABLE_SIZES } from '@/lib/table-spec';
 import {
@@ -223,17 +224,25 @@ export default function App() {
     setIsReplayPlaying(false);
   }, []);
 
-  // Replay animation loop (supports 0.25x, 0.5x, 1x playback cleanly via requestAnimationFrame)
+  // Replay animation loop (supports 0.25x, 0.5x, 1x playback cleanly via requestAnimationFrame + Web Audio SFX)
   useEffect(() => {
     if (!isReplayPlaying || !replaySim) return;
     let rafId = 0;
     let lastTs = performance.now();
+    const sfx = replaySim.soundEvents ?? [];
 
     const tick = (now: number) => {
       const dtSec = Math.min(0.05, (now - lastTs) / 1000) * playbackRate;
       lastTs = now;
       setReplayTime((prev) => {
         const next = prev + dtSec;
+        // Fire any physical ball-click, cushion-thud, or pocket-drop sound events in (prev, next]
+        for (let i = 0; i < sfx.length; i++) {
+          const ev = sfx[i];
+          if (ev.t > prev && ev.t <= next && ev.kind !== 'cue') {
+            playSimSoundEvent(ev);
+          }
+        }
         if (next >= replaySim.duration) {
           setIsReplayPlaying(false);
           return replaySim.duration;
@@ -540,6 +549,7 @@ export default function App() {
       recordFrames: true,
     });
     setSpinPadOpen(false);
+    playCueStrike(Math.min(1, activeFrame.cueTip.speed / 4.5));
     setReplaySim(sim);
     setReplayTime(0);
     setIsReplayPlaying(true);
