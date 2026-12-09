@@ -32,7 +32,25 @@ import {
   warpPixelsPerspective,
   type QuadCorners,
 } from './table-scanner';
-import type { TableSizeId } from '@/types/tangent';
+import {
+  checkWalletCardScale,
+  computeWebXrTableFrame,
+  createOrbitTablePose,
+  projectBallAR,
+  projectTable3D,
+  projectWorldPointWithMat4,
+  solveTablePoseFromCorners,
+  tableToWebXrWorld,
+  unprojectPixelToHeight,
+  WALLET_CARD_SPEC,
+} from './ar-pose';
+import {
+  isBallForegroundPixel,
+  verifyTargetBallsInFrame,
+  type BallSpotTrackMemory,
+} from './ar-spotter';
+import { multiplyMat4ColMajor } from './webxr-ar';
+import type { PlacedBall, TableSizeId } from '@/types/tangent';
 
 describe('table-spec coordinates', () => {
   it('round-trips felt <-> table pixels accurately', () => {
@@ -480,5 +498,214 @@ describe('table scanner: homography, ball detection & drill grading', () => {
     expect(makeCloth(108, 32, 48)).toBe('burgundy');
     expect(makeCloth(84, 88, 92)).toBe('shark-grey');
     expect(makeCloth(142, 108, 72)).toBe('camel');
+  });
+});
+
+describe('Phase 5: Live 3D AR Pose, Ball-Height Parallax & Real-Time Spot Verification', () => {
+  it('solves 3D camera pose from 4 corners and eliminates 2.25-inch ball-height parallax', () => {
+    const W = 800;
+    const H = 520;
+    const truthPose = createOrbitTablePose('8ft', W, H, {
+      azimuthDeg: 18,
+      elevationDeg: 34,
+      distanceM: 2.6,
+    });
+
+    const corners: QuadCorners = [
+      projectTable3D(truthPose, 0, 0, 0),
+      projectTable3D(truthPose, 1, 0, 0),
+      projectTable3D(truthPose, 1, 1, 0),
+      projectTable3D(truthPose, 0, 1, 0),
+    ].map((p) => ({ x: p.x, y: p.y })) as QuadCorners;
+
+    const solved = solveTablePoseFromCorners(corners, W, H, '8ft');
+    expect(solved).not.toBeNull();
+    expect(solved!.reprojectionErrPx).toBeLessThan(1.5);
+    expect(solved!.cameraElevationDeg).toBeGreaterThan(22);
+    expect(solved!.cameraElevationDeg).toBeLessThan(48);
+
+    // Exact closed-form round-trip at Z = +R (ball sphere center height)
+    const testU = 0.62;
+    const testV = 0.31;
+    const proj = projectBallAR(solved!, testU, testV);
+    expect(proj.parallaxShiftPx).toBeGreaterThan(3.5);
+
+    const exact = unprojectPixelToHeight(
+      solved!,
+      proj.sphereCenter.x,
+      proj.sphereCenter.y,
+      solved!.ballRadiusM
+    );
+    expect(exact).not.toBeNull();
+    expect(Math.abs(exact!.u - testU)).toBeLessThan(1e-5);
+    expect(Math.abs(exact!.v - testV)).toBeLessThan(1e-5);
+
+    // Confirm naive flat Z=0 unprojection suffers >20mm parallax error on an oblique camera!
+    const naiveFlat = unprojectPixelToHeight(
+      solved!,
+      proj.sphereCenter.x,
+      proj.sphereCenter.y,
+      0
+    );
+    const naiveErrMm =
+      Math.hypot(
+        (naiveFlat!.u - testU) * solved!.bedWidthM,
+        (naiveFlat!.v - testV) * solved!.bedHeightM
+      ) * 1000;
+    expect(naiveErrMm).toBeGreaterThan(20);
+  });
+
+  it('verifies physical balls in real time: GREEN lock, AMBER nudge, MISSING, OCCLUDED & shadow rejection', () => {
+    const W = 800;
+    const H = 520;
+    const pose = createOrbitTablePose('8ft', W, H, {
+      azimuthDeg: 10,
+      elevationDeg: 38,
+    });
+
+    const targets: PlacedBall[] = [
+      { id: 't-cue', ballType: 'cue', u: 0.28, v: 0.54 },
+      { id: 't-1', ballType: '1', u: 0.58, v: 0.36 },
+      { id: 't-8', ballType: '8', u: 0.72, v: 0.68 },
+    ];
+
+    const makeFrame = (
+      placed: Array<{ u: number; v: number; rgb: [number, number, number] }>,
+      handOverTarget?: { u: number; v: number }
+    ) => {
+      const buf = new Uint8ClampedArray(W * H * 4);
+      // Paint Tournament Blue cloth everywhere
+      for (let i = 0; i < W * H; i++) {
+        buf[i * 4] = 25;
+        buf[i * 4 + 1] = 85;
+        buf[i * 4 + 2] = 141;
+        buf[i * 4 + 3] = 255;
+      }
+
+      const paintDisc = (cx: number, cy: number, r: number, rgb: [number, number, number]) => {
+        for (let y = Math.max(0, Math.floor(cy - r)); y <= Math.min(H - 1, Math.ceil(cy + r)); y++) {
+          for (let x = Math.max(0, Math.floor(cx - r)); x <= Math.min(W - 1, Math.ceil(cx + r)); x++) {
+            if ((x - cx) * (x - cx) + (y - cy) * (y - cy) <= r * r) {
+              const idx = (y * W + x) * 4;
+              buf[idx] = rgb[0];
+              buf[idx + 1] = rgb[1];
+              buf[idx + 2] = rgb[2];
+            }
+          }
+        }
+      };
+
+      // Paint cast drop shadow at Z=0 AND 3D sphere at Z=+R for each physical ball
+      for (const b of placed) {
+        const bp = projectBallAR(pose, b.u, b.v);
+        // Cast drop shadow (55% darkened Tournament Blue -> MUST be rejected!)
+        paintDisc(bp.feltCenter.x + 4, bp.feltCenter.y + 4, bp.radiusPx * 1.05, [14, 47, 78]);
+        // Physical 3D ball sphere at Z = +R
+        paintDisc(bp.sphereCenter.x, bp.sphereCenter.y, bp.radiusPx, b.rgb);
+      }
+
+      if (handOverTarget) {
+        const hp = projectBallAR(pose, handOverTarget.u, handOverTarget.v);
+        paintDisc(hp.sphereCenter.x, hp.sphereCenter.y, hp.radiusPx * 3.8, [205, 158, 128]);
+      }
+
+      return buf;
+    };
+
+    // Cue placed dead-on (3mm off), 1-ball placed ~68mm off (~1.2 ball widths), 8-ball missing!
+    const offsetU = 0.068 / pose.bedWidthM;
+    const frame1 = makeFrame([
+      { u: 0.28 + 0.003 / pose.bedWidthM, v: 0.54, rgb: [246, 242, 232] },
+      { u: 0.58 - offsetU, v: 0.36, rgb: [245, 196, 0] },
+    ]);
+
+    const res1 = verifyTargetBallsInFrame(frame1, W, H, pose, targets, {
+      toleranceId: 'league',
+      requiredLockFrames: 1,
+    });
+
+    const cue = res1.balls.find((b) => b.ballId === 't-cue')!;
+    const one = res1.balls.find((b) => b.ballId === 't-1')!;
+    const eight = res1.balls.find((b) => b.ballId === 't-8')!;
+
+    expect(cue.status).toBe('locked');
+    expect(cue.justLocked).toBe(true);
+    expect(cue.errorMm!).toBeLessThan(10);
+
+    expect(one.status).toBe('close');
+    expect(one.errorMm!).toBeGreaterThan(50);
+    expect(one.errorMm!).toBeLessThan(85);
+    expect(one.nudgeDxPx).toBeGreaterThan(8); // points right toward target!
+
+    expect(eight.status).toBe('missing');
+    expect(res1.lockedCount).toBe(1);
+    expect(res1.allLocked).toBe(false);
+
+    // Shadow-rejection sanity check: 55% darkened Tournament Blue felt is NOT foreground,
+    // while black 8-ball IS foreground!
+    expect(isBallForegroundPixel(14, 47, 78, res1.cloth)).toBe(false);
+    expect(isBallForegroundPixel(18, 18, 22, res1.cloth)).toBe(true);
+
+    // Hand-occlusion guard: placing a hand over locked Cue ball reports 'occluded'
+    // while preserving its locked memory cleanly!
+    const mem = new Map<string, BallSpotTrackMemory>(
+      res1.balls.map((b) => [b.ballId, b.nextMemory])
+    );
+    const frameOccluded = makeFrame(
+      [{ u: 0.28, v: 0.54, rgb: [246, 242, 232] }],
+      { u: 0.28, v: 0.54 }
+    );
+    const resOcc = verifyTargetBallsInFrame(frameOccluded, W, H, pose, targets, {
+      toleranceId: 'league',
+      previousMemory: mem,
+    });
+    const cueOcc = resOcc.balls.find((b) => b.ballId === 't-cue')!;
+    expect(cueOcc.status).toBe('occluded');
+    expect(cueOcc.nextMemory.locked).toBe(true);
+  });
+
+  it('anchors 6-DoF WebXR 3D table frame from 2 rail corners and verifies wallet-card scale', () => {
+    // 2 corners along an 8ft short rail (1.1176 m) in WebXR Y-up meters
+    const frame = computeWebXrTableFrame(
+      { x: 0, y: 0.78, z: -1.5 },
+      { x: 0, y: 0.78, z: -1.5 + 1.1176 },
+      'short-rail',
+      '8ft',
+      false
+    );
+    expect(frame).not.toBeNull();
+    expect(frame!.scaleMatchPct).toBe(100);
+    expect(frame!.suggestedTableSizeId).toBe('8ft');
+
+    // Orthogonal horizontal axes
+    const dotUV = frame!.uAxis.x * frame!.vAxis.x + frame!.uAxis.z * frame!.vAxis.z;
+    expect(Math.abs(dotUV)).toBeLessThan(1e-6);
+
+    const centerWorld = tableToWebXrWorld(frame!, 0.5, 0.5, frame!.ballRadiusM);
+    expect(centerWorld.y).toBeCloseTo(0.78 + frame!.ballRadiusM, 5);
+
+    // Identity * projection matrix check
+    const id = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const prod = multiplyMat4ColMajor(id, id);
+    expect(prod[0]).toBe(1);
+    expect(prod[15]).toBe(1);
+    const projOrigin = projectWorldPointWithMat4({ x: 0, y: 0, z: 0 }, id, 800, 600);
+    expect(projOrigin.visible).toBe(true);
+    expect(projOrigin.x).toBeCloseTo(400, 3);
+    expect(projOrigin.y).toBeCloseTo(300, 3);
+
+    // Optional Wallet-Card Scale Sanity Check (85.6 mm standard ISO ID-1 card)
+    const pose = createOrbitTablePose('9ft', 800, 520, { azimuthDeg: 15, elevationDeg: 40 });
+    const pA = projectTable3D(pose, 0.4, 0.5, 0);
+    const pB = projectTable3D(
+      pose,
+      0.4 + WALLET_CARD_SPEC.widthM / pose.bedWidthM,
+      0.5,
+      0
+    );
+    const check = checkWalletCardScale(pose, { x: pA.x, y: pA.y }, { x: pB.x, y: pB.y });
+    expect(check).not.toBeNull();
+    expect(check!.measuredMm).toBeCloseTo(85.6, 0);
+    expect(check!.accuracyPct).toBe(100);
   });
 });

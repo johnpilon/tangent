@@ -7,6 +7,7 @@ import {
   Eye,
   EyeOff,
   RotateCcw,
+  ScanEye,
   X,
   XCircle,
 } from 'lucide-react';
@@ -25,6 +26,7 @@ interface DrillCoachBarProps {
   onRecordMade: () => void;
   onRecordMissed: () => void;
   onResetStepBalls: () => void;
+  onArSpotSetup: () => void;
   onScanAfterShot: () => void;
   onDismissGrade?: () => void;
   onExitDrill: () => void;
@@ -41,6 +43,7 @@ export default function DrillCoachBar({
   onRecordMade,
   onRecordMissed,
   onResetStepBalls,
+  onArSpotSetup,
   onScanAfterShot,
   onDismissGrade,
   onExitDrill,
@@ -111,6 +114,16 @@ export default function DrillCoachBar({
                 )}
               </span>
             )}
+
+            <button
+              type="button"
+              onClick={onArSpotSetup}
+              title="Project AR target rings onto a real table to set up this drill"
+              className="h-7 px-2 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-xs font-semibold flex items-center gap-1 transition-colors"
+            >
+              <ScanEye className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">AR Setup</span>
+            </button>
 
             <button
               type="button"

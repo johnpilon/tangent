@@ -1,5 +1,6 @@
 import type {
   BallStyleId,
+  BallType,
   ClothColorId,
   FeltPoint,
   TableBrandId,
@@ -351,3 +352,40 @@ export const SNOOKER_SPOTS = {
   pink: { u: 0.75, v: 0.5 },
   black: { u: 0.909, v: 0.5 }, // 12.75 in from top cushion
 } as const;
+
+export interface BallMetaInfo {
+  color: string;
+  isCue: boolean;
+  isStripe: boolean;
+  label: string;
+}
+
+export const BALL_META: Record<BallType, BallMetaInfo> = {
+  cue: { color: '#FAF7EF', isCue: true, isStripe: false, label: 'Cue' },
+  '1': { color: '#F5C400', isCue: false, isStripe: false, label: '1' },
+  '2': { color: '#0B4FA8', isCue: false, isStripe: false, label: '2' },
+  '3': { color: '#D61F1F', isCue: false, isStripe: false, label: '3' },
+  '4': { color: '#4B1E78', isCue: false, isStripe: false, label: '4' },
+  '5': { color: '#F25C19', isCue: false, isStripe: false, label: '5' },
+  '6': { color: '#0D6E38', isCue: false, isStripe: false, label: '6' },
+  '7': { color: '#7A141E', isCue: false, isStripe: false, label: '7' },
+  '8': { color: '#141416', isCue: false, isStripe: false, label: '8' },
+  '9': { color: '#F5C400', isCue: false, isStripe: true, label: '9' },
+  '10': { color: '#0B4FA8', isCue: false, isStripe: true, label: '10' },
+  '11': { color: '#D61F1F', isCue: false, isStripe: true, label: '11' },
+  '12': { color: '#4B1E78', isCue: false, isStripe: true, label: '12' },
+  '13': { color: '#F25C19', isCue: false, isStripe: true, label: '13' },
+  '14': { color: '#0D6E38', isCue: false, isStripe: true, label: '14' },
+  '15': { color: '#7A141E', isCue: false, isStripe: true, label: '15' },
+  red: { color: '#C81919', isCue: false, isStripe: false, label: 'R' },
+  yellow: { color: '#F5C400', isCue: false, isStripe: false, label: 'Y' },
+  green: { color: '#0B6E38', isCue: false, isStripe: false, label: 'G' },
+  brown: { color: '#7C421C', isCue: false, isStripe: false, label: 'Br' },
+  blue: { color: '#0D52B3', isCue: false, isStripe: false, label: 'Bl' },
+  pink: { color: '#EB6FA4', isCue: false, isStripe: false, label: 'P' },
+  black: { color: '#141416', isCue: false, isStripe: false, label: 'Bk' },
+};
+
+export function getBallLabel(ballType: BallType): string {
+  return BALL_META[ballType]?.label ?? String(ballType);
+}

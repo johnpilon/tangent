@@ -919,13 +919,24 @@ export function detectBallsFromWarpedPixels(
       if (rgbDist < rgbThresh) continue;
 
       const [ph, ps, pv] = rgbToHsv(r, g, b);
-      // Reject soft cloth shadows (same hue as cloth, just slightly darker)
-      const isClothShadow =
+      // Lambertian shadow-aware rejection: drop shadows preserve cloth chromaticity ratio
+      // while attenuating luminance; preserve near-black 8-balls (pv <= 0.14 && low sat).
+      const clothNorm2 = cloth.r * cloth.r + cloth.g * cloth.g + cloth.b * cloth.b;
+      let isClothShadow =
         cloth.s > 0.18 &&
         ps > 0.18 &&
         hueDiff(ph, cloth.h) < hueThresh &&
         pv < cloth.v &&
-        pv > cloth.v * 0.42;
+        pv > cloth.v * 0.28;
+      if (!isClothShadow && clothNorm2 > 100 && pv > 0.14) {
+        const k = (r * cloth.r + g * cloth.g + b * cloth.b) / clothNorm2;
+        if (k >= 0.26 && k <= 1.08) {
+          const resid = Math.hypot(r - k * cloth.r, g - k * cloth.g, b - k * cloth.b);
+          if (resid < 19 && (cloth.s < 0.18 || hueDiff(ph, cloth.h) < Math.max(22, hueThresh))) {
+            isClothShadow = true;
+          }
+        }
+      }
 
       if (!isClothShadow) {
         fg[y * w + x] = 1;
@@ -1055,10 +1066,10 @@ export function detectBallsFromWarpedPixels(
       const bh = maxY - minY + 1;
       const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
 
-      // Single isolated ball blob
+      // Single isolated ball blob: blend centroid with bbox center to avoid stripe/shadow pull
       if (area <= expectedArea * 1.75 && bw <= maxR * 2.5 && bh <= maxR * 2.5 && aspect < 1.85) {
-        const cx = sumX / area;
-        const cy = sumY / area;
+        const cx = (sumX / area) * 0.55 + ((minX + maxX) * 0.5) * 0.45;
+        const cy = (sumY / area) * 0.55 + ((minY + maxY) * 0.5) * 0.45;
         const estR = Math.max(minR, Math.min(maxR, Math.sqrt(area / Math.PI)));
         const cand = inspectCircle(cx, cy, estR, area);
         if (cand) candidates.push(cand);

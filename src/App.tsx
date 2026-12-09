@@ -9,6 +9,7 @@ import {
   Palette,
   Redo2,
   RotateCw,
+  ScanEye,
   Target,
   Trash2,
   Undo2,
@@ -68,6 +69,7 @@ import DrillCoachBar from '@/components/DrillCoachBar';
 import ShotLabBar from '@/components/ShotLabBar';
 import StudioDrawer, { type DrawerTab } from '@/components/StudioDrawer';
 import TableScannerModal, { type ScanImportPayload } from '@/components/TableScannerModal';
+import ArSpotterModal from '@/components/ArSpotterModal';
 
 const MAX_HISTORY = 40;
 
@@ -128,6 +130,7 @@ export default function App() {
 
   // Camera Table Scanner + Cinematic Real->Virtual Crossfade + Before/After Drill Grade
   const [scannerOpen, setScannerOpen] = useState(false);
+  const [arSpotterOpen, setArSpotterOpen] = useState(false);
   const [scannerDrillMode, setScannerDrillMode] = useState(false);
   const [scanOverlayUrl, setScanOverlayUrl] = useState<string | null>(null);
   const [scanOverlayOpacity, setScanOverlayOpacity] = useState(0);
@@ -1012,6 +1015,18 @@ export default function App() {
 
             <button
               type="button"
+              data-testid="ar-spot-button"
+              onClick={() => setArSpotterOpen(true)}
+              title="Live 3D AR Ball Spotter (Virtual → Real Table)"
+              aria-label="AR Ball Spotter"
+              className="h-7 px-2 rounded-lg flex items-center gap-1 text-xs font-medium text-emerald-300 hover:text-white hover:bg-emerald-500/20 transition-colors"
+            >
+              <ScanEye className="w-3.5 h-3.5" />
+              <span className="hidden md:inline">AR Spot</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => openDrawer('drills')}
               title="Drills Library"
               aria-label="Drills Library"
@@ -1149,6 +1164,7 @@ export default function App() {
             setScanOverlayUrl(null);
             loadDrillStep(activeDrill, drillStepIndex);
           }}
+          onArSpotSetup={() => setArSpotterOpen(true)}
           onScanAfterShot={() => {
             setScannerDrillMode(true);
             setScannerOpen(true);
@@ -1458,6 +1474,21 @@ export default function App() {
         isDrillAfterShotMode={scannerDrillMode}
         onClose={() => setScannerOpen(false)}
         onImport={handleScannerImport}
+      />
+
+      {/* Live 3D AR Ball Spotter (Virtual -> Real Table with Green-Ring Verification) */}
+      <ArSpotterModal
+        open={arSpotterOpen}
+        balls={activeFrame.balls}
+        annotations={
+          currentDrillStep && showDrillGuide
+            ? [...currentDrillStep.guideAnnotations, ...activeFrame.annotations]
+            : activeFrame.annotations
+        }
+        tableSizeId={prefs.tableSizeId}
+        clothColorId={prefs.clothColorId}
+        activeDrillName={activeDrill?.name ?? null}
+        onClose={() => setArSpotterOpen(false)}
       />
 
       {toastMsg && (
