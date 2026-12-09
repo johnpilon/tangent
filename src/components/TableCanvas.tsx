@@ -1058,7 +1058,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             draggable={false}
           />
 
-          {/* Layer 1.5: Scanned Real Table Photo Crossfade (aligned 1:1 to exact felt rectangle, underneath rails!) */}
+          {/* Layer 1.5: Scanned Real Table Photo Crossfade (aligned 1:1 to exact felt rectangle, subtle edge feather!) */}
           {scanOverlayUrl && (
             <img
               src={scanOverlayUrl}
@@ -1071,6 +1071,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 width: `${(TABLE_ARTWORK.felt.width / TABLE_ARTWORK.width) * 100}%`,
                 height: `${(TABLE_ARTWORK.felt.height / TABLE_ARTWORK.height) * 100}%`,
                 opacity: scanOverlayOpacity,
+                boxShadow: 'inset 0 0 18px rgba(0, 0, 0, 0.45)',
                 transition: scanOverlayAnimated
                   ? 'opacity 1450ms cubic-bezier(0.22, 1, 0.36, 1)'
                   : 'none',

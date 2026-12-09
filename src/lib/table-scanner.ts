@@ -1,5 +1,6 @@
 import type {
   BallType,
+  ClothColorId,
   DrillStep,
   FeltPoint,
   PlacedBall,
@@ -14,6 +15,12 @@ export interface ImagePoint {
 }
 
 export type QuadCorners = [ImagePoint, ImagePoint, ImagePoint, ImagePoint]; // TL, TR, BR, BL
+
+export interface AutoCornerResult {
+  corners: QuadCorners;
+  confidence: number; // 0..1
+  autoDetected: boolean;
+}
 export type Matrix3x3 = [
   number, number, number,
   number, number, number,
@@ -241,16 +248,222 @@ function median(values: number[]): number {
   return sorted[sorted.length >> 1];
 }
 
+// ---------- High-Precision Automatic 4-Corner Detector (Hull + Line Intersection) ----------
+
+function cross2D(o: ImagePoint, a: ImagePoint, b: ImagePoint): number {
+  return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+}
+
+/** Andrew's Monotone Chain 2D Convex Hull in CCW order */
+function convexHull(points: readonly ImagePoint[]): ImagePoint[] {
+  if (points.length <= 3) return [...points];
+  const sorted = [...points].sort((a, b) => (a.x === b.x ? a.y - b.y : a.x - b.x));
+  const lower: ImagePoint[] = [];
+  for (const p of sorted) {
+    while (lower.length >= 2 && cross2D(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: ImagePoint[] = [];
+  for (let i = sorted.length - 1; i >= 0; i--) {
+    const p = sorted[i];
+    while (upper.length >= 2 && cross2D(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+function quadAreaOf(q: QuadCorners): number {
+  return (
+    0.5 *
+    Math.abs(
+      q[0].x * q[1].y + q[1].x * q[2].y + q[2].x * q[3].y + q[3].x * q[0].y -
+        (q[0].y * q[1].x + q[1].y * q[2].x + q[2].y * q[3].x + q[3].y * q[0].x)
+    )
+  );
+}
+
+/** Find maximum-area inscribed quadrilateral on a convex polygon via coordinate ascent */
+function maxAreaQuadOnHull(hull: readonly ImagePoint[]): QuadCorners {
+  const n = hull.length;
+  if (n <= 4) {
+    return [hull[0], hull[1 % n], hull[2 % n], hull[3 % n]];
+  }
+
+  let bestIdx: [number, number, number, number] = [
+    0,
+    Math.floor(n / 4),
+    Math.floor(n / 2),
+    Math.floor((3 * n) / 4),
+  ];
+  let bestArea = quadAreaOf([hull[bestIdx[0]], hull[bestIdx[1]], hull[bestIdx[2]], hull[bestIdx[3]]]);
+
+  // Multi-start coordinate ascent over 4 ordered vertices on the hull (exact for convex polygons)
+  const starts = Math.min(8, n);
+  for (let s = 0; s < starts; s++) {
+    const offset = Math.floor((s * n) / starts);
+    const idx: [number, number, number, number] = [
+      offset % n,
+      (offset + Math.floor(n / 4)) % n,
+      (offset + Math.floor(n / 2)) % n,
+      (offset + Math.floor((3 * n) / 4)) % n,
+    ];
+
+    for (let iter = 0; iter < 12; iter++) {
+      let improved = false;
+      for (let slot = 0; slot < 4; slot++) {
+        let localBest = idx[slot];
+        let localArea = quadAreaOf([hull[idx[0]], hull[idx[1]], hull[idx[2]], hull[idx[3]]]);
+        for (let cand = 0; cand < n; cand++) {
+          if (cand === idx[(slot + 1) % 4] || cand === idx[(slot + 2) % 4] || cand === idx[(slot + 3) % 4]) {
+            continue;
+          }
+          const trial: [number, number, number, number] = [...idx];
+          trial[slot] = cand;
+          const area = quadAreaOf([hull[trial[0]], hull[trial[1]], hull[trial[2]], hull[trial[3]]]);
+          if (area > localArea + 1e-3) {
+            localArea = area;
+            localBest = cand;
+          }
+        }
+        if (localBest !== idx[slot]) {
+          idx[slot] = localBest;
+          improved = true;
+        }
+      }
+      if (!improved) break;
+    }
+
+    const finalArea = quadAreaOf([hull[idx[0]], hull[idx[1]], hull[idx[2]], hull[idx[3]]]);
+    if (finalArea > bestArea) {
+      bestArea = finalArea;
+      bestIdx = [...idx];
+    }
+  }
+
+  // Keep vertices sorted in cyclic hull order
+  const ordered = [...bestIdx].sort((a, b) => a - b);
+  return [hull[ordered[0]], hull[ordered[1]], hull[ordered[2]], hull[ordered[3]]];
+}
+
+interface Line2D {
+  /** Normalized line equation: nx * x + ny * y + d = 0 with nx^2 + ny^2 = 1 */
+  nx: number;
+  ny: number;
+  d: number;
+}
+
+function lineFromTwoPoints(a: ImagePoint, b: ImagePoint): Line2D {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  const len = Math.hypot(dx, dy) || 1;
+  const nx = -dy / len;
+  const ny = dx / len;
+  return { nx, ny, d: -(nx * a.x + ny * a.y) };
+}
+
+/** 2D Total Least Squares (PCA) straight-line fit with 1 outlier-rejection pass */
+function fitLineRobust(pts: readonly ImagePoint[], fallback: Line2D): Line2D {
+  const fitOnce = (subset: readonly ImagePoint[]): Line2D | null => {
+    if (subset.length < 6) return null;
+    let mx = 0, my = 0;
+    for (const p of subset) { mx += p.x; my += p.y; }
+    mx /= subset.length;
+    my /= subset.length;
+
+    let sxx = 0, sxy = 0, syy = 0;
+    for (const p of subset) {
+      const dx = p.x - mx;
+      const dy = p.y - my;
+      sxx += dx * dx;
+      sxy += dx * dy;
+      syy += dy * dy;
+    }
+    // Smallest eigenvector of 2x2 covariance matrix gives exact unit normal (nx, ny)
+    const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy);
+    // Principal axis along theta; normal is theta + pi/2
+    const nx = -Math.sin(theta);
+    const ny = Math.cos(theta);
+    return { nx, ny, d: -(nx * mx + ny * my) };
+  };
+
+  const first = fitOnce(pts);
+  if (!first) return fallback;
+
+  // Reject boundary points perturbed by balls touching a cushion (> 2.2px residual)
+  const inliers = pts.filter((p) => Math.abs(first.nx * p.x + first.ny * p.y + first.d) <= 2.2);
+  return fitOnce(inliers) ?? first;
+}
+
+function intersectLines(l1: Line2D, l2: Line2D): ImagePoint | null {
+  const det = l1.nx * l2.ny - l1.ny * l2.nx;
+  if (Math.abs(det) < 1e-5) return null;
+  return {
+    x: (l1.ny * l2.d - l2.ny * l1.d) / det,
+    y: (l2.nx * l1.d - l1.nx * l2.d) / det,
+  };
+}
+
+/** Order 4 arbitrary corners consistently as [TL, TR, BR, BL] (clockwise in Y-down image coords) */
+function orderQuadClockwise(pts: QuadCorners): QuadCorners {
+  const cx = (pts[0].x + pts[1].x + pts[2].x + pts[3].x) / 4;
+  const cy = (pts[0].y + pts[1].y + pts[2].y + pts[3].y) / 4;
+
+  // Sort clockwise in Y-down coordinates (increasing atan2)
+  const sorted = [...pts].sort(
+    (a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx)
+  );
+
+  // Rotate so top-left corner (smallest x + y) is index 0
+  let tlIdx = 0;
+  let minSum = Infinity;
+  for (let i = 0; i < 4; i++) {
+    const s = sorted[i].x + sorted[i].y;
+    if (s < minSum) {
+      minSum = s;
+      tlIdx = i;
+    }
+  }
+  const cw: QuadCorners = [
+    sorted[tlIdx],
+    sorted[(tlIdx + 1) % 4],
+    sorted[(tlIdx + 2) % 4],
+    sorted[(tlIdx + 3) % 4],
+  ];
+
+  // If photographed vertically from an end rail (side edges much longer than top/bottom),
+  // rotate so the long table rails always align to the horizontal 2:1 bed!
+  const topLen = Math.hypot(cw[1].x - cw[0].x, cw[1].y - cw[0].y);
+  const botLen = Math.hypot(cw[2].x - cw[3].x, cw[2].y - cw[3].y);
+  const leftLen = Math.hypot(cw[3].x - cw[0].x, cw[3].y - cw[0].y);
+  const rightLen = Math.hypot(cw[2].x - cw[1].x, cw[2].y - cw[1].y);
+  const avgHoriz = (topLen + botLen) / 2;
+  const avgVert = (leftLen + rightLen) / 2;
+
+  if (avgVert > avgHoriz * 1.18) {
+    return [cw[3], cw[0], cw[1], cw[2]];
+  }
+  return cw;
+}
+
 /**
- * Cloth-agnostic automatic 4-corner estimator for a skewed table photo.
- * Learns the dominant cloth color from the center region, masks cloth pixels,
- * and finds extreme TL, TR, BR, BL vertices as a smart starting quad for user fine-tuning.
+ * Automatic high-precision 4-corner detector for skewed/rotated pool table photos:
+ * 1. Multi-patch medoid cloth color estimation (immune to balls in the center)
+ * 2. Largest central connected cloth region (ignores background clutter)
+ * 3. Exact 2D convex hull + max-area quadrilateral
+ * 4. Robust straight-line fitting along the 4 cushion edges (skipping corner & side pocket cutouts)
+ *    and intersecting the 4 lines to recover the exact inner corner pocket intersections!
  */
-export function estimateTableCorners(
+export function detectTableCornersAuto(
   pixels: Uint8ClampedArray,
   w: number,
   h: number
-): QuadCorners {
+): AutoCornerResult {
   const fallback: QuadCorners = [
     { x: w * 0.16, y: h * 0.2 },
     { x: w * 0.84, y: h * 0.2 },
@@ -258,91 +471,318 @@ export function estimateTableCorners(
     { x: w * 0.1, y: h * 0.82 },
   ];
 
-  // Sample central 36% of image to learn cloth color robustly
+  // Work on a compact grid (~260px wide) for <10ms execution even on huge mobile photos
+  const scale = Math.min(1, 260 / Math.max(w, h));
+  const gw = Math.max(64, Math.round(w * scale));
+  const gh = Math.max(48, Math.round(h * scale));
+  const invScaleX = w / gw;
+  const invScaleY = h / gh;
+
+  const sampleRgb = (gx: number, gy: number): [number, number, number] => {
+    const sx = Math.min(w - 1, Math.floor(gx * invScaleX));
+    const sy = Math.min(h - 1, Math.floor(gy * invScaleY));
+    const i = (sy * w + sx) * 4;
+    return [pixels[i], pixels[i + 1], pixels[i + 2]];
+  };
+
+  // 1. Multi-patch medoid cloth color estimation across 3x3 central patches
+  const patchColors: Array<[number, number, number]> = [];
+  for (let py = 0; py < 3; py++) {
+    for (let px = 0; px < 3; px++) {
+      const cx0 = Math.floor(gw * (0.26 + px * 0.16));
+      const cx1 = Math.floor(gw * (0.42 + px * 0.16));
+      const cy0 = Math.floor(gh * (0.26 + py * 0.16));
+      const cy1 = Math.floor(gh * (0.42 + py * 0.16));
+      const rs: number[] = [];
+      const gs: number[] = [];
+      const bs: number[] = [];
+      for (let y = cy0; y < cy1; y += 2) {
+        for (let x = cx0; x < cx1; x += 2) {
+          const [r, g, b] = sampleRgb(x, y);
+          rs.push(r);
+          gs.push(g);
+          bs.push(b);
+        }
+      }
+      if (rs.length > 0) {
+        patchColors.push([median(rs), median(gs), median(bs)]);
+      }
+    }
+  }
+  if (patchColors.length === 0) {
+    return { corners: fallback, confidence: 0, autoDetected: false };
+  }
+
+  // Pick medoid patch (most representative cloth color, unaffected by cue ball or 8-ball!)
+  let clothRgb = patchColors[0];
+  let bestMedoidDist = Infinity;
+  for (let i = 0; i < patchColors.length; i++) {
+    let sum = 0;
+    for (let j = 0; j < patchColors.length; j++) {
+      sum += Math.hypot(
+        patchColors[i][0] - patchColors[j][0],
+        patchColors[i][1] - patchColors[j][1],
+        patchColors[i][2] - patchColors[j][2]
+      );
+    }
+    if (sum < bestMedoidDist) {
+      bestMedoidDist = sum;
+      clothRgb = patchColors[i];
+    }
+  }
+  const [clothH, clothS, clothV] = rgbToHsv(clothRgb[0], clothRgb[1], clothRgb[2]);
+
+  // 2. Build binary cloth mask
+  const mask = new Uint8Array(gw * gh);
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      const [r, g, b] = sampleRgb(x, y);
+      const [ph, ps, pv] = rgbToHsv(r, g, b);
+      const isCloth =
+        clothS > 0.18
+          ? hueDiff(ph, clothH) < 26 &&
+            ps > Math.max(0.12, clothS * 0.42) &&
+            pv > Math.max(0.1, clothV * 0.32) &&
+            pv < Math.min(0.98, clothV * 1.65)
+          : Math.hypot(r - clothRgb[0], g - clothRgb[1], b - clothRgb[2]) < 38;
+      if (isCloth) mask[y * gw + x] = 1;
+    }
+  }
+
+  // 3. Keep ONLY the largest connected component overlapping the center of the photo
+  const compId = new Int32Array(gw * gh);
+  const queue = new Int32Array(gw * gh);
+  let nextId = 1;
+  let bestComp = 0;
+  let bestCompSize = 0;
+
+  for (let y = 1; y < gh - 1; y++) {
+    for (let x = 1; x < gw - 1; x++) {
+      const idx = y * gw + x;
+      if (!mask[idx] || compId[idx] !== 0) continue;
+
+      const cid = nextId++;
+      let head = 0, tail = 0;
+      queue[tail++] = idx;
+      compId[idx] = cid;
+      let count = 0;
+      let minX = x, maxX = x, minY = y, maxY = y;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        count++;
+        const cx = cur % gw;
+        const cy = (cur - cx) / gw;
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+
+        if (cx > 0 && mask[cur - 1] && !compId[cur - 1]) { compId[cur - 1] = cid; queue[tail++] = cur - 1; }
+        if (cx < gw - 1 && mask[cur + 1] && !compId[cur + 1]) { compId[cur + 1] = cid; queue[tail++] = cur + 1; }
+        if (cy > 0 && mask[cur - gw] && !compId[cur - gw]) { compId[cur - gw] = cid; queue[tail++] = cur - gw; }
+        if (cy < gh - 1 && mask[cur + gw] && !compId[cur + gw]) { compId[cur + gw] = cid; queue[tail++] = cur + gw; }
+      }
+
+      const overlapsCenter =
+        maxX > gw * 0.3 && minX < gw * 0.7 && maxY > gh * 0.3 && minY < gh * 0.7;
+      if (overlapsCenter && count > bestCompSize) {
+        bestCompSize = count;
+        bestComp = cid;
+      }
+    }
+  }
+
+  if (bestComp === 0 || bestCompSize < gw * gh * 0.08) {
+    return { corners: fallback, confidence: 0.15, autoDetected: false };
+  }
+
+  // 4. Extract outer boundary points of the largest cloth component
+  const boundary: ImagePoint[] = [];
+  for (let y = 1; y < gh - 1; y++) {
+    for (let x = 1; x < gw - 1; x++) {
+      const idx = y * gw + x;
+      if (compId[idx] !== bestComp) continue;
+      if (
+        compId[idx - 1] !== bestComp ||
+        compId[idx + 1] !== bestComp ||
+        compId[idx - gw] !== bestComp ||
+        compId[idx + gw] !== bestComp
+      ) {
+        boundary.push({ x, y });
+      }
+    }
+  }
+
+  if (boundary.length < 24) {
+    return { corners: fallback, confidence: 0.2, autoDetected: false };
+  }
+
+  // 5. Convex hull + exact max-area quadrilateral
+  const hull = convexHull(boundary);
+  const approxQuad = maxAreaQuadOnHull(hull);
+  const approxArea = quadAreaOf(approxQuad);
+  if (approxArea < gw * gh * 0.08) {
+    return { corners: fallback, confidence: 0.2, autoDetected: false };
+  }
+
+  // 6. Fit 4 robust cushion edge lines along straight middle stretches (ignoring corner & side pocket cutouts!)
+  const quadCx =
+    (approxQuad[0].x + approxQuad[1].x + approxQuad[2].x + approxQuad[3].x) / 4;
+  const quadCy =
+    (approxQuad[0].y + approxQuad[1].y + approxQuad[2].y + approxQuad[3].y) / 4;
+  const diag = Math.hypot(gw, gh);
+  const edgeLines: Line2D[] = [];
+  let totalEdgeInliers = 0;
+
+  for (let e = 0; e < 4; e++) {
+    const a = approxQuad[e];
+    const b = approxQuad[(e + 1) % 4];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 1;
+    const rawLine = lineFromTwoPoints(a, b);
+    // Orient normal to point OUTWARD (away from table centroid) so real cushion pixels lie >= -2.5px outward
+    const midX = (a.x + b.x) / 2;
+    const midY = (a.y + b.y) / 2;
+    const sign = rawLine.nx * (midX - quadCx) + rawLine.ny * (midY - quadCy) >= 0 ? 1 : -1;
+    const fallbackLine: Line2D = {
+      nx: rawLine.nx * sign,
+      ny: rawLine.ny * sign,
+      d: rawLine.d * sign,
+    };
+
+    const maxOutward = Math.max(10, diag * 0.055);
+    const edgePts: ImagePoint[] = [];
+
+    for (let i = 0; i < boundary.length; i++) {
+      const p = boundary[i];
+      const t = ((p.x - a.x) * dx + (p.y - a.y) * dy) / (len * len);
+      // Skip corner pocket cutouts near ends (0..0.14 & 0.86..1.0) and side-pocket dip near middle (0.44..0.56)
+      if (t < 0.14 || t > 0.86) continue;
+      if (t > 0.44 && t < 0.56) continue;
+      // Positive = outward toward true rail past notched hull chord
+      const signedOutward = fallbackLine.nx * p.x + fallbackLine.ny * p.y + fallbackLine.d;
+      if (signedOutward >= -3.0 && signedOutward <= maxOutward) {
+        edgePts.push(p);
+      }
+    }
+
+    totalEdgeInliers += edgePts.length;
+    edgeLines.push(fitLineRobust(edgePts, fallbackLine));
+  }
+
+  // Intersect adjacent cushion lines to recover true corner-pocket intersections!
+  const refinedGrid: ImagePoint[] = [];
+  for (let i = 0; i < 4; i++) {
+    const prevLine = edgeLines[(i + 3) % 4];
+    const currLine = edgeLines[i];
+    const inter = intersectLines(prevLine, currLine);
+    const hullPt = approxQuad[i];
+
+    if (
+      inter &&
+      Math.hypot(inter.x - hullPt.x, inter.y - hullPt.y) <= diag * 0.12 &&
+      inter.x >= -gw * 0.05 &&
+      inter.x <= gw * 1.05 &&
+      inter.y >= -gh * 0.05 &&
+      inter.y <= gh * 1.05
+    ) {
+      refinedGrid.push({
+        x: Math.max(0, Math.min(gw - 1, inter.x)),
+        y: Math.max(0, Math.min(gh - 1, inter.y)),
+      });
+    } else {
+      refinedGrid.push(hullPt);
+    }
+  }
+
+  // Scale back to full photo coordinates & order cleanly [TL, TR, BR, BL]
+  const fullCorners: QuadCorners = [
+    { x: refinedGrid[0].x * invScaleX, y: refinedGrid[0].y * invScaleY },
+    { x: refinedGrid[1].x * invScaleX, y: refinedGrid[1].y * invScaleY },
+    { x: refinedGrid[2].x * invScaleX, y: refinedGrid[2].y * invScaleY },
+    { x: refinedGrid[3].x * invScaleX, y: refinedGrid[3].y * invScaleY },
+  ];
+
+  const ordered = orderQuadClockwise(fullCorners);
+  const fillRatio = Math.min(1, bestCompSize / Math.max(1, approxArea));
+  const inlierCoverage = Math.min(1, totalEdgeInliers / Math.max(40, boundary.length * 0.45));
+  const confidence = Number((0.45 * fillRatio + 0.55 * inlierCoverage).toFixed(2));
+
+  return {
+    corners: ordered,
+    confidence,
+    autoDetected: confidence >= 0.55,
+  };
+}
+
+export function estimateTableCorners(
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number
+): QuadCorners {
+  return detectTableCornersAuto(pixels, w, h).corners;
+}
+
+// ---------- Automatic Cloth Color Matching (Syncs Virtual Cushions & Felt to Real Photo!) ----------
+
+const CLOTH_PRESET_HSV: ReadonlyArray<{ id: ClothColorId; h: number; s: number; v: number }> = [
+  { id: 'classic-green', h: 145, s: 0.85, v: 0.36 },
+  { id: 'tournament-blue', h: 211, s: 0.78, v: 0.54 },
+  { id: 'electric-blue', h: 214, s: 0.84, v: 0.72 },
+  { id: 'burgundy', h: 345, s: 0.68, v: 0.42 },
+  { id: 'shark-grey', h: 215, s: 0.08, v: 0.35 },
+  { id: 'camel', h: 29, s: 0.48, v: 0.54 },
+];
+
+/**
+ * Classify the dominant cloth color on the warped overhead real table photo into the
+ * closest Tangent cloth preset so virtual cushions & felt seamlessly match the real photo!
+ */
+export function detectClothColorPreset(
+  warpedPixels: Uint8ClampedArray,
+  w: number,
+  h: number
+): ClothColorId {
   const rs: number[] = [];
   const gs: number[] = [];
   const bs: number[] = [];
-  const step = Math.max(2, Math.floor(Math.min(w, h) / 90));
+  const stepX = Math.max(4, Math.floor(w / 80));
+  const stepY = Math.max(4, Math.floor(h / 40));
 
-  for (let y = Math.floor(h * 0.32); y < Math.floor(h * 0.68); y += step) {
-    for (let x = Math.floor(w * 0.32); x < Math.floor(w * 0.68); x += step) {
+  for (let y = Math.floor(h * 0.12); y < Math.floor(h * 0.88); y += stepY) {
+    for (let x = Math.floor(w * 0.12); x < Math.floor(w * 0.88); x += stepX) {
       const i = (y * w + x) * 4;
-      rs.push(pixels[i]);
-      gs.push(pixels[i + 1]);
-      bs.push(pixels[i + 2]);
+      rs.push(warpedPixels[i]);
+      gs.push(warpedPixels[i + 1]);
+      bs.push(warpedPixels[i + 2]);
     }
   }
 
-  const clothR = median(rs);
-  const clothG = median(gs);
-  const clothB = median(bs);
-  const [clothH, clothS, clothV] = rgbToHsv(clothR, clothG, clothB);
+  const mr = median(rs);
+  const mg = median(gs);
+  const mb = median(bs);
+  const [ch, cs, cv] = rgbToHsv(mr, mg, mb);
 
-  // Collect cloth-matching pixels on a coarse grid
-  const clothPts: ImagePoint[] = [];
-  const scanStep = Math.max(2, Math.floor(Math.min(w, h) / 140));
+  if (cs < 0.16) return 'shark-grey';
 
-  for (let y = scanStep; y < h - scanStep; y += scanStep) {
-    for (let x = scanStep; x < w - scanStep; x += scanStep) {
-      const i = (y * w + x) * 4;
-      const r = pixels[i];
-      const g = pixels[i + 1];
-      const b = pixels[i + 2];
-      const [ph, ps, pv] = rgbToHsv(r, g, b);
+  let bestId: ClothColorId = 'classic-green';
+  let bestScore = Infinity;
 
-      const isCloth =
-        clothS > 0.16
-          ? hueDiff(ph, clothH) < 28 && Math.abs(ps - clothS) < 0.35 && Math.abs(pv - clothV) < 0.35
-          : Math.hypot(r - clothR, g - clothG, b - clothB) < 42;
-
-      if (isCloth) clothPts.push({ x, y });
+  for (const preset of CLOTH_PRESET_HSV) {
+    if (preset.id === 'shark-grey') continue;
+    const score =
+      hueDiff(ch, preset.h) * 1.45 +
+      Math.abs(cs - preset.s) * 45 +
+      Math.abs(cv - preset.v) * 60;
+    if (score < bestScore) {
+      bestScore = score;
+      bestId = preset.id;
     }
   }
 
-  if (clothPts.length < 60) return fallback;
-
-  // Reject outliers (5th/95th percentile bounding check via extreme diagonal projections)
-  let tl = clothPts[0];
-  let tr = clothPts[0];
-  let br = clothPts[0];
-  let bl = clothPts[0];
-  let minSum = Infinity;
-  let maxSum = -Infinity;
-  let maxDiff = -Infinity;
-  let minDiff = Infinity;
-
-  for (let i = 0; i < clothPts.length; i++) {
-    const p = clothPts[i];
-    const sum = p.x + p.y;
-    const diff = p.x - p.y;
-    if (sum < minSum) {
-      minSum = sum;
-      tl = p;
-    }
-    if (sum > maxSum) {
-      maxSum = sum;
-      br = p;
-    }
-    if (diff > maxDiff) {
-      maxDiff = diff;
-      tr = p;
-    }
-    if (diff < minDiff) {
-      minDiff = diff;
-      bl = p;
-    }
-  }
-
-  // Sanity check: quad area should be at least 12% of photo area
-  const quadArea =
-    0.5 *
-    Math.abs(
-      tl.x * tr.y + tr.x * br.y + br.x * bl.y + bl.x * tl.y -
-        (tl.y * tr.x + tr.y * br.x + br.y * bl.x + bl.y * tl.x)
-    );
-  if (quadArea < w * h * 0.12) return fallback;
-
-  return [tl, tr, br, bl];
+  return bestId;
 }
 
 // ---------- Adaptive Ball Detector & Classifier on Warped Overhead Felt ----------

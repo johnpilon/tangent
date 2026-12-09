@@ -24,6 +24,8 @@ import {
   applyHomography,
   computeHomography,
   detectBallsFromWarpedPixels,
+  detectClothColorPreset,
+  detectTableCornersAuto,
   gradeDrillOutcome,
   WARP_HEIGHT,
   WARP_WIDTH,
@@ -402,5 +404,81 @@ describe('table scanner: homography, ball detection & drill grading', () => {
     const scratch = gradeDrillOutcome([], stopDrillStep, '8ft');
     expect(scratch.verdict).toBe('scratch');
     expect(scratch.passed).toBe(false);
+  });
+
+  it('automatically finds all 4 inner corners on a skewed, tilted table even with pocket notches & clutter', () => {
+    const W = 480;
+    const H = 320;
+    const buf = new Uint8ClampedArray(W * H * 4);
+    // Dark brown floor background
+    for (let i = 0; i < W * H; i++) {
+      buf[i * 4] = 35;
+      buf[i * 4 + 1] = 24;
+      buf[i * 4 + 2] = 18;
+      buf[i * 4 + 3] = 255;
+    }
+
+    // Skewed + rotated trapezoid with known ground-truth corners
+    const truth: QuadCorners = [
+      { x: 96, y: 74 },  // TL
+      { x: 392, y: 58 }, // TR
+      { x: 434, y: 248 }, // BR
+      { x: 52, y: 266 }, // BL
+    ];
+
+    const pointInQuad = (px: number, py: number, q: QuadCorners) => {
+      for (let i = 0; i < 4; i++) {
+        const a = q[i];
+        const b = q[(i + 1) % 4];
+        const cross = (b.x - a.x) * (py - a.y) - (b.y - a.y) * (px - a.x);
+        if (cross < 0) return false;
+      }
+      return true;
+    };
+
+    // Paint green felt inside trapezoid + cut out dark corner & side pocket notches + random background clutter
+    for (let y = 0; y < H; y++) {
+      for (let x = 0; x < W; x++) {
+        const idx = (y * W + x) * 4;
+        if (pointInQuad(x, y, truth)) {
+          // Cut circular corner pocket notches so corners have no green pixels!
+          const inPocket = truth.some((c) => Math.hypot(x - c.x, y - c.y) < 12);
+          if (inPocket) {
+            buf[idx] = 8; buf[idx + 1] = 8; buf[idx + 2] = 10;
+          } else {
+            buf[idx] = 16; buf[idx + 1] = 105; buf[idx + 2] = 52;
+          }
+        } else if (x < 28 && y < 28) {
+          // Disconnected green sign in background corner (must be ignored!)
+          buf[idx] = 16; buf[idx + 1] = 105; buf[idx + 2] = 52;
+        }
+      }
+    }
+
+    const res = detectTableCornersAuto(buf, W, H);
+    expect(res.autoDetected).toBe(true);
+    expect(res.confidence).toBeGreaterThan(0.65);
+
+    // Every auto-detected corner should recover the exact corner-pocket intersection within 6px!
+    for (let i = 0; i < 4; i++) {
+      const err = Math.hypot(res.corners[i].x - truth[i].x, res.corners[i].y - truth[i].y);
+      expect(err).toBeLessThan(6.5);
+    }
+  });
+
+  it('auto-matches real table cloth colors to the closest Tangent preset', () => {
+    const makeCloth = (r: number, g: number, b: number) => {
+      const buf = new Uint8ClampedArray(120 * 60 * 4);
+      for (let i = 0; i < 120 * 60; i++) {
+        buf[i * 4] = r; buf[i * 4 + 1] = g; buf[i * 4 + 2] = b; buf[i * 4 + 3] = 255;
+      }
+      return detectClothColorPreset(buf, 120, 60);
+    };
+
+    expect(makeCloth(14, 96, 48)).toBe('classic-green');
+    expect(makeCloth(26, 86, 146)).toBe('tournament-blue');
+    expect(makeCloth(108, 32, 48)).toBe('burgundy');
+    expect(makeCloth(84, 88, 92)).toBe('shark-grey');
+    expect(makeCloth(142, 108, 72)).toBe('camel');
   });
 });

@@ -742,12 +742,17 @@ export default function App() {
     [activeDrill]
   );
 
-  // Import scanned real table photo: populate balls + run smooth Real -> Virtual crossfade!
+  // Import scanned real table photo: populate balls + sync cloth color + run smooth Real -> Virtual crossfade!
   const handleScannerImport = useCallback(
-    ({ balls, warpedPhotoUrl, isDrillAfterShot }: ScanImportPayload) => {
+    ({ balls, warpedPhotoUrl, isDrillAfterShot, detectedClothColor }: ScanImportPayload) => {
       clearReplay();
       pushUndo();
       const sanitized = sanitizeAllBalls(balls, prefs.tableSizeId);
+
+      // Sync virtual cloth & cushion bumper color to match the real photo seamlessly!
+      if (detectedClothColor) {
+        setPrefs((p) => ({ ...p, clothColorId: detectedClothColor }));
+      }
 
       // Start with the real flattened table photo at 100%, then smoothly dissolve to virtual cloth!
       setScanOverlayUrl(warpedPhotoUrl);

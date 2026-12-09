@@ -3,6 +3,7 @@ import {
   Camera,
   Check,
   ChevronLeft,
+  Crop,
   Image as ImageIcon,
   Plus,
   RotateCw,
@@ -14,6 +15,7 @@ import {
 import type {
   BallStyleId,
   BallType,
+  ClothColorId,
   DrillStep,
   PlacedBall,
   TableSizeId,
@@ -23,7 +25,8 @@ import {
   computeHomography,
   createDemoSkewedTablePhoto,
   detectBallsFromWarpedPixels,
-  estimateTableCorners,
+  detectClothColorPreset,
+  detectTableCornersAuto,
   WARP_HEIGHT,
   WARP_WIDTH,
   warpPixelsPerspective,
@@ -31,7 +34,7 @@ import {
   type ImagePoint,
   type QuadCorners,
 } from '@/lib/table-scanner';
-import { TABLE_SIZES } from '@/lib/table-spec';
+import { CLOTH_COLORS, TABLE_SIZES } from '@/lib/table-spec';
 import Ball from './Ball';
 
 const POOL_TYPES: BallType[] = [
@@ -46,6 +49,7 @@ export interface ScanImportPayload {
   balls: PlacedBall[];
   warpedPhotoUrl: string;
   isDrillAfterShot: boolean;
+  detectedClothColor?: ClothColorId;
 }
 
 interface TableScannerModalProps {
@@ -88,6 +92,9 @@ export default function TableScannerModal({
   const [warpedPixels, setWarpedPixels] = useState<Uint8ClampedArray | null>(null);
   const [sensitivity, setSensitivity] = useState(0.5);
   const [detectedBalls, setDetectedBalls] = useState<DetectedBall[]>([]);
+  const [detectedCloth, setDetectedCloth] = useState<ClothColorId | null>(null);
+  const [syncClothColor, setSyncClothColor] = useState(true);
+  const [autoCornerConfidence, setAutoCornerConfidence] = useState<number>(0);
   const [editingBallId, setEditingBallId] = useState<string | null>(null);
   const [overlayOpacity, setOverlayOpacity] = useState(0.9);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -113,9 +120,50 @@ export default function TableScannerModal({
     setActiveCornerIdx(null);
   }, [open]);
 
-  // Load any photo URL/File onto an offscreen canvas (downscaled cleanly to <= 1200px wide for instant speed)
+  const runWarpAndDetectOn = useCallback(
+    (srcCanvas: HTMLCanvasElement, targetCorners: QuadCorners, sens: number) => {
+      const ctx = srcCanvas.getContext('2d')!;
+      const srcData = ctx.getImageData(0, 0, srcCanvas.width, srcCanvas.height);
+      const warped = warpPixelsPerspective(
+        srcData.data,
+        srcCanvas.width,
+        srcCanvas.height,
+        targetCorners,
+        WARP_WIDTH,
+        WARP_HEIGHT
+      );
+      if (!warped) return false;
+
+      const wCanvas = document.createElement('canvas');
+      wCanvas.width = WARP_WIDTH;
+      wCanvas.height = WARP_HEIGHT;
+      const wCtx = wCanvas.getContext('2d')!;
+      const outImgData = new ImageData(new Uint8ClampedArray(warped), WARP_WIDTH, WARP_HEIGHT);
+      wCtx.putImageData(outImgData, 0, 0);
+
+      setWarpedPixels(warped);
+      setWarpedDataUrl(wCanvas.toDataURL('image/jpeg', 0.92));
+
+      const matchedCloth = detectClothColorPreset(warped, WARP_WIDTH, WARP_HEIGHT);
+      setDetectedCloth(matchedCloth);
+
+      const detected = detectBallsFromWarpedPixels(
+        warped,
+        WARP_WIDTH,
+        WARP_HEIGHT,
+        tableSizeId,
+        sens
+      );
+      setDetectedBalls(detected);
+      setEditingBallId(null);
+      return true;
+    },
+    [tableSizeId]
+  );
+
+  // Load any photo URL/File onto an offscreen canvas -> AUTO-DETECT 4 corners -> AUTO-FLATTEN & DETECT BALLS!
   const loadPhotoFromUrl = useCallback(
-    (url: string, presetCorners?: QuadCorners) => {
+    (url: string) => {
       setIsProcessing(true);
       const img = new Image();
       img.onload = () => {
@@ -132,14 +180,19 @@ export default function TableScannerModal({
         sourceCanvasRef.current = off;
 
         const imgData = ctx.getImageData(0, 0, w, h);
-        const estimated = presetCorners
-          ? (presetCorners.map((p) => ({ x: p.x * scale, y: p.y * scale })) as QuadCorners)
-          : estimateTableCorners(imgData.data, w, h);
+        const auto = detectTableCornersAuto(imgData.data, w, h);
 
         setPhotoSrc(off.toDataURL('image/jpeg', 0.92));
         setPhotoSize({ w, h });
-        setCorners(estimated);
-        setPhase('align');
+        setCorners(auto.corners);
+        setAutoCornerConfidence(auto.confidence);
+
+        // When automatic 4-corner detection succeeds cleanly, jump straight to Verify (with Adjust Corners 1 tap away!)
+        if (auto.autoDetected && runWarpAndDetectOn(off, auto.corners, sensitivity)) {
+          setPhase('verify');
+        } else {
+          setPhase('align');
+        }
         setIsProcessing(false);
       };
       img.onerror = () => {
@@ -147,7 +200,7 @@ export default function TableScannerModal({
       };
       img.src = url;
     },
-    []
+    [runWarpAndDetectOn, sensitivity]
   );
 
   const handleFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -164,8 +217,9 @@ export default function TableScannerModal({
   };
 
   const handleTryDemoPhoto = () => {
+    // Runs genuine automatic 4-corner detection on the skewed demo photo (no hardcoded corners!)
     const demo = createDemoSkewedTablePhoto();
-    loadPhotoFromUrl(demo.dataUrl, demo.corners);
+    loadPhotoFromUrl(demo.dataUrl);
   };
 
   // Draw live 2.5x magnifying loupe while dragging a corner handle on mobile!
@@ -254,7 +308,9 @@ export default function TableScannerModal({
     if (!src) return;
     const ctx = src.getContext('2d')!;
     const data = ctx.getImageData(0, 0, src.width, src.height);
-    setCorners(estimateTableCorners(data.data, src.width, src.height));
+    const auto = detectTableCornersAuto(data.data, src.width, src.height);
+    setCorners(auto.corners);
+    setAutoCornerConfidence(auto.confidence);
   };
 
   const handleWarpAndDetect = () => {
@@ -263,41 +319,9 @@ export default function TableScannerModal({
     setIsProcessing(true);
 
     requestAnimationFrame(() => {
-      const ctx = src.getContext('2d')!;
-      const srcData = ctx.getImageData(0, 0, src.width, src.height);
-      const warped = warpPixelsPerspective(
-        srcData.data,
-        src.width,
-        src.height,
-        corners,
-        WARP_WIDTH,
-        WARP_HEIGHT
-      );
-      if (!warped) {
-        setIsProcessing(false);
-        return;
+      if (runWarpAndDetectOn(src, corners, sensitivity)) {
+        setPhase('verify');
       }
-
-      const wCanvas = document.createElement('canvas');
-      wCanvas.width = WARP_WIDTH;
-      wCanvas.height = WARP_HEIGHT;
-      const wCtx = wCanvas.getContext('2d')!;
-      const outImgData = new ImageData(new Uint8ClampedArray(warped), WARP_WIDTH, WARP_HEIGHT);
-      wCtx.putImageData(outImgData, 0, 0);
-
-      setWarpedPixels(warped);
-      setWarpedDataUrl(wCanvas.toDataURL('image/jpeg', 0.92));
-
-      const detected = detectBallsFromWarpedPixels(
-        warped,
-        WARP_WIDTH,
-        WARP_HEIGHT,
-        tableSizeId,
-        sensitivity
-      );
-      setDetectedBalls(detected);
-      setEditingBallId(null);
-      setPhase('verify');
       setIsProcessing(false);
     });
   };
@@ -368,6 +392,7 @@ export default function TableScannerModal({
       balls,
       warpedPhotoUrl: warpedDataUrl,
       isDrillAfterShot: isDrillAfterShotMode,
+      detectedClothColor: syncClothColor && detectedCloth ? detectedCloth : undefined,
     });
     onClose();
   };
@@ -682,6 +707,40 @@ export default function TableScannerModal({
           {/* STEP 3: VERIFY & 1-TAP BALL CORRECTION */}
           {phase === 'verify' && warpedDataUrl && (
             <div className="space-y-3.5">
+              {/* Auto-Corner Status + Auto Cloth-Color Sync Bar */}
+              <div className="flex items-center justify-between gap-2 flex-wrap rounded-xl bg-zinc-900/80 border border-white/10 px-3 py-2">
+                <div className="flex items-center gap-2 flex-wrap text-xs">
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-emerald-300 font-semibold">
+                    Auto-corners {Math.round(autoCornerConfidence * 100)}%
+                  </span>
+                  {detectedCloth && (
+                    <label className="flex items-center gap-1.5 text-zinc-300 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={syncClothColor}
+                        onChange={(e) => setSyncClothColor(e.target.checked)}
+                        className="accent-emerald-500 w-3.5 h-3.5"
+                      />
+                      <span
+                        className="w-3 h-3 rounded-full border border-white/30 inline-block"
+                        style={{ backgroundColor: CLOTH_COLORS[detectedCloth].swatch }}
+                      />
+                      <span>Match {CLOTH_COLORS[detectedCloth].label} rails &amp; felt</span>
+                    </label>
+                  )}
+                </div>
+
+                <button
+                  type="button"
+                  data-testid="scanner-adjust-corners-btn"
+                  onClick={() => setPhase('align')}
+                  className="h-7 px-2.5 rounded-lg bg-white/5 hover:bg-white/15 border border-white/10 text-[11px] font-semibold text-zinc-200 flex items-center gap-1"
+                >
+                  <Crop className="w-3 h-3 text-emerald-300" />
+                  <span>Adjust Corners</span>
+                </button>
+              </div>
+
               <div className="relative rounded-2xl overflow-hidden border border-white/15 bg-black">
                 <img
                   src={warpedDataUrl}
