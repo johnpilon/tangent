@@ -44,8 +44,10 @@ function cueForCutAngle(obj: FeltPoint, pocket: FeltPoint, cutDeg: number, distD
   const dx = (pocket.u - obj.u) * 8;
   const dy = (pocket.v - obj.v) * 4;
   const baseAngle = Math.atan2(dy, dx);
-  // Cue sits behind object ball (baseAngle + pi) rotated by cutDeg toward bottom-left
-  const cueAngle = baseAngle + Math.PI - (cutDeg * Math.PI) / 180;
+  // Cue sits behind object ball (baseAngle + pi) rotated clockwise (+cutDeg in screen Y-down coords)
+  // so cue approaches from the left/upper-left, cutting the ball left-to-right into top-right corner
+  // and deflecting naturally downward-right along the 90-deg tangent line.
+  const cueAngle = baseAngle + Math.PI + (cutDeg * Math.PI) / 180;
   const cu = obj.u + (Math.cos(cueAngle) * distDiamonds) / 8;
   const cv = obj.v + (Math.sin(cueAngle) * distDiamonds) / 4;
   return { u: Number(cu.toFixed(5)), v: Number(cv.toFixed(5)) };

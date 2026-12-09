@@ -46,7 +46,7 @@ export default function DrillCoachBar({
     <div className="flex-shrink-0 z-30 px-2 sm:px-4 pt-1">
       <div className="mx-auto max-w-4xl rounded-2xl bg-zinc-900/92 border border-emerald-500/30 backdrop-blur-md shadow-xl overflow-hidden">
         {/* Compact Header Strip */}
-        <div className="px-3 py-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="px-3 py-2 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
             {/* Inline Mini Cue Ball Tip Graphic */}
             <svg width="28" height="28" viewBox="-16 -16 32 32" className="flex-shrink-0">
@@ -66,16 +66,16 @@ export default function DrillCoachBar({
                 <span className="text-xs sm:text-sm font-semibold text-white truncate">
                   {drill.name}
                 </span>
-                <span className="text-[11px] font-medium text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded-full">
+                <span className="text-[11px] font-medium text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded-full whitespace-nowrap">
                   {describeCueTip(step.cueTip.tipX, step.cueTip.tipY)} · {SPEED_LABELS[step.cueTip.speed]}
                 </span>
               </div>
-              <p className="text-[11px] sm:text-xs text-zinc-300 truncate mt-0.5">{step.goal}</p>
+              <p className="text-[11px] sm:text-xs text-zinc-300 line-clamp-2 sm:truncate mt-0.5">{step.goal}</p>
             </div>
           </div>
 
           {/* Right Controls: Score + Guide Toggle + Expand + Exit */}
-          <div className="flex items-center gap-1 flex-shrink-0">
+          <div className="flex items-center justify-between sm:justify-end gap-1 flex-shrink-0">
             <button
               type="button"
               onClick={onRecordMade}
