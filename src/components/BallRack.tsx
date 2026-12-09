@@ -32,9 +32,11 @@ interface BallRackProps {
   isSnooker?: boolean;
   isDraggingTableBall: boolean;
   isOverRemoveZone: boolean;
+  floating?: boolean;
   removeZoneRef: React.RefObject<HTMLDivElement>;
   onToggleBall: (ballType: BallType) => void;
   onDropFromRack: (ballType: BallType, clientX: number, clientY: number) => void;
+  onRackLiftChange?: (lifting: boolean) => void;
 }
 
 export default function BallRack({
@@ -43,9 +45,11 @@ export default function BallRack({
   isSnooker = false,
   isDraggingTableBall,
   isOverRemoveZone,
+  floating = false,
   removeZoneRef,
   onToggleBall,
   onDropFromRack,
+  onRackLiftChange,
 }: BallRackProps) {
   const activeSet = new Set(activeBallTypes);
   const redCountOnTable = activeBallTypes.filter((t) => t === 'red').length;
@@ -104,15 +108,21 @@ export default function BallRack({
           } catch {
             // ignore
           }
-          setLiftedBall({ ballType: drag.ballType, x: e.clientX, y: e.clientY });
+          onRackLiftChange?.(true);
+          setLiftedBall({ ballType: drag.ballType, x: e.clientX, y: e.clientY - 38 });
         }
       } else if (Math.hypot(dx, dy) > 6) {
         drag.isLifted = true;
+        onRackLiftChange?.(true);
         setLiftedBall({ ballType: drag.ballType, x: e.clientX, y: e.clientY });
       }
     } else {
       e.preventDefault();
-      setLiftedBall({ ballType: drag.ballType, x: e.clientX, y: e.clientY });
+      setLiftedBall({
+        ballType: drag.ballType,
+        x: e.clientX,
+        y: drag.isTouch ? e.clientY - 38 : e.clientY,
+      });
     }
   };
 
@@ -130,21 +140,24 @@ export default function BallRack({
 
     const wasLifted = drag.isLifted;
     const wasScrolled = drag.abortedToScroll;
-    const { ballType, clientX, clientY } = drag;
+    const { ballType, clientX, clientY, isTouch } = drag;
 
     dragRef.current = null;
     setLiftedBall(null);
+    if (wasLifted) onRackLiftChange?.(false);
 
     if (wasLifted) {
-      onDropFromRack(ballType, clientX, clientY);
+      onDropFromRack(ballType, clientX, isTouch ? clientY - 38 : clientY);
     } else if (!wasScrolled) {
       onToggleBall(ballType);
     }
   };
 
   const handlePointerCancel = () => {
+    const wasLifted = dragRef.current?.isLifted;
     dragRef.current = null;
     setLiftedBall(null);
+    if (wasLifted) onRackLiftChange?.(false);
   };
 
   return (
@@ -172,25 +185,29 @@ export default function BallRack({
       <div
         ref={removeZoneRef}
         data-testid="ball-rack"
-        className="relative flex-shrink-0 z-30 px-2 sm:px-4 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1"
+        className={`relative flex-shrink-0 z-30 transition-opacity duration-150 ${
+          floating
+            ? 'px-2'
+            : 'px-2 sm:px-4 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1'
+        } ${liftedBall ? 'opacity-15 pointer-events-none' : 'opacity-100'}`}
       >
         <div className="mx-auto max-w-3xl relative">
           {isDraggingTableBall ? (
             <div
               data-testid="remove-drop-zone"
-              className={`h-[52px] rounded-2xl border flex items-center justify-center gap-2 text-sm font-medium transition-all duration-150 ${
+              className={`h-[48px] rounded-2xl border flex items-center justify-center gap-2 text-xs sm:text-sm font-semibold transition-all duration-150 ${
                 isOverRemoveZone
-                  ? 'bg-rose-500/25 border-rose-400/70 text-rose-100 scale-[1.01] shadow-lg shadow-rose-950/50'
-                  : 'bg-zinc-900/90 border-white/10 text-zinc-400 backdrop-blur-md'
+                  ? 'bg-rose-500/30 border-rose-400/80 text-rose-100 scale-[1.01] shadow-lg shadow-rose-950/60 backdrop-blur-xl'
+                  : 'bg-zinc-950/82 border-white/15 text-zinc-300 backdrop-blur-xl'
               }`}
             >
               <Trash2 className={`w-4 h-4 ${isOverRemoveZone ? 'text-rose-300' : 'text-zinc-400'}`} />
               <span>
-                {isOverRemoveZone ? 'Release to return ball to rack' : 'Drag down here to return to rack'}
+                {isOverRemoveZone ? 'Release to return ball to rack' : 'Drop down here to return to rack'}
               </span>
             </div>
           ) : (
-            <div className="relative rounded-2xl bg-zinc-900/90 border border-white/10 backdrop-blur-md shadow-2xl overflow-hidden">
+            <div className="relative rounded-2xl bg-zinc-950/82 border border-white/15 backdrop-blur-xl shadow-2xl overflow-hidden">
               <div className="pointer-events-none absolute inset-y-0 left-0 w-4 bg-gradient-to-r from-zinc-900/95 to-transparent z-10 md:hidden" />
               <div className="pointer-events-none absolute inset-y-0 right-0 w-4 bg-gradient-to-l from-zinc-900/95 to-transparent z-10 md:hidden" />
 

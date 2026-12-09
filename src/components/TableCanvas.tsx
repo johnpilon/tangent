@@ -94,6 +94,7 @@ interface TableCanvasProps {
   onDeleteAnnotation: (id: string) => void;
   onRequestTextInput: (felt: FeltPoint) => void;
   onZoomChange?: (zoom: number) => void;
+  onInteractingChange?: (active: boolean) => void;
 }
 
 interface BallDragState {
@@ -203,6 +204,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     onDeleteAnnotation,
     onRequestTextInput,
     onZoomChange,
+    onInteractingChange,
   },
   ref
 ) {
@@ -215,6 +217,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [draggedBallId, setDraggedBallId] = useState<string | null>(null);
+  const [dragStagePos, setDragStagePos] = useState<{ x: number; y: number } | null>(null);
   const [draftPreview, setDraftPreview] = useState<DraftAnnotationPreview | null>(null);
   const [cueChainPoints, setCueChainPoints] = useState<FeltPoint[]>([]);
   const [cueChainCursor, setCueChainCursor] = useState<FeltPoint | null>(null);
@@ -282,8 +285,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     setPan({ x: 0, y: 0 });
   }, [isPortrait]);
 
-  const padX = stageSize.width >= 768 ? 24 : 6;
-  const padY = stageSize.width >= 768 ? 16 : 6;
+  const padX = stageSize.width >= 768 ? 20 : 2;
+  const padY = stageSize.width >= 768 ? 14 : 4;
   const availW = Math.max(180, stageSize.width - padX * 2);
   const availH = Math.max(180, stageSize.height - padY * 2);
 
@@ -390,6 +393,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       const pointerPx = clientToTablePx(e.clientX, e.clientY);
       const ballPx = feltToTablePx({ u: ball.u, v: ball.v });
+      const stageRect = stageRef.current?.getBoundingClientRect();
+      if (stageRect) {
+        setDragStagePos({ x: e.clientX - stageRect.left, y: e.clientY - stageRect.top });
+      }
 
       ballDragRef.current = {
         ballId: ball.id,
@@ -398,9 +405,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         lastPx: ballPx,
       };
       setDraggedBallId(ball.id);
+      onInteractingChange?.(true);
       onBallDragStart();
     },
-    [clientToTablePx, onBallDragStart, onBallRemove, onSelectAnnotation, replaySimulation, toolMode]
+    [clientToTablePx, onBallDragStart, onBallRemove, onInteractingChange, onSelectAnnotation, replaySimulation, toolMode]
   );
 
   const handleBallPointerMove = useCallback(
@@ -411,6 +419,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       e.preventDefault();
       e.stopPropagation();
       onBallDragMoveClient(e.clientX, e.clientY);
+      const stageRect = stageRef.current?.getBoundingClientRect();
+      if (stageRect) {
+        setDragStagePos({ x: e.clientX - stageRect.left, y: e.clientY - stageRect.top });
+      }
 
       const pointerPx = clientToTablePx(e.clientX, e.clientY);
       const desiredPx: TablePoint = {
@@ -446,9 +458,11 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       ballDragRef.current = null;
       setDraggedBallId(null);
+      setDragStagePos(null);
+      onInteractingChange?.(false);
       onBallDragEndClient(ballId, e.clientX, e.clientY);
     },
-    [onBallDragEndClient]
+    [onBallDragEndClient, onInteractingChange]
   );
 
   const handleStartDragCurveControl = useCallback(
@@ -630,6 +644,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       if (toolMode === 'shoot') {
         if (replaySimulation) return;
         aimDraggingRef.current = e.pointerId;
+        onInteractingChange?.(true);
         try {
           e.currentTarget.setPointerCapture(e.pointerId);
         } catch {
@@ -695,11 +710,13 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         freehandPoints: [snap.point],
         startBallId: snap.ball?.id,
       };
+      onInteractingChange?.(true);
     },
     [
       clientToTablePx,
       onAimChange,
       onDeleteAnnotation,
+      onInteractingChange,
       onRequestTextInput,
       onSelectAnnotation,
       replaySimulation,
@@ -811,6 +828,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       if (aimDraggingRef.current === e.pointerId) {
         aimDraggingRef.current = null;
+        onInteractingChange?.(false);
         try {
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
             e.currentTarget.releasePointerCapture(e.pointerId);
@@ -834,6 +852,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       const gesture = drawGestureRef.current;
       if (!gesture || gesture.pointerId !== e.pointerId) return;
       drawGestureRef.current = null;
+      onInteractingChange?.(false);
 
       try {
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -1467,6 +1486,183 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           </svg>
         </div>
       </div>
+
+      {/* 2.5x Live Optical Precision Magnifier Loupe while dragging any ball */}
+      {(() => {
+        if (!draggedBallId || !dragStagePos || isOverRemoveZone) return null;
+        const activeBall = renderedBalls.find((b) => b.id === draggedBallId);
+        if (!activeBall) return null;
+
+        const bPx = feltToTablePx({ u: activeBall.u, v: activeBall.v });
+        const loupeSize = 118;
+        const halfSpan = 62; // ~2.5x magnification on mobile screens
+        const lx = Math.max(loupeSize / 2 + 10, Math.min(stageSize.width - loupeSize / 2 - 10, dragStagePos.x));
+        const above = dragStagePos.y > loupeSize + 44;
+        const ly = above ? dragStagePos.y - 98 : dragStagePos.y + 98;
+
+        const dX = activeBall.u * 8;
+        const dY = activeBall.v * 4;
+        const nearDiamond =
+          Math.abs(dX - Math.round(dX * 2) / 2) < 0.08 &&
+          Math.abs(dY - Math.round(dY * 2) / 2) < 0.08;
+
+        const nearbyBalls = renderedBalls.filter((b) => {
+          const p = feltToTablePx({ u: b.u, v: b.v });
+          return Math.hypot(p.x - bPx.x, p.y - bPx.y) <= halfSpan + ballRadiusPx * 1.6;
+        });
+
+        return (
+          <div
+            data-testid="ball-drag-loupe"
+            className="absolute z-50 pointer-events-none select-none flex flex-col items-center"
+            style={{
+              left: `${lx}px`,
+              top: `${ly}px`,
+              transform: 'translate(-50%, -50%)',
+            }}
+          >
+            <div
+              className={`relative rounded-full overflow-hidden shadow-[0_14px_38px_rgba(0,0,0,0.85)] border-[2.5px] transition-colors ${
+                nearDiamond
+                  ? 'border-emerald-400 ring-2 ring-emerald-400/35'
+                  : 'border-sky-300/90 ring-2 ring-sky-400/25'
+              }`}
+              style={{ width: `${loupeSize}px`, height: `${loupeSize}px` }}
+            >
+              <svg
+                width={loupeSize}
+                height={loupeSize}
+                viewBox={`${bPx.x - halfSpan} ${bPx.y - halfSpan} ${halfSpan * 2} ${halfSpan * 2}`}
+                style={{
+                  transform: isPortrait ? 'rotate(-90deg)' : undefined,
+                }}
+              >
+                <rect
+                  x={bPx.x - halfSpan}
+                  y={bPx.y - halfSpan}
+                  width={halfSpan * 2}
+                  height={halfSpan * 2}
+                  fill="#0b0e11"
+                />
+                <image
+                  href={brunswickClothPng}
+                  x="0"
+                  y="0"
+                  width={TABLE_ARTWORK.width}
+                  height={TABLE_ARTWORK.height}
+                  style={{
+                    filter: clothPreset.cssFilter === 'none' ? undefined : clothPreset.cssFilter,
+                  }}
+                />
+                <image
+                  href={brunswickRailsPng}
+                  x="0"
+                  y="0"
+                  width={TABLE_ARTWORK.width}
+                  height={TABLE_ARTWORK.height}
+                  style={{
+                    filter: brandPreset.railCssFilter === 'none' ? undefined : brandPreset.railCssFilter,
+                  }}
+                />
+                {/* Fine diamond alignment crosslines inside magnifier */}
+                {[1, 2, 3, 4, 5, 6, 7].map((d) => {
+                  const gx = TABLE_ARTWORK.felt.left + (d / 8) * TABLE_ARTWORK.felt.width;
+                  if (Math.abs(gx - bPx.x) > halfSpan) return null;
+                  return (
+                    <line
+                      key={`lx-${d}`}
+                      x1={gx}
+                      y1={TABLE_ARTWORK.felt.top}
+                      x2={gx}
+                      y2={TABLE_ARTWORK.felt.bottom}
+                      stroke="rgba(255,255,255,0.22)"
+                      strokeWidth={0.9}
+                      strokeDasharray="3 4"
+                    />
+                  );
+                })}
+                {[1, 2, 3].map((d) => {
+                  const gy = TABLE_ARTWORK.felt.top + (d / 4) * TABLE_ARTWORK.felt.height;
+                  if (Math.abs(gy - bPx.y) > halfSpan) return null;
+                  return (
+                    <line
+                      key={`ly-${d}`}
+                      x1={TABLE_ARTWORK.felt.left}
+                      y1={gy}
+                      x2={TABLE_ARTWORK.felt.right}
+                      y2={gy}
+                      stroke="rgba(255,255,255,0.22)"
+                      strokeWidth={0.9}
+                      strokeDasharray="3 4"
+                    />
+                  );
+                })}
+
+                {/* Zoomed nearby & active balls */}
+                {nearbyBalls.map((b) => {
+                  const bp = feltToTablePx({ u: b.u, v: b.v });
+                  return (
+                    <g key={b.id} transform={`translate(${bp.x}, ${bp.y})`}>
+                      <Ball
+                        ballType={b.ballType}
+                        radius={ballRadiusPx}
+                        ballStyle={ballStyleId}
+                        counterRotateDeg={counterRotateDeg}
+                        isDragging={b.id === activeBall.id}
+                      />
+                    </g>
+                  );
+                })}
+
+                {/* Hairline optical center reticle */}
+                <line
+                  x1={bPx.x - halfSpan}
+                  y1={bPx.y}
+                  x2={bPx.x - ballRadiusPx - 3}
+                  y2={bPx.y}
+                  stroke="rgba(255,255,255,0.55)"
+                  strokeWidth={0.9}
+                />
+                <line
+                  x1={bPx.x + ballRadiusPx + 3}
+                  y1={bPx.y}
+                  x2={bPx.x + halfSpan}
+                  y2={bPx.y}
+                  stroke="rgba(255,255,255,0.55)"
+                  strokeWidth={0.9}
+                />
+                <line
+                  x1={bPx.x}
+                  y1={bPx.y - halfSpan}
+                  x2={bPx.x}
+                  y2={bPx.y - ballRadiusPx - 3}
+                  stroke="rgba(255,255,255,0.55)"
+                  strokeWidth={0.9}
+                />
+                <line
+                  x1={bPx.x}
+                  y1={bPx.y + ballRadiusPx + 3}
+                  x2={bPx.x}
+                  y2={bPx.y + halfSpan}
+                  stroke="rgba(255,255,255,0.55)"
+                  strokeWidth={0.9}
+                />
+              </svg>
+            </div>
+
+            {/* Live Diamond Coordinate Readout Chip */}
+            <div
+              className={`-mt-2.5 px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums shadow-lg border backdrop-blur-md ${
+                nearDiamond
+                  ? 'bg-emerald-500 text-zinc-950 border-emerald-200'
+                  : 'bg-zinc-950/92 text-sky-200 border-sky-400/45'
+              }`}
+            >
+              D {dX.toFixed(1)} × {dY.toFixed(1)}
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 });

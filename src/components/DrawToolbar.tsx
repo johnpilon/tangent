@@ -1,5 +1,4 @@
 import {
-  MousePointer2,
   MoveUpRight,
   Waypoints,
   Spline,
@@ -11,7 +10,6 @@ import {
   Eraser,
   Magnet,
   Trash2,
-  Zap,
 } from 'lucide-react';
 import type { StrokeStyle, ToolMode } from '@/types/tangent';
 
@@ -28,12 +26,10 @@ const TOOLS: Array<{
   id: ToolMode;
   label: string;
   short: string;
-  icon: typeof MousePointer2;
+  icon: typeof MoveUpRight;
   defaultColor?: string;
   defaultStyle?: StrokeStyle;
 }> = [
-  { id: 'move', label: 'Move Balls & Select', short: 'Move', icon: MousePointer2 },
-  { id: 'shoot', label: 'Physics Shot Lab (Aim, Spin & Replay)', short: 'Shoot', icon: Zap },
   {
     id: 'object-line',
     label: 'Object Shot Arrow',
@@ -218,7 +214,7 @@ export default function DrawToolbar({
       )}
 
       {/* Main Tool Strip */}
-      <div className="max-w-full rounded-2xl bg-zinc-900/90 border border-white/10 backdrop-blur-md shadow-xl px-1.5 py-1 overflow-x-auto no-scrollbar">
+      <div className="max-w-full rounded-2xl bg-zinc-950/85 border border-white/15 backdrop-blur-xl shadow-2xl px-1.5 py-1 overflow-x-auto no-scrollbar">
         <div className="flex items-center gap-0.5 sm:gap-1">
           {TOOLS.map(({ id, label, short, icon: Icon, defaultColor, defaultStyle }) => {
             const active = toolMode === id;

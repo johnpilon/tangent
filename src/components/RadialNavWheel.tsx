@@ -1,0 +1,464 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  Bookmark,
+  Camera,
+  Disc,
+  Download,
+  Grid3X3,
+  Palette,
+  RotateCw,
+  ScanEye,
+  Sparkles,
+  Target,
+  Trash2,
+  X,
+} from 'lucide-react';
+
+export interface RadialWheelAction {
+  id: 'ar' | 'scan' | 'drills' | 'spin' | 'table' | 'save';
+  label: string;
+  subLabel: string;
+  icon: typeof Camera;
+  accentBg: string;
+  accentBorder: string;
+  accentText: string;
+  active?: boolean;
+}
+
+interface RadialNavWheelProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  hidden?: boolean;
+  activeDrill: boolean;
+  spinEnabled: boolean;
+  showDiamondGrid: boolean;
+  isPortrait: boolean;
+  canClear: boolean;
+  onOpenArSpotter: () => void;
+  onOpenScanner: () => void;
+  onOpenDrills: () => void;
+  onToggleSpin: () => void;
+  onOpenTableStyle: () => void;
+  onOpenSaveShare: () => void;
+  onToggleGrid: () => void;
+  onToggleRotate: () => void;
+  onExportPng: () => void;
+  onClearAll: () => void;
+}
+
+/**
+ * Tangent Magic Radial Command Wheel:
+ * - Lives as one glowing orb in the bottom-right thumb zone (zero wasted table pixels!)
+ * - Supports BOTH tap-to-fan-open AND press-hold-drag-flick release in one fluid thumb gesture!
+ * - Uses a curved upper-left radial arc (175° -> 92°) + compact inner utility strip so it
+ *   NEVER clips off the right or bottom edge of any phone screen.
+ */
+export default function RadialNavWheel({
+  open,
+  onOpenChange,
+  hidden = false,
+  activeDrill,
+  spinEnabled,
+  showDiamondGrid,
+  isPortrait,
+  canClear,
+  onOpenArSpotter,
+  onOpenScanner,
+  onOpenDrills,
+  onToggleSpin,
+  onOpenTableStyle,
+  onOpenSaveShare,
+  onToggleGrid,
+  onToggleRotate,
+  onExportPng,
+  onClearAll,
+}: RadialNavWheelProps) {
+  const [hoveredId, setHoveredId] = useState<RadialWheelAction['id'] | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const holdRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    flickMode: boolean;
+    timer: ReturnType<typeof setTimeout> | null;
+    openedOnDown: boolean;
+  } | null>(null);
+
+  const actions: RadialWheelAction[] = [
+    {
+      id: 'ar',
+      label: 'AR Spot',
+      subLabel: '3D Real Table',
+      icon: ScanEye,
+      accentBg: 'bg-emerald-500/20',
+      accentBorder: 'border-emerald-400/60',
+      accentText: 'text-emerald-300',
+    },
+    {
+      id: 'scan',
+      label: 'Scan',
+      subLabel: 'Photo → Table',
+      icon: Camera,
+      accentBg: 'bg-sky-500/20',
+      accentBorder: 'border-sky-400/60',
+      accentText: 'text-sky-300',
+    },
+    {
+      id: 'drills',
+      label: 'Drills',
+      subLabel: 'Pro Library',
+      icon: Target,
+      accentBg: activeDrill ? 'bg-emerald-500/35' : 'bg-teal-500/20',
+      accentBorder: activeDrill ? 'border-emerald-300' : 'border-teal-400/55',
+      accentText: 'text-teal-200',
+      active: activeDrill,
+    },
+    {
+      id: 'spin',
+      label: 'Spin',
+      subLabel: 'English & Speed',
+      icon: Disc,
+      accentBg: spinEnabled ? 'bg-indigo-500/35' : 'bg-indigo-500/20',
+      accentBorder: spinEnabled ? 'border-indigo-300' : 'border-indigo-400/55',
+      accentText: 'text-indigo-200',
+      active: spinEnabled,
+    },
+    {
+      id: 'table',
+      label: 'Table',
+      subLabel: 'Cloth & Brands',
+      icon: Palette,
+      accentBg: 'bg-amber-500/20',
+      accentBorder: 'border-amber-400/55',
+      accentText: 'text-amber-200',
+    },
+    {
+      id: 'save',
+      label: 'Save',
+      subLabel: 'Share Link',
+      icon: Bookmark,
+      accentBg: 'bg-emerald-500/25',
+      accentBorder: 'border-emerald-400/55',
+      accentText: 'text-emerald-200',
+    },
+  ];
+
+  // Radial polar coordinates fanning up-and-left from the bottom-right hub!
+  // Angle convention: 0° = right, 90° = up, 180° = left (screen dx = cos, dy = -sin)
+  // Two clean concentric arcs so all 6 buttons have generous 54px thumb spacing & zero overlap!
+  const itemOffsets: Array<{ x: number; y: number }> = [
+    // Outer ring (4 flagship actions fanning cleanly ABOVE the bottom dock!)
+    { x: -10, y: -162 },  // AR Spot
+    { x: -78, y: -146 },  // Scan
+    { x: -134, y: -106 }, // Drills
+    { x: -156, y: -48 },  // Spin (clears bottom dock completely!)
+    // Inner ring (2 studio actions nestled cleanly inside)
+    { x: -76, y: -68 },   // Table Style
+    { x: -6, y: -90 },    // Save & Share
+  ];
+
+  const runAction = useCallback(
+    (id: RadialWheelAction['id']) => {
+      onOpenChange(false);
+      setHoveredId(null);
+      if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+        try {
+          navigator.vibrate(12);
+        } catch {
+          // ignore
+        }
+      }
+      switch (id) {
+        case 'ar':
+          onOpenArSpotter();
+          break;
+        case 'scan':
+          onOpenScanner();
+          break;
+        case 'drills':
+          onOpenDrills();
+          break;
+        case 'spin':
+          onToggleSpin();
+          break;
+        case 'table':
+          onOpenTableStyle();
+          break;
+        case 'save':
+          onOpenSaveShare();
+          break;
+      }
+    },
+    [
+      onOpenArSpotter,
+      onOpenChange,
+      onOpenDrills,
+      onOpenSaveShare,
+      onOpenScanner,
+      onOpenTableStyle,
+      onToggleSpin,
+    ]
+  );
+
+  // Close on Escape key
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onOpenChange(false);
+        setHoveredId(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [open, onOpenChange]);
+
+  // Press-hold-and-flick pointer tracking on the floating hub orb
+  const handleOrbPointerDown = (e: React.PointerEvent<HTMLButtonElement>) => {
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+    e.stopPropagation();
+
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
+    }
+
+    const wasOpen = open;
+    const timer = !wasOpen
+      ? setTimeout(() => {
+          if (holdRef.current && holdRef.current.pointerId === e.pointerId) {
+            holdRef.current.flickMode = true;
+            onOpenChange(true);
+          }
+        }, 150)
+      : null;
+
+    holdRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      flickMode: false,
+      timer,
+      openedOnDown: !wasOpen,
+    };
+  };
+
+  const handleOrbPointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const h = holdRef.current;
+    if (!h || h.pointerId !== e.pointerId) return;
+
+    const dx = e.clientX - h.startX;
+    const dy = e.clientY - h.startY;
+    const dist = Math.hypot(dx, dy);
+
+    if (!h.flickMode && dist > 18) {
+      if (h.timer) clearTimeout(h.timer);
+      h.flickMode = true;
+      onOpenChange(true);
+    }
+
+    if (h.flickMode) {
+      // Find closest satellite orb to thumb position relative to hub center
+      let bestId: RadialWheelAction['id'] | null = null;
+      let bestDist = 54;
+      for (let i = 0; i < actions.length; i++) {
+        const off = itemOffsets[i];
+        const d = Math.hypot(dx - off.x, dy - off.y);
+        if (d < bestDist) {
+          bestDist = d;
+          bestId = actions[i].id;
+        }
+      }
+      setHoveredId(bestId);
+    }
+  };
+
+  const handleOrbPointerUp = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const h = holdRef.current;
+    if (!h || h.pointerId !== e.pointerId) return;
+    if (h.timer) clearTimeout(h.timer);
+    holdRef.current = null;
+
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+
+    if (h.flickMode) {
+      if (hoveredId) {
+        runAction(hoveredId);
+      } else {
+        onOpenChange(false);
+        setHoveredId(null);
+      }
+    } else {
+      // Crisp tap toggles the radial wheel open/closed
+      onOpenChange(!open);
+      setHoveredId(null);
+    }
+  };
+
+  const hoveredAction = actions.find((a) => a.id === hoveredId) ?? null;
+
+  return (
+    <>
+      {/* Subtle full-screen glass backdrop when Radial Wheel is fanned open */}
+      {open && (
+        <div
+          aria-hidden="true"
+          onPointerDown={() => {
+            onOpenChange(false);
+            setHoveredId(null);
+          }}
+          className="fixed inset-0 z-40 bg-zinc-950/55 backdrop-blur-[2px] transition-opacity duration-150"
+        />
+      )}
+
+      {/* Radial Hub Anchor (lives inside the bottom-right thumb dock slot) */}
+      <div
+        className={`relative z-50 transition-opacity duration-150 ${
+          hidden && !open ? 'opacity-15 pointer-events-none' : 'opacity-100'
+        }`}
+      >
+        {/* Flick Preview Pill above wheel when dragging across options */}
+        {open && hoveredAction && (
+          <div
+            className="absolute right-1 -top-[228px] px-3 py-1 rounded-full bg-zinc-900/95 border border-emerald-400/50 text-xs font-bold text-white shadow-2xl whitespace-nowrap pointer-events-none"
+          >
+            <span className={hoveredAction.accentText}>{hoveredAction.label}</span>
+            <span className="text-zinc-400 font-normal ml-1.5">· {hoveredAction.subLabel}</span>
+          </div>
+        )}
+
+        {/* Quick Utility Strip tucked cleanly above the outer arc when wheel is open */}
+        {open && (
+          <div
+            className="absolute right-0 -top-[230px] flex items-center gap-1 p-1 rounded-2xl bg-zinc-900/92 border border-white/15 backdrop-blur-xl shadow-2xl"
+            style={{
+              opacity: hoveredAction ? 0 : 1,
+              transition: 'opacity 140ms ease',
+            }}
+          >
+            <button
+              type="button"
+              onClick={() => {
+                onToggleRotate();
+                onOpenChange(false);
+              }}
+              title={isPortrait ? 'Landscape Table' : 'Portrait Table'}
+              className="h-7 px-2 rounded-xl text-[11px] font-medium text-zinc-200 hover:bg-white/10 flex items-center gap-1 whitespace-nowrap"
+            >
+              <RotateCw className="w-3.5 h-3.5 text-sky-300" />
+              <span>Rotate</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onToggleGrid();
+                onOpenChange(false);
+              }}
+              title="Toggle 8×4 Diamond Grid"
+              className={`h-7 px-2 rounded-xl text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
+                showDiamondGrid
+                  ? 'bg-sky-500/25 text-sky-200'
+                  : 'text-zinc-200 hover:bg-white/10'
+              }`}
+            >
+              <Grid3X3 className="w-3.5 h-3.5" />
+              <span>Grid</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                onExportPng();
+                onOpenChange(false);
+              }}
+              title="Export High-Res PNG"
+              className="h-7 px-2 rounded-xl text-[11px] font-medium text-zinc-200 hover:bg-white/10 flex items-center gap-1 whitespace-nowrap"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-300" />
+              <span>PNG</span>
+            </button>
+            <button
+              type="button"
+              disabled={!canClear}
+              onClick={() => {
+                onClearAll();
+                onOpenChange(false);
+              }}
+              title="Clear Table & Markups"
+              className="h-7 px-2 rounded-xl text-[11px] font-medium text-rose-300 hover:bg-rose-500/15 disabled:opacity-30 flex items-center gap-1 whitespace-nowrap"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              <span>Clear</span>
+            </button>
+          </div>
+        )}
+
+        {/* 6 Radial Satellite Action Orbs (Spring-Animated Fan!) */}
+        {actions.map((act, idx) => {
+          const Icon = act.icon;
+          const off = itemOffsets[idx];
+          const isHovered = hoveredId === act.id;
+          return (
+            <button
+              key={act.id}
+              type="button"
+              data-testid={`radial-action-${act.id}`}
+              aria-label={`${act.label} — ${act.subLabel}`}
+              onClick={() => runAction(act.id)}
+              onPointerEnter={() => setHoveredId(act.id)}
+              onPointerLeave={() => setHoveredId((prev) => (prev === act.id ? null : prev))}
+              style={{
+                transform: open
+                  ? `translate(${off.x}px, ${off.y}px) scale(${isHovered ? 1.14 : 1})`
+                  : 'translate(0px, 0px) scale(0.3)',
+                opacity: open ? 1 : 0,
+                pointerEvents: open ? 'auto' : 'none',
+                transition: `transform 240ms cubic-bezier(0.22, 1.35, 0.36, 1) ${open ? idx * 24 : 0}ms, opacity 160ms ease ${open ? idx * 18 : 0}ms`,
+              }}
+              className={`absolute bottom-0 right-0 w-[54px] h-[54px] rounded-2xl border backdrop-blur-xl shadow-[0_10px_28px_rgba(0,0,0,0.65)] flex flex-col items-center justify-center gap-0.5 ${
+                isHovered
+                  ? 'bg-zinc-800 border-white ring-2 ring-emerald-400/50'
+                  : `bg-zinc-900/92 ${act.accentBorder}`
+              }`}
+            >
+              <div
+                className={`w-6 h-6 rounded-lg flex items-center justify-center ${act.accentBg} ${act.accentText}`}
+              >
+                <Icon className="w-3.5 h-3.5" />
+              </div>
+              <span className="text-[9.5px] font-bold text-zinc-100 leading-none tracking-tight">
+                {act.label}
+              </span>
+            </button>
+          );
+        })}
+
+        {/* Main Glowing Radial Hub Trigger Orb */}
+        <button
+          ref={triggerRef}
+          type="button"
+          data-testid="radial-wheel-trigger"
+          aria-label={open ? 'Close Tangent Wheel' : 'Open Tangent Action Wheel (Tap or Hold & Flick)'}
+          aria-expanded={open}
+          onPointerDown={handleOrbPointerDown}
+          onPointerMove={handleOrbPointerMove}
+          onPointerUp={handleOrbPointerUp}
+          onPointerCancel={handleOrbPointerUp}
+          className={`relative w-11 h-11 rounded-2xl flex items-center justify-center border transition-all duration-200 touch-none select-none shadow-xl ${
+            open
+              ? 'bg-zinc-100 text-zinc-950 border-white rotate-90 scale-95'
+              : 'bg-gradient-to-br from-emerald-400 via-emerald-500 to-teal-600 text-zinc-950 border-emerald-300/70 hover:brightness-110 shadow-[0_0_22px_rgba(16,185,129,0.45)]'
+          }`}
+        >
+          {open ? <X className="w-5 h-5 stroke-[2.5]" /> : <Sparkles className="w-5 h-5 stroke-[2.2]" />}
+        </button>
+      </div>
+    </>
+  );
+}

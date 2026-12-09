@@ -5,8 +5,12 @@ import {
   ChevronDown,
   Disc,
   Download,
+  Eye,
+  EyeOff,
   Grid3X3,
+  MousePointer2,
   Palette,
+  Pencil,
   Redo2,
   RotateCw,
   ScanEye,
@@ -14,6 +18,7 @@ import {
   Trash2,
   Undo2,
   X,
+  Zap,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -70,6 +75,7 @@ import ShotLabBar from '@/components/ShotLabBar';
 import StudioDrawer, { type DrawerTab } from '@/components/StudioDrawer';
 import TableScannerModal, { type ScanImportPayload } from '@/components/TableScannerModal';
 import ArSpotterModal from '@/components/ArSpotterModal';
+import RadialNavWheel from '@/components/RadialNavWheel';
 
 const MAX_HISTORY = 40;
 
@@ -105,9 +111,36 @@ export default function App() {
   );
 
   const [isPortrait, setIsPortrait] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth < 768 : true
+    typeof window !== 'undefined' ? window.innerWidth < 768 && window.innerHeight >= window.innerWidth : true
   );
   const [zoomLevel, setZoomLevel] = useState(1);
+
+  // Sleek mobile-first collapsible HUD + Magic Radial Wheel + Auto-Fade state
+  const [radialWheelOpen, setRadialWheelOpen] = useState(false);
+  const [rackOpen, setRackOpen] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 768 : false
+  );
+  const [drawTrayOpen, setDrawTrayOpen] = useState(false);
+  const [hudHidden, setHudHidden] = useState(false);
+  const [isTableInteracting, setIsTableInteracting] = useState(false);
+  const [isRackLifting, setIsRackLifting] = useState(false);
+
+  // Automatically track phone portrait <-> desktop/landscape viewport transitions
+  useEffect(() => {
+    let lastNarrow = window.innerWidth < 768;
+    const onResize = () => {
+      const narrow = window.innerWidth < 768;
+      if (narrow !== lastNarrow) {
+        lastNarrow = narrow;
+        setIsPortrait(narrow && window.innerHeight >= window.innerWidth);
+        setRackOpen(!narrow);
+      } else if (narrow) {
+        setIsPortrait(window.innerHeight >= window.innerWidth);
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const [toolMode, setToolMode] = useState<ToolMode>('move');
   const [drawColor, setDrawColor] = useState('#fbbf24');
@@ -929,253 +962,27 @@ export default function App() {
     ? drillProgress[activeDrill.id] ?? { made: 0, missed: 0, streak: 0, bestStreak: 0 }
     : { made: 0, missed: 0, streak: 0, bestStreak: 0 };
 
+  const isDrawToolActive = toolMode !== 'move' && toolMode !== 'shoot';
+  const hudAutoFaded = isTableInteracting || isRackLifting;
+
   return (
     <div
-      className="h-full w-full overflow-hidden flex flex-col select-none relative"
+      className="h-full w-full overflow-hidden select-none relative"
       style={{
         background:
-          'radial-gradient(ellipse at 50% 48%, rgba(16, 62, 36, 0.24) 0%, #090b0f 70%)',
+          'radial-gradient(ellipse at 50% 48%, rgba(16, 62, 36, 0.28) 0%, #090b0f 72%)',
       }}
     >
-      {/* Slim Frosted Top Bar (clean on narrow phones, full controls on desktop) */}
-      <header className="flex-shrink-0 z-30 px-2 sm:px-4 pt-[max(0.45rem,env(safe-area-inset-top))] pb-1">
-        <div className="mx-auto max-w-6xl flex items-center justify-between gap-1.5 sm:gap-2">
-          {/* Brand + Active Title Pill */}
-          <button
-            type="button"
-            data-testid="brand-library-button"
-            onClick={() => openDrawer('drills')}
-            className="min-w-0 flex items-center gap-1.5 sm:gap-2 h-9 px-2.5 sm:px-3 rounded-xl bg-zinc-900/90 hover:bg-zinc-800 border border-white/10 backdrop-blur-md text-left transition-colors shadow-lg"
-          >
-            <span className="text-xs font-extrabold tracking-wider text-emerald-400 flex-shrink-0">
-              TANGENT
-            </span>
-            <span className="hidden sm:inline-block w-px h-3.5 bg-white/15" />
-            <span className="hidden sm:inline text-xs sm:text-sm font-medium text-white truncate max-w-[200px]">
-              {title}
-            </span>
-            <ChevronDown className="w-3.5 h-3.5 text-zinc-400 flex-shrink-0" />
-          </button>
-
-          {/* Center Play-by-Play Frame Strip on Desktop */}
-          {!activeDrill && (
-            <div className="hidden lg:flex">
-              <SceneStrip
-                frames={frames}
-                activeIndex={activeFrameIndex}
-                onSelectFrame={(i) => {
-                  clearReplay();
-                  setActiveFrameIndex(i);
-                  setSelectedAnnotationId(null);
-                }}
-                onAddNextFrame={handleAddNextFrame}
-                onDeleteFrame={handleDeleteFrame}
-              />
-            </div>
-          )}
-
-          {/* Right Action Toolbar */}
-          <div className="flex items-center gap-0.5 sm:gap-1 p-1 rounded-xl bg-zinc-900/90 border border-white/10 backdrop-blur-md shadow-lg">
-            <button
-              type="button"
-              onClick={handleUndo}
-              disabled={undoStack.length === 0}
-              title="Undo (Ctrl+Z)"
-              aria-label="Undo"
-              className="w-8 h-7 rounded-lg flex items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
-            >
-              <Undo2 className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={handleRedo}
-              disabled={redoStack.length === 0}
-              title="Redo (Ctrl+Shift+Z)"
-              aria-label="Redo"
-              className="hidden sm:flex w-8 h-7 rounded-lg items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
-            >
-              <Redo2 className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              data-testid="scan-table-button"
-              onClick={() => {
-                setScannerDrillMode(false);
-                setScannerOpen(true);
-              }}
-              title="Scan Real Table Photo (Camera → Virtual)"
-              aria-label="Scan table photo"
-              className="h-7 px-2 rounded-lg flex items-center gap-1 text-xs font-medium text-sky-300 hover:text-white hover:bg-sky-500/20 transition-colors"
-            >
-              <Camera className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">Scan</span>
-            </button>
-
-            <button
-              type="button"
-              data-testid="ar-spot-button"
-              onClick={() => setArSpotterOpen(true)}
-              title="Live 3D AR Ball Spotter (Virtual → Real Table)"
-              aria-label="AR Ball Spotter"
-              className="h-7 px-2 rounded-lg flex items-center gap-1 text-xs font-medium text-emerald-300 hover:text-white hover:bg-emerald-500/20 transition-colors"
-            >
-              <ScanEye className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">AR Spot</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => openDrawer('drills')}
-              title="Drills Library"
-              aria-label="Drills Library"
-              className={`h-7 px-2 rounded-lg flex items-center gap-1 text-xs font-medium transition-colors ${
-                activeDrill
-                  ? 'bg-emerald-500/20 text-emerald-300'
-                  : 'text-zinc-300 hover:text-white hover:bg-white/10'
-              }`}
-            >
-              <Target className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">Drills</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setSpinPadOpen((v) => !v)}
-              title="Cue Ball Contact / English & Speed"
-              aria-label="Cue ball spin"
-              className={`h-7 px-2 rounded-lg flex items-center gap-1 text-xs font-medium transition-colors ${
-                spinPadOpen || activeFrame.cueTip.enabled
-                  ? 'bg-sky-500/20 text-sky-200'
-                  : 'text-zinc-300 hover:text-white hover:bg-white/10'
-              }`}
-            >
-              <Disc className="w-3.5 h-3.5" />
-              <span className="hidden md:inline">Spin</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setPrefs((p) => ({ ...p, showDiamondGrid: !p.showDiamondGrid }))}
-              title="Toggle 8×4 Diamond Grid"
-              aria-label="Toggle diamond grid"
-              className={`hidden sm:flex w-8 h-7 rounded-lg items-center justify-center transition-colors ${
-                prefs.showDiamondGrid
-                  ? 'bg-sky-500/20 text-sky-300'
-                  : 'text-zinc-300 hover:text-white hover:bg-white/10'
-              }`}
-            >
-              <Grid3X3 className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => openDrawer('table')}
-              title="Table Brand, Cloth Color, Size & Ball Style"
-              aria-label="Table appearance"
-              className="w-8 h-7 rounded-lg flex items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10"
-            >
-              <Palette className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setIsPortrait((v) => !v)}
-              title={isPortrait ? 'Switch to Landscape' : 'Switch to Portrait'}
-              aria-label="Rotate table"
-              className="w-8 h-7 rounded-lg flex items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10"
-            >
-              <RotateCw className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={handleClearAll}
-              disabled={activeFrame.balls.length === 0 && activeFrame.annotations.length === 0}
-              title="Clear table & markups"
-              aria-label="Clear table"
-              className="w-8 h-7 rounded-lg flex items-center justify-center text-zinc-300 hover:text-rose-300 hover:bg-rose-500/15 disabled:opacity-30 disabled:pointer-events-none"
-            >
-              <Trash2 className="w-4 h-4" />
-            </button>
-
-            <div className="w-px h-4 bg-white/10 mx-0.5" />
-
-            <button
-              type="button"
-              onClick={handleExportPng}
-              title="Export high-res PNG"
-              aria-label="Export PNG"
-              className="hidden sm:flex w-8 h-7 rounded-lg items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10"
-            >
-              <Download className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => openDrawer('saved')}
-              title="Save, Load & Share"
-              aria-label="Save and share"
-              className="h-7 px-2.5 rounded-lg flex items-center gap-1 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold transition-colors"
-            >
-              <Bookmark className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Save</span>
-            </button>
-          </div>
-        </div>
-
-        {/* Mobile inline Play-by-Play Frame Strip (never floats over the corner pocket!) */}
-        {!activeDrill && frames.length > 1 && (
-          <div className="lg:hidden flex justify-center pt-1.5">
-            <SceneStrip
-              frames={frames}
-              activeIndex={activeFrameIndex}
-              onSelectFrame={(i) => {
-                clearReplay();
-                setActiveFrameIndex(i);
-                setSelectedAnnotationId(null);
-              }}
-              onAddNextFrame={handleAddNextFrame}
-              onDeleteFrame={handleDeleteFrame}
-            />
-          </div>
-        )}
-      </header>
-
-      {/* Active Drill Coaching HUD */}
-      {activeDrill && (
-        <DrillCoachBar
-          drill={activeDrill}
-          stepIndex={drillStepIndex}
-          showGuide={showDrillGuide}
-          progress={currentDrillProg}
-          scanGrade={drillScanGrade}
-          onSelectStep={(idx) => {
-            setDrillScanGrade(null);
-            setScanOverlayUrl(null);
-            loadDrillStep(activeDrill, idx);
-          }}
-          onToggleGuide={() => setShowDrillGuide((v) => !v)}
-          onRecordMade={() => recordDrillAttempt(true)}
-          onRecordMissed={() => recordDrillAttempt(false)}
-          onResetStepBalls={() => {
-            setDrillScanGrade(null);
-            setScanOverlayUrl(null);
-            loadDrillStep(activeDrill, drillStepIndex);
-          }}
-          onArSpotSetup={() => setArSpotterOpen(true)}
-          onScanAfterShot={() => {
-            setScannerDrillMode(true);
-            setScannerOpen(true);
-          }}
-          onDismissGrade={() => setDrillScanGrade(null)}
-          onExitDrill={handleExitDrill}
-        />
-      )}
-
-      {/* Main Unobstructed Pool Table Stage */}
-      <main className="flex-1 min-h-0 relative">
+      {/* FULL-BLEED EDGE-TO-EDGE POOL TABLE STAGE (100% viewport!) */}
+      <main
+        className={`absolute inset-0 z-0 transition-[padding] duration-200 ${
+          hudHidden
+            ? 'p-1'
+            : activeDrill
+              ? 'pt-[96px] sm:pt-[108px] pb-[64px] md:pb-[70px]'
+              : 'pt-[48px] pb-[62px] md:pt-[52px] md:pb-[74px]'
+        }`}
+      >
         <TableCanvas
           ref={tableRef}
           balls={activeFrame.balls}
@@ -1219,16 +1026,289 @@ export default function App() {
             setPendingTextValue('');
           }}
           onZoomChange={setZoomLevel}
+          onInteractingChange={setIsTableInteracting}
         />
 
-        {/* Compact Zoom Controls (bottom-right of stage) */}
-        <div className="absolute bottom-2 right-2 sm:right-4 z-20 flex items-center gap-1 p-1 rounded-xl bg-zinc-900/85 border border-white/10 backdrop-blur-md shadow-lg">
+        {/* Subtle Empty-Table Hint */}
+        {activeFrame.balls.length === 0 &&
+          activeFrame.annotations.length === 0 &&
+          !activeDrill &&
+          toolMode !== 'shoot' &&
+          !hudHidden && (
+            <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 px-4 py-2 rounded-full bg-zinc-950/72 border border-white/10 backdrop-blur-md text-center max-w-[82%] shadow-xl">
+              <span className="text-xs sm:text-sm font-medium text-zinc-200">
+                Tap <strong className="text-emerald-300">Balls</strong> to rack — or open the{' '}
+                <strong className="text-emerald-300">✦ Wheel</strong> for AR, Scan &amp; Drills
+              </span>
+            </div>
+          )}
+      </main>
+
+      {/* FLOATING MINIMAL TRANSLUCENT TOP BAR */}
+      {!hudHidden && (
+        <header
+          className={`fixed top-0 inset-x-0 z-30 px-2.5 sm:px-4 pt-[max(0.4rem,env(safe-area-inset-top))] pointer-events-none transition-opacity duration-150 ${
+            hudAutoFaded ? 'opacity-15' : 'opacity-100'
+          }`}
+        >
+          <div className="mx-auto max-w-6xl flex items-center justify-between gap-2">
+            {/* Brand + Active Title Pill (never clipped on narrow phones!) */}
+            <button
+              type="button"
+              data-testid="brand-library-button"
+              onClick={() => openDrawer('drills')}
+              className="pointer-events-auto flex-shrink-0 flex items-center gap-1.5 sm:gap-2 h-9 px-3 rounded-2xl bg-zinc-950/78 hover:bg-zinc-900/90 border border-white/12 backdrop-blur-xl text-left transition-colors shadow-xl"
+            >
+              <span className="text-xs font-extrabold tracking-wider text-emerald-400">
+                TANGENT
+              </span>
+              <span className="hidden sm:inline-block w-px h-3.5 bg-white/15" />
+              <span className="hidden sm:inline text-xs sm:text-sm font-medium text-white truncate max-w-[180px]">
+                {title}
+              </span>
+              <ChevronDown className="w-3.5 h-3.5 text-zinc-400 flex-shrink-0" />
+            </button>
+
+            {/* Center Play-by-Play Frame Strip (Desktop, or Mobile when multi-frame) */}
+            {!activeDrill && (
+              <div className={`${frames.length > 1 ? 'flex' : 'hidden lg:flex'} pointer-events-auto`}>
+                <SceneStrip
+                  frames={frames}
+                  activeIndex={activeFrameIndex}
+                  onSelectFrame={(i) => {
+                    clearReplay();
+                    setActiveFrameIndex(i);
+                    setSelectedAnnotationId(null);
+                  }}
+                  onAddNextFrame={handleAddNextFrame}
+                  onDeleteFrame={handleDeleteFrame}
+                />
+              </div>
+            )}
+
+            {/* Right Translucent Utility Capsule (Ultra-clean 3 icons on phones; rich desktop shortcuts!) */}
+            <div className="pointer-events-auto flex items-center gap-0.5 sm:gap-1 p-1 rounded-2xl bg-zinc-950/78 border border-white/12 backdrop-blur-xl shadow-xl">
+              <button
+                type="button"
+                onClick={handleUndo}
+                disabled={undoStack.length === 0}
+                title="Undo (Ctrl+Z)"
+                aria-label="Undo"
+                className="w-8 h-7 rounded-xl flex items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
+              >
+                <Undo2 className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleRedo}
+                disabled={redoStack.length === 0}
+                title="Redo (Ctrl+Shift+Z)"
+                aria-label="Redo"
+                className="hidden md:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
+              >
+                <Redo2 className="w-4 h-4" />
+              </button>
+
+              {/* Desktop quick-access buttons (on mobile these live inside the Magic Radial Wheel!) */}
+              <button
+                type="button"
+                data-testid="scan-table-button"
+                onClick={() => {
+                  setScannerDrillMode(false);
+                  setScannerOpen(true);
+                }}
+                title="Scan Real Table Photo (Camera → Virtual)"
+                aria-label="Scan table photo"
+                className="hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium text-sky-300 hover:text-white hover:bg-sky-500/20 transition-colors"
+              >
+                <Camera className="w-3.5 h-3.5" />
+                <span>Scan</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="ar-spot-button"
+                onClick={() => setArSpotterOpen(true)}
+                title="Live 3D AR Ball Spotter (Virtual → Real Table)"
+                aria-label="AR Ball Spotter"
+                className="hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium text-emerald-300 hover:text-white hover:bg-emerald-500/20 transition-colors"
+              >
+                <ScanEye className="w-3.5 h-3.5" />
+                <span>AR Spot</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openDrawer('drills')}
+                title="Drills Library"
+                aria-label="Drills Library"
+                className={`hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium transition-colors ${
+                  activeDrill
+                    ? 'bg-emerald-500/20 text-emerald-300'
+                    : 'text-zinc-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <Target className="w-3.5 h-3.5" />
+                <span>Drills</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSpinPadOpen((v) => !v)}
+                title="Cue Ball Contact / English & Speed"
+                aria-label="Cue ball spin"
+                className={`hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium transition-colors ${
+                  spinPadOpen || activeFrame.cueTip.enabled
+                    ? 'bg-sky-500/20 text-sky-200'
+                    : 'text-zinc-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <Disc className="w-3.5 h-3.5" />
+                <span>Spin</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setPrefs((p) => ({ ...p, showDiamondGrid: !p.showDiamondGrid }))}
+                title="Toggle 8×4 Diamond Grid"
+                aria-label="Toggle diamond grid"
+                className={`hidden lg:flex w-8 h-7 rounded-xl items-center justify-center transition-colors ${
+                  prefs.showDiamondGrid
+                    ? 'bg-sky-500/20 text-sky-300'
+                    : 'text-zinc-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <Grid3X3 className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openDrawer('table')}
+                title="Table Brand, Cloth Color, Size & Ball Style"
+                aria-label="Table appearance"
+                className="hidden md:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10"
+              >
+                <Palette className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setIsPortrait((v) => !v)}
+                title={isPortrait ? 'Switch to Landscape' : 'Switch to Portrait'}
+                aria-label="Rotate table"
+                className="hidden lg:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10"
+              >
+                <RotateCw className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleClearAll}
+                disabled={activeFrame.balls.length === 0 && activeFrame.annotations.length === 0}
+                title="Clear table & markups"
+                aria-label="Clear table"
+                className="hidden lg:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-rose-300 hover:bg-rose-500/15 disabled:opacity-30 disabled:pointer-events-none"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleExportPng}
+                title="Export high-res PNG"
+                aria-label="Export PNG"
+                className="hidden lg:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10"
+              >
+                <Download className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setRadialWheelOpen(false);
+                  setHudHidden(true);
+                }}
+                title="Focus Mode (Hide all controls)"
+                aria-label="Hide HUD"
+                className="w-8 h-7 rounded-xl flex items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10"
+              >
+                <EyeOff className="w-3.5 h-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => openDrawer('saved')}
+                title="Save, Load & Share"
+                aria-label="Save and share"
+                className="h-7 px-2.5 rounded-xl flex items-center gap-1 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold transition-colors"
+              >
+                <Bookmark className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Save</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Floating Active Drill Coaching HUD (drops right beneath the top bar) */}
+          {activeDrill && (
+            <div className="pointer-events-auto mt-1">
+              <DrillCoachBar
+                drill={activeDrill}
+                stepIndex={drillStepIndex}
+                showGuide={showDrillGuide}
+                progress={currentDrillProg}
+                scanGrade={drillScanGrade}
+                onSelectStep={(idx) => {
+                  setDrillScanGrade(null);
+                  setScanOverlayUrl(null);
+                  loadDrillStep(activeDrill, idx);
+                }}
+                onToggleGuide={() => setShowDrillGuide((v) => !v)}
+                onRecordMade={() => recordDrillAttempt(true)}
+                onRecordMissed={() => recordDrillAttempt(false)}
+                onResetStepBalls={() => {
+                  setDrillScanGrade(null);
+                  setScanOverlayUrl(null);
+                  loadDrillStep(activeDrill, drillStepIndex);
+                }}
+                onArSpotSetup={() => setArSpotterOpen(true)}
+                onScanAfterShot={() => {
+                  setScannerDrillMode(true);
+                  setScannerOpen(true);
+                }}
+                onDismissGrade={() => setDrillScanGrade(null)}
+                onExitDrill={handleExitDrill}
+              />
+            </div>
+          )}
+        </header>
+      )}
+
+      {/* Focus / Cinema Mode Restore Pill */}
+      {hudHidden && (
+        <button
+          type="button"
+          onClick={() => setHudHidden(false)}
+          aria-label="Show controls"
+          className="fixed bottom-3 right-3 z-40 h-9 px-3 rounded-full bg-zinc-950/75 hover:bg-zinc-900 border border-white/15 backdrop-blur-xl text-xs font-semibold text-zinc-200 flex items-center gap-1.5 shadow-xl"
+        >
+          <Eye className="w-3.5 h-3.5 text-emerald-400" />
+          <span>HUD</span>
+        </button>
+      )}
+
+      {/* Smart Zoom Pill — ONLY appears when zoomed in (>102%) so zero clutter at 100%! */}
+      {zoomLevel > 1.02 && !hudHidden && (
+        <div
+          className={`fixed top-12 right-2.5 sm:right-4 z-30 flex items-center gap-1 p-1 rounded-xl bg-zinc-950/85 border border-white/12 backdrop-blur-xl shadow-lg transition-opacity duration-150 ${
+            hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
+          }`}
+        >
           <button
             type="button"
             onClick={() => tableRef.current?.zoomBy(0.85)}
-            disabled={zoomLevel <= 1.01}
             aria-label="Zoom out"
-            className="w-7 h-7 rounded-lg flex items-center justify-center text-zinc-300 hover:bg-white/10 disabled:opacity-30"
+            className="w-7 h-7 rounded-lg flex items-center justify-center text-zinc-300 hover:bg-white/10"
           >
             <ZoomOut className="w-3.5 h-3.5" />
           </button>
@@ -1236,7 +1316,7 @@ export default function App() {
             type="button"
             onClick={() => tableRef.current?.resetView()}
             title="Reset Zoom"
-            className="px-1.5 h-7 rounded-lg text-[11px] font-semibold text-zinc-300 hover:bg-white/10 tabular-nums"
+            className="px-1.5 h-7 rounded-lg text-[11px] font-semibold text-emerald-300 hover:bg-white/10 tabular-nums"
           >
             {Math.round(zoomLevel * 100)}%
           </button>
@@ -1250,45 +1330,53 @@ export default function App() {
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
         </div>
+      )}
 
-        {/* Real ↔ Virtual Photo Crossfade Peek Pill (appears after scanning a real table photo) */}
-        {scanOverlayUrl && (
-          <div className="absolute bottom-2 left-2 sm:left-4 z-20 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-900/92 border border-sky-400/35 backdrop-blur-md shadow-lg">
-            <span className="text-[11px] font-semibold text-sky-200 whitespace-nowrap">
-              Real ↔ Virtual
-            </span>
-            <input
-              type="range"
-              aria-label="Blend scanned real photo with virtual table"
-              min={0}
-              max={1}
-              step={0.02}
-              value={scanOverlayOpacity}
-              onChange={(e) => {
-                setScanOverlayAnimated(false);
-                setScanOverlayOpacity(parseFloat(e.target.value));
-              }}
-              className="w-20 sm:w-24 accent-sky-400 cursor-pointer"
-            />
-            <button
-              type="button"
-              onClick={() => setScanOverlayUrl(null)}
-              aria-label="Hide scanned photo backdrop"
-              className="w-5 h-5 rounded-md hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        )}
+      {/* Real ↔ Virtual Photo Crossfade Peek Pill (floats cleanly when scanned photo backdrop active) */}
+      {scanOverlayUrl && !hudHidden && (
+        <div className="fixed top-12 left-2.5 sm:left-4 z-30 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-950/88 border border-sky-400/40 backdrop-blur-xl shadow-lg">
+          <span className="text-[11px] font-semibold text-sky-200 whitespace-nowrap">
+            Real ↔ Virtual
+          </span>
+          <input
+            type="range"
+            aria-label="Blend scanned real photo with virtual table"
+            min={0}
+            max={1}
+            step={0.02}
+            value={scanOverlayOpacity}
+            onChange={(e) => {
+              setScanOverlayAnimated(false);
+              setScanOverlayOpacity(parseFloat(e.target.value));
+            }}
+            className="w-20 sm:w-24 accent-sky-400 cursor-pointer"
+          />
+          <button
+            type="button"
+            onClick={() => setScanOverlayUrl(null)}
+            aria-label="Hide scanned photo backdrop"
+            className="w-5 h-5 rounded-md hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
-        {/* Active Cue-Spin Indicator Pill (in diagram mode when spin enabled & pad closed) */}
-        {activeFrame.cueTip.enabled && !spinPadOpen && !activeDrill && toolMode !== 'shoot' && !scanOverlayUrl && (
+      {/* Active Cue-Spin Indicator Pill */}
+      {activeFrame.cueTip.enabled &&
+        !spinPadOpen &&
+        !activeDrill &&
+        toolMode !== 'shoot' &&
+        !scanOverlayUrl &&
+        !hudHidden && (
           <button
             type="button"
             onClick={() => setSpinPadOpen(true)}
-            className="absolute bottom-2 left-2 sm:left-4 z-20 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-900/90 hover:bg-zinc-800 border border-white/15 backdrop-blur-md shadow-lg"
+            className={`fixed top-12 left-2.5 sm:left-4 z-30 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-950/85 hover:bg-zinc-900 border border-white/15 backdrop-blur-xl shadow-lg transition-opacity duration-150 ${
+              hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
+            }`}
           >
-            <svg width="22" height="22" viewBox="-14 -14 28 28">
+            <svg width="20" height="20" viewBox="-14 -14 28 28">
               <circle cx="0" cy="0" r="12" fill="#faf7ef" />
               <circle
                 cx={activeFrame.cueTip.tipX * 11}
@@ -1303,131 +1391,288 @@ export default function App() {
           </button>
         )}
 
-        {/* Interactive Cue-Ball Spin & Speed Popover */}
-        {spinPadOpen && (
-          <div className="absolute top-2 right-2 sm:right-4 z-40">
-            <CueSpinPad
-              cueTip={activeFrame.cueTip}
-              onChange={(nextCueTip: CueTipState) => {
-                updateActiveFrame((f) => ({ ...f, cueTip: nextCueTip }));
-              }}
-              onClose={() => setSpinPadOpen(false)}
+      {/* Interactive Cue-Ball Spin & Speed Popover */}
+      {spinPadOpen && (
+        <div className="fixed top-12 right-2.5 sm:right-4 z-40">
+          <CueSpinPad
+            cueTip={activeFrame.cueTip}
+            onChange={(nextCueTip: CueTipState) => {
+              updateActiveFrame((f) => ({ ...f, cueTip: nextCueTip }));
+            }}
+            onClose={() => setSpinPadOpen(false)}
+          />
+        </div>
+      )}
+
+      {/* Inline Text Callout Input Popover */}
+      {pendingTextPoint && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-[2px] px-4">
+          <form
+            onSubmit={handleCommitText}
+            className="w-full max-w-xs rounded-2xl bg-zinc-950 border border-white/15 p-3.5 shadow-2xl space-y-2.5"
+          >
+            <div className="text-xs font-semibold text-white">Add Shot Label</div>
+            <input
+              autoFocus
+              type="text"
+              maxLength={24}
+              value={pendingTextValue}
+              onChange={(e) => setPendingTextValue(e.target.value)}
+              placeholder="e.g. 1, STUN, 2 RAILS..."
+              className="w-full px-3 py-2 rounded-xl bg-zinc-900 border border-white/15 focus:border-emerald-400 focus:outline-none text-sm text-white"
             />
-          </div>
-        )}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setPendingTextPoint(null)}
+                className="px-3 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-white"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={!pendingTextValue.trim()}
+                className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 text-xs font-semibold"
+              >
+                Place Label
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
 
-        {/* Inline Text Callout Input Popover */}
-        {pendingTextPoint && (
-          <div className="absolute inset-0 z-40 flex items-center justify-center bg-black/45 backdrop-blur-[1px] px-4">
-            <form
-              onSubmit={handleCommitText}
-              className="w-full max-w-xs rounded-2xl bg-zinc-950 border border-white/15 p-3.5 shadow-2xl space-y-2.5"
+      {/* FLOATING BOTTOM THUMB DOCK + COLLAPSIBLE TRAYS + MAGIC RADIAL COMMAND WHEEL */}
+      {!hudHidden && (
+        <div className="fixed bottom-0 inset-x-0 z-30 pointer-events-none pb-[max(0.45rem,env(safe-area-inset-bottom))] flex flex-col items-center gap-1.5">
+          {/* Contextual Pop-Over Tray 1: Draw Tools Ribbon (only when Draw tray open!) */}
+          {drawTrayOpen && !isDraggingTableBall && toolMode !== 'shoot' && (
+            <div
+              className={`w-full pointer-events-auto transition-opacity duration-150 ${
+                hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
+              }`}
             >
-              <div className="text-xs font-semibold text-white">Add Shot Label</div>
-              <input
-                autoFocus
-                type="text"
-                maxLength={24}
-                value={pendingTextValue}
-                onChange={(e) => setPendingTextValue(e.target.value)}
-                placeholder="e.g. 1, STUN, 2 RAILS..."
-                className="w-full px-3 py-2 rounded-xl bg-zinc-900 border border-white/15 focus:border-emerald-400 focus:outline-none text-sm text-white"
+              <DrawToolbar
+                toolMode={toolMode}
+                drawColor={drawColor}
+                drawStrokeStyle={drawStrokeStyle}
+                drawArrowEnd={drawArrowEnd}
+                snapEnabled={prefs.snapEnabled}
+                annotationCount={activeFrame.annotations.length}
+                selectedAnnotationId={selectedAnnotationId}
+                onSelectTool={(mode, color, style) => {
+                  handleSelectTool(mode, color, style);
+                  if (mode === 'move' || mode === 'shoot') {
+                    setDrawTrayOpen(false);
+                  }
+                }}
+                onChangeColor={setDrawColor}
+                onChangeStrokeStyle={setDrawStrokeStyle}
+                onToggleArrowEnd={() => setDrawArrowEnd((v) => !v)}
+                onToggleSnap={() => setPrefs((p) => ({ ...p, snapEnabled: !p.snapEnabled }))}
+                onDeleteSelected={() => {
+                  if (selectedAnnotationId) handleDeleteAnnotation(selectedAnnotationId);
+                }}
+                onClearAnnotations={handleClearAnnotations}
               />
-              <div className="flex justify-end gap-2">
-                <button
-                  type="button"
-                  onClick={() => setPendingTextPoint(null)}
-                  className="px-3 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-white"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={!pendingTextValue.trim()}
-                  className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 text-xs font-semibold"
-                >
-                  Place Label
-                </button>
-              </div>
-            </form>
-          </div>
-        )}
-
-        {/* Subtle Empty-Table Hint */}
-        {activeFrame.balls.length === 0 &&
-          activeFrame.annotations.length === 0 &&
-          !activeDrill &&
-          toolMode !== 'shoot' && (
-            <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 px-4 py-2 rounded-full bg-zinc-950/70 border border-white/10 backdrop-blur-sm text-center max-w-[85%]">
-              <span className="text-xs sm:text-sm font-medium text-zinc-200">
-                Drag balls up from the rack — or tap Shoot / Draw below
-              </span>
             </div>
           )}
-      </main>
 
-      {/* Drawing & Shot-Lab Mode Toolbar */}
-      <DrawToolbar
-        toolMode={toolMode}
-        drawColor={drawColor}
-        drawStrokeStyle={drawStrokeStyle}
-        drawArrowEnd={drawArrowEnd}
-        snapEnabled={prefs.snapEnabled}
-        annotationCount={activeFrame.annotations.length}
-        selectedAnnotationId={selectedAnnotationId}
-        onSelectTool={handleSelectTool}
-        onChangeColor={setDrawColor}
-        onChangeStrokeStyle={setDrawStrokeStyle}
-        onToggleArrowEnd={() => setDrawArrowEnd((v) => !v)}
-        onToggleSnap={() => setPrefs((p) => ({ ...p, snapEnabled: !p.snapEnabled }))}
-        onDeleteSelected={() => {
-          if (selectedAnnotationId) handleDeleteAnnotation(selectedAnnotationId);
-        }}
-        onClearAnnotations={handleClearAnnotations}
-      />
+          {/* Contextual Pop-Over Tray 2: Physics Shot Lab Bar (in Shoot Mode) */}
+          {toolMode === 'shoot' && (
+            <div
+              className={`w-full pointer-events-auto transition-opacity duration-150 ${
+                isTableInteracting ? 'opacity-20 pointer-events-none' : 'opacity-100'
+              }`}
+            >
+              <ShotLabBar
+                cueTip={activeFrame.cueTip}
+                ballStyleId={prefs.ballStyleId}
+                hasCueBall={activeFrame.balls.some((b) => b.ballType === 'cue')}
+                simulation={replaySim}
+                currentTime={replayTime}
+                isPlaying={isReplayPlaying}
+                playbackRate={playbackRate}
+                onChangeSpeed={(speed: CueSpeed) =>
+                  updateActiveFrame((f) => ({ ...f, cueTip: { ...f.cueTip, speed, enabled: true } }))
+                }
+                onOpenSpinPad={() => setSpinPadOpen((v) => !v)}
+                onShoot={handleShoot}
+                onTogglePlay={() => {
+                  if (!replaySim) return;
+                  if (replayTime >= replaySim.duration - 0.01) setReplayTime(0);
+                  setIsReplayPlaying((v) => !v);
+                }}
+                onScrub={(t) => {
+                  setIsReplayPlaying(false);
+                  setReplayTime(t);
+                }}
+                onCyclePlaybackRate={() =>
+                  setPlaybackRate((r) => (r === 1 ? 0.5 : r === 0.5 ? 0.25 : 1))
+                }
+                onReAim={clearReplay}
+                onKeepResult={handleKeepSimResult}
+                onSaveAsNextFrame={handleSaveSimAsNextFrame}
+              />
+            </div>
+          )}
 
-      {/* Bottom Deck: Physics Shot Lab Bar (in Shoot Mode) OR Virtual Ball Rack */}
-      {toolMode === 'shoot' ? (
-        <ShotLabBar
-          cueTip={activeFrame.cueTip}
-          ballStyleId={prefs.ballStyleId}
-          hasCueBall={activeFrame.balls.some((b) => b.ballType === 'cue')}
-          simulation={replaySim}
-          currentTime={replayTime}
-          isPlaying={isReplayPlaying}
-          playbackRate={playbackRate}
-          onChangeSpeed={(speed: CueSpeed) =>
-            updateActiveFrame((f) => ({ ...f, cueTip: { ...f.cueTip, speed, enabled: true } }))
-          }
-          onOpenSpinPad={() => setSpinPadOpen((v) => !v)}
-          onShoot={handleShoot}
-          onTogglePlay={() => {
-            if (!replaySim) return;
-            if (replayTime >= replaySim.duration - 0.01) setReplayTime(0);
-            setIsReplayPlaying((v) => !v);
-          }}
-          onScrub={(t) => {
-            setIsReplayPlaying(false);
-            setReplayTime(t);
-          }}
-          onCyclePlaybackRate={() =>
-            setPlaybackRate((r) => (r === 1 ? 0.5 : r === 0.5 ? 0.25 : 1))
-          }
-          onReAim={clearReplay}
-          onKeepResult={handleKeepSimResult}
-          onSaveAsNextFrame={handleSaveSimAsNextFrame}
-        />
-      ) : (
-        <BallRack
-          activeBallTypes={activeBallTypes}
-          ballStyleId={prefs.ballStyleId}
-          isSnooker={isSnooker}
-          isDraggingTableBall={isDraggingTableBall}
-          isOverRemoveZone={isOverRemoveZone}
-          removeZoneRef={removeZoneRef}
-          onToggleBall={handleToggleRackBall}
-          onDropFromRack={handleDropFromRack}
-        />
+          {/* Contextual Pop-Over Tray 3: Collapsible Translucent Ball Rack (or Remove Drop Zone while dragging!) */}
+          {(isDraggingTableBall || (rackOpen && toolMode !== 'shoot')) && (
+            <div className="w-full pointer-events-auto">
+              <BallRack
+                floating
+                activeBallTypes={activeBallTypes}
+                ballStyleId={prefs.ballStyleId}
+                isSnooker={isSnooker}
+                isDraggingTableBall={isDraggingTableBall}
+                isOverRemoveZone={isOverRemoveZone}
+                removeZoneRef={removeZoneRef}
+                onToggleBall={handleToggleRackBall}
+                onDropFromRack={handleDropFromRack}
+                onRackLiftChange={setIsRackLifting}
+              />
+            </div>
+          )}
+
+          {/* Slim Floating Thumb Dock (Balls · Move / Shoot / Draw · Magic Radial Command Wheel) */}
+          <div className="w-full max-w-xl px-2 sm:px-4 flex items-center justify-between gap-1.5 sm:gap-2">
+            {/* Left: Collapsible Ball Rack Pill */}
+            <button
+              type="button"
+              data-testid="toggle-rack-button"
+              onClick={() => {
+                if (toolMode === 'shoot') {
+                  handleSelectTool('move');
+                  setRackOpen(true);
+                  setDrawTrayOpen(false);
+                  return;
+                }
+                setRackOpen((v) => {
+                  const next = !v;
+                  if (next && window.innerWidth < 768) setDrawTrayOpen(false);
+                  return next;
+                });
+              }}
+              className={`pointer-events-auto flex-shrink-0 h-11 px-2.5 sm:px-3 rounded-2xl border backdrop-blur-xl shadow-xl flex items-center gap-1.5 transition-all duration-150 ${
+                hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
+              } ${
+                rackOpen && toolMode !== 'shoot'
+                  ? 'bg-emerald-500/22 border-emerald-400/55 text-emerald-200'
+                  : 'bg-zinc-950/82 border-white/12 text-zinc-200 hover:bg-zinc-900/90'
+              }`}
+            >
+              <span className="flex items-center -space-x-1.5">
+                <span className="w-3.5 h-3.5 rounded-full bg-[#faf7ef] border border-zinc-400/60 shadow-sm inline-block" />
+                <span className="w-3.5 h-3.5 rounded-full bg-zinc-900 border border-white/40 text-[7.5px] font-extrabold text-white flex items-center justify-center">
+                  8
+                </span>
+              </span>
+              <span className="text-[11px] sm:text-xs font-bold">Balls</span>
+              {activeFrame.balls.length > 0 && (
+                <span className="px-1.5 py-0.5 rounded-full bg-white/10 text-[10px] font-bold tabular-nums text-zinc-200">
+                  {activeFrame.balls.length}
+                </span>
+              )}
+            </button>
+
+            {/* Center: Ultra-Clean 3-Mode Segmented Glass Pill (Move · Shoot · Draw) */}
+            <div
+              className={`pointer-events-auto flex-shrink-0 h-11 p-1 rounded-2xl bg-zinc-950/82 border border-white/12 backdrop-blur-xl shadow-xl flex items-center gap-0.5 transition-opacity duration-150 ${
+                hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
+              }`}
+            >
+              <button
+                type="button"
+                data-testid="dock-mode-move"
+                onClick={() => {
+                  handleSelectTool('move');
+                  setDrawTrayOpen(false);
+                }}
+                className={`h-9 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
+                  toolMode === 'move'
+                    ? 'bg-emerald-500 text-zinc-950 shadow-sm'
+                    : 'text-zinc-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <MousePointer2 className="w-3.5 h-3.5 flex-shrink-0" />
+                <span>Move</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="dock-mode-shoot"
+                onClick={() => {
+                  handleSelectTool('shoot');
+                  setDrawTrayOpen(false);
+                  setRackOpen(false);
+                }}
+                className={`h-9 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
+                  toolMode === 'shoot'
+                    ? 'bg-amber-400 text-zinc-950 shadow-sm'
+                    : 'text-zinc-300 hover:text-amber-200 hover:bg-white/10'
+                }`}
+              >
+                <Zap className="w-3.5 h-3.5 flex-shrink-0" />
+                <span>Shoot</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="dock-mode-draw"
+                onClick={() => {
+                  if (!isDrawToolActive) {
+                    handleSelectTool('object-line', '#fbbf24', 'solid');
+                    setDrawTrayOpen(true);
+                    if (window.innerWidth < 768) setRackOpen(false);
+                  } else {
+                    setDrawTrayOpen((v) => {
+                      const next = !v;
+                      if (next && window.innerWidth < 768) setRackOpen(false);
+                      return next;
+                    });
+                  }
+                }}
+                className={`h-9 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
+                  isDrawToolActive || drawTrayOpen
+                    ? 'bg-sky-500 text-zinc-950 shadow-sm'
+                    : 'text-zinc-300 hover:text-sky-200 hover:bg-white/10'
+                }`}
+              >
+                <Pencil className="w-3.5 h-3.5 flex-shrink-0" />
+                <span>Draw</span>
+              </button>
+            </div>
+
+            {/* Right: Tangent Magic Radial Command Wheel Hub Orb */}
+            <div className="pointer-events-auto flex-shrink-0">
+              <RadialNavWheel
+                open={radialWheelOpen}
+                onOpenChange={setRadialWheelOpen}
+                hidden={hudAutoFaded}
+                activeDrill={Boolean(activeDrill)}
+                spinEnabled={activeFrame.cueTip.enabled || spinPadOpen}
+                showDiamondGrid={prefs.showDiamondGrid}
+                isPortrait={isPortrait}
+                canClear={activeFrame.balls.length > 0 || activeFrame.annotations.length > 0}
+                onOpenArSpotter={() => setArSpotterOpen(true)}
+                onOpenScanner={() => {
+                  setScannerDrillMode(false);
+                  setScannerOpen(true);
+                }}
+                onOpenDrills={() => openDrawer('drills')}
+                onToggleSpin={() => setSpinPadOpen((v) => !v)}
+                onOpenTableStyle={() => openDrawer('table')}
+                onOpenSaveShare={() => openDrawer('saved')}
+                onToggleGrid={() =>
+                  setPrefs((p) => ({ ...p, showDiamondGrid: !p.showDiamondGrid }))
+                }
+                onToggleRotate={() => setIsPortrait((v) => !v)}
+                onExportPng={handleExportPng}
+                onClearAll={handleClearAll}
+              />
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Unified Library & Table Customization Drawer */}
