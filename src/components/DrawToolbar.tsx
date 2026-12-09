@@ -11,6 +11,7 @@ import {
   Eraser,
   Magnet,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import type { StrokeStyle, ToolMode } from '@/types/tangent';
 
@@ -32,6 +33,7 @@ const TOOLS: Array<{
   defaultStyle?: StrokeStyle;
 }> = [
   { id: 'move', label: 'Move Balls & Select', short: 'Move', icon: MousePointer2 },
+  { id: 'shoot', label: 'Physics Shot Lab (Aim, Spin & Replay)', short: 'Shoot', icon: Zap },
   {
     id: 'object-line',
     label: 'Object Shot Arrow',
@@ -228,11 +230,13 @@ export default function DrawToolbar({
                 title={label}
                 aria-label={label}
                 onClick={() => onSelectTool(id, defaultColor, defaultStyle)}
-                className={`flex-shrink-0 flex items-center gap-1.5 h-8 px-2.5 rounded-xl text-xs font-medium transition-all ${
+                className={`flex-shrink-0 flex items-center gap-1.5 h-9 px-3 rounded-xl text-xs font-medium transition-all ${
                   active
                     ? id === 'eraser'
                       ? 'bg-rose-500/90 text-white shadow-sm'
-                      : 'bg-emerald-500 text-zinc-950 font-semibold shadow-sm'
+                      : id === 'shoot'
+                        ? 'bg-sky-400 text-zinc-950 font-bold shadow-sm'
+                        : 'bg-emerald-500 text-zinc-950 font-semibold shadow-sm'
                     : 'text-zinc-300 hover:text-white hover:bg-white/10'
                 }`}
               >

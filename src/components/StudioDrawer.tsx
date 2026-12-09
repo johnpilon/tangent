@@ -21,6 +21,7 @@ import type {
   DrillProgress,
   PlacedBall,
   SavedDiagram,
+  TableBrandId,
   TableSizeId,
 } from '@/types/tangent';
 import {
@@ -28,11 +29,13 @@ import {
   CLOTH_COLORS,
   feltToTablePx,
   TABLE_ARTWORK,
+  TABLE_BRANDS,
   TABLE_SIZES,
 } from '@/lib/table-spec';
 import {
   generateEightBallRack,
   generateNineBallRack,
+  generateSnookerRack,
   generateTenBallRack,
 } from '@/lib/ball-placement';
 import { BUILT_IN_DRILLS } from '@/lib/drills';
@@ -48,6 +51,7 @@ interface StudioDrawerProps {
   annotationCount: number;
   frameCount: number;
   tableSizeId: TableSizeId;
+  tableBrandId: TableBrandId;
   clothColorId: ClothColorId;
   ballStyleId: BallStyleId;
   showDiamondGrid: boolean;
@@ -55,7 +59,7 @@ interface StudioDrawerProps {
   drillProgress: Record<string, DrillProgress>;
   onClose: () => void;
   onSelectDrill: (drill: Drill) => void;
-  onApplyRack: (title: string, balls: PlacedBall[]) => void;
+  onApplyRack: (title: string, balls: PlacedBall[], forceSizeId?: TableSizeId) => void;
   onRandomLayout: () => void;
   onClearAll: () => void;
   onSaveDiagram: (name: string) => void;
@@ -64,6 +68,7 @@ interface StudioDrawerProps {
   onExportPng: () => void;
   onCopyShareLink: () => void;
   onChangeTableSize: (size: TableSizeId) => void;
+  onChangeTableBrand: (brand: TableBrandId) => void;
   onChangeClothColor: (color: ClothColorId) => void;
   onChangeBallStyle: (style: BallStyleId) => void;
   onToggleDiamondGrid: () => void;
@@ -130,6 +135,7 @@ export default function StudioDrawer({
   annotationCount,
   frameCount,
   tableSizeId,
+  tableBrandId,
   clothColorId,
   ballStyleId,
   showDiamondGrid,
@@ -146,6 +152,7 @@ export default function StudioDrawer({
   onExportPng,
   onCopyShareLink,
   onChangeTableSize,
+  onChangeTableBrand,
   onChangeClothColor,
   onChangeBallStyle,
   onToggleDiamondGrid,
@@ -324,24 +331,33 @@ export default function StudioDrawer({
                 {
                   name: '8-Ball Triangle Rack',
                   desc: 'Regulation 15-ball tight triangle on the foot spot',
-                  balls: generateEightBallRack(tableSizeId),
+                  balls: generateEightBallRack(tableSizeId === '12ft-snooker' ? '8ft' : tableSizeId),
+                  forceSize: tableSizeId === '12ft-snooker' ? ('8ft' as TableSizeId) : undefined,
                 },
                 {
                   name: '9-Ball Diamond Rack',
                   desc: '1-ball at apex, 9-ball centered on the foot spot',
-                  balls: generateNineBallRack(tableSizeId),
+                  balls: generateNineBallRack(tableSizeId === '12ft-snooker' ? '9ft' : tableSizeId),
+                  forceSize: tableSizeId === '12ft-snooker' ? ('9ft' as TableSizeId) : undefined,
                 },
                 {
                   name: '10-Ball Triangle Rack',
                   desc: '1-ball at apex, 10-ball centered in row 3',
-                  balls: generateTenBallRack(tableSizeId),
+                  balls: generateTenBallRack(tableSizeId === '12ft-snooker' ? '9ft' : tableSizeId),
+                  forceSize: tableSizeId === '12ft-snooker' ? ('9ft' as TableSizeId) : undefined,
+                },
+                {
+                  name: 'Full Snooker Setup (12ft)',
+                  desc: '15 reds + Yellow, Green, Brown, Blue, Pink & Black on championship spots',
+                  balls: generateSnookerRack(),
+                  forceSize: '12ft-snooker' as TableSizeId,
                 },
               ].map((preset) => (
                 <button
                   key={preset.name}
                   type="button"
                   onClick={() => {
-                    onApplyRack(preset.name, preset.balls);
+                    onApplyRack(preset.name, preset.balls, preset.forceSize);
                     onClose();
                   }}
                   className="w-full p-3 rounded-2xl bg-zinc-900/70 hover:bg-zinc-900 border border-white/10 hover:border-emerald-500/40 flex items-center gap-3 text-left transition-all"
@@ -494,6 +510,40 @@ export default function StudioDrawer({
           {/* TABLE CUSTOMIZATION TAB */}
           {tab === 'table' && (
             <div className="space-y-5">
+              {/* Table Brand / Rail Style & Pocket Tightness */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                  Table Style & Pocket Tightness
+                </div>
+                <div className="space-y-1.5">
+                  {Object.values(TABLE_BRANDS).map((brand) => {
+                    const active = tableBrandId === brand.id;
+                    return (
+                      <button
+                        key={brand.id}
+                        type="button"
+                        onClick={() => onChangeTableBrand(brand.id)}
+                        className={`w-full p-2.5 rounded-xl border flex items-center gap-2.5 text-left transition-all ${
+                          active
+                            ? 'bg-emerald-950/40 border-emerald-400/60 text-white'
+                            : 'bg-zinc-900/70 border-white/10 hover:border-white/25'
+                        }`}
+                      >
+                        <span
+                          className="w-6 h-6 rounded-lg border border-white/25 flex-shrink-0"
+                          style={{ backgroundColor: brand.swatch }}
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-white">{brand.label}</div>
+                          <div className="text-[11px] text-zinc-400 truncate">{brand.tagline}</div>
+                        </div>
+                        {active && <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Cloth Color */}
               <div className="space-y-2">
                 <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
@@ -527,10 +577,10 @@ export default function StudioDrawer({
               {/* Table Size */}
               <div className="space-y-2">
                 <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                  Table Size (Physical Ball Scale)
+                  Table Size & Game (Physical Scale)
                 </div>
-                <div className="grid grid-cols-3 gap-2">
-                  {(['7ft', '8ft', '9ft'] as TableSizeId[]).map((sizeId) => {
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(['7ft', '8ft', '9ft', '12ft-snooker'] as TableSizeId[]).map((sizeId) => {
                     const spec = TABLE_SIZES[sizeId];
                     const active = tableSizeId === sizeId;
                     return (
@@ -538,15 +588,15 @@ export default function StudioDrawer({
                         key={sizeId}
                         type="button"
                         onClick={() => onChangeTableSize(sizeId)}
-                        className={`p-2.5 rounded-xl border text-center transition-all ${
+                        className={`p-2 rounded-xl border text-center transition-all ${
                           active
                             ? 'bg-emerald-500 text-zinc-950 border-emerald-400 font-semibold'
                             : 'bg-zinc-900/70 border-white/10 text-zinc-300 hover:border-white/25'
                         }`}
                       >
-                        <div className="text-sm font-bold">{spec.shortLabel}</div>
+                        <div className="text-xs font-bold">{spec.shortLabel}</div>
                         <div className={`text-[10px] mt-0.5 ${active ? 'text-zinc-900' : 'text-zinc-500'}`}>
-                          {sizeId === '7ft' ? 'Bar Box' : sizeId === '8ft' ? 'League' : 'Pro'}
+                          {spec.subLabel}
                         </div>
                       </button>
                     );

@@ -3,10 +3,16 @@ import { Trash2 } from 'lucide-react';
 import type { BallStyleId, BallType } from '@/types/tangent';
 import Ball from './Ball';
 
-const ALL_BALLS: BallType[] = [
+const POOL_BALLS: BallType[] = [
   'cue', '1', '2', '3', '4', '5', '6', '7',
   '8', '9', '10', '11', '12', '13', '14', '15',
 ];
+
+const SNOOKER_BALLS: BallType[] = [
+  'cue', 'red', 'yellow', 'green', 'brown', 'blue', 'pink', 'black',
+];
+
+const MAX_SNOOKER_REDS = 15;
 
 interface RackDragState {
   ballType: BallType;
@@ -23,6 +29,7 @@ interface RackDragState {
 interface BallRackProps {
   activeBallTypes: readonly BallType[];
   ballStyleId: BallStyleId;
+  isSnooker?: boolean;
   isDraggingTableBall: boolean;
   isOverRemoveZone: boolean;
   removeZoneRef: React.RefObject<HTMLDivElement>;
@@ -33,6 +40,7 @@ interface BallRackProps {
 export default function BallRack({
   activeBallTypes,
   ballStyleId,
+  isSnooker = false,
   isDraggingTableBall,
   isOverRemoveZone,
   removeZoneRef,
@@ -40,6 +48,8 @@ export default function BallRack({
   onDropFromRack,
 }: BallRackProps) {
   const activeSet = new Set(activeBallTypes);
+  const redCountOnTable = activeBallTypes.filter((t) => t === 'red').length;
+  const rackBalls = isSnooker ? SNOOKER_BALLS : POOL_BALLS;
   const dragRef = useRef<RackDragState | null>(null);
   const [liftedBall, setLiftedBall] = useState<{
     ballType: BallType;
@@ -185,9 +195,16 @@ export default function BallRack({
               <div className="pointer-events-none absolute inset-y-0 right-0 w-4 bg-gradient-to-l from-zinc-900/95 to-transparent z-10 md:hidden" />
 
               <div className="flex items-center md:justify-center gap-0.5 sm:gap-1 px-2 py-1 overflow-x-auto no-scrollbar">
-                {ALL_BALLS.map((ballType) => {
-                  const isOnTable = activeSet.has(ballType);
-                  const label = ballType === 'cue' ? 'Cue ball' : `Ball ${ballType}`;
+                {rackBalls.map((ballType) => {
+                  const isMultiRed = ballType === 'red';
+                  const redsRemaining = MAX_SNOOKER_REDS - redCountOnTable;
+                  const isOnTable = isMultiRed ? redsRemaining <= 0 : activeSet.has(ballType);
+                  const label =
+                    ballType === 'cue'
+                      ? 'Cue ball'
+                      : isMultiRed
+                        ? `Red ball (${redsRemaining} left)`
+                        : `Ball ${ballType}`;
 
                   return (
                     <button
@@ -224,11 +241,17 @@ export default function BallRack({
                           showShadow={false}
                         />
                       </svg>
-                      {isOnTable && (
-                        <span
-                          className="absolute bottom-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400"
-                          aria-hidden="true"
-                        />
+                      {isMultiRed ? (
+                        <span className="absolute -top-0.5 -right-0.5 px-1 min-w-[16px] h-4 rounded-full bg-zinc-950/90 border border-white/25 text-[9px] font-bold text-zinc-100 flex items-center justify-center tabular-nums">
+                          {redsRemaining}
+                        </span>
+                      ) : (
+                        isOnTable && (
+                          <span
+                            className="absolute bottom-0.5 w-1.5 h-1.5 rounded-full bg-emerald-400"
+                            aria-hidden="true"
+                          />
+                        )
                       )}
                     </button>
                   );

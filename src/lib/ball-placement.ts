@@ -2,6 +2,7 @@ import type { BallType, FeltPoint, PlacedBall, TablePoint, TableSizeId } from '@
 import {
   feltToTablePx,
   getPlayableBoundsPx,
+  SNOOKER_SPOTS,
   SPOTS,
   TABLE_ARTWORK,
   tablePxToFelt,
@@ -491,6 +492,52 @@ export function generateTenBallRack(tableSizeId: TableSizeId): PlacedBall[] {
     tableSizeId,
     '10ball'
   );
+}
+
+/**
+ * Regulation 15-red + 6-color Snooker setup:
+ * Yellow, Brown, Green on Baulk line; Blue center; Pink ahead of 15-red pyramid; Black behind.
+ */
+export function generateSnookerRack(): PlacedBall[] {
+  const size: TableSizeId = '12ft-snooker';
+  const bounds = getPlayableBoundsPx(size);
+  const spacing = bounds.ballDiameter + 0.3;
+  const colStep = spacing * (Math.sqrt(3) / 2);
+  const now = Date.now();
+
+  const balls: PlacedBall[] = [
+    // Cue ball inside the Baulk D
+    { id: `cue-snk-${now}`, ballType: 'cue', u: SNOOKER_SPOTS.baulkU - 0.055, v: 0.43 },
+    { id: `yellow-snk-${now}`, ballType: 'yellow', u: SNOOKER_SPOTS.yellow.u, v: SNOOKER_SPOTS.yellow.v },
+    { id: `brown-snk-${now}`, ballType: 'brown', u: SNOOKER_SPOTS.brown.u, v: SNOOKER_SPOTS.brown.v },
+    { id: `green-snk-${now}`, ballType: 'green', u: SNOOKER_SPOTS.green.u, v: SNOOKER_SPOTS.green.v },
+    { id: `blue-snk-${now}`, ballType: 'blue', u: SNOOKER_SPOTS.blue.u, v: SNOOKER_SPOTS.blue.v },
+    { id: `pink-snk-${now}`, ballType: 'pink', u: SNOOKER_SPOTS.pink.u, v: SNOOKER_SPOTS.pink.v },
+    { id: `black-snk-${now}`, ballType: 'black', u: SNOOKER_SPOTS.black.u, v: SNOOKER_SPOTS.black.v },
+  ];
+
+  // 15 reds tight triangle immediately behind the pink spot
+  const pinkPx = feltToTablePx(SNOOKER_SPOTS.pink);
+  const apexX = pinkPx.x + bounds.ballDiameter + 4;
+  let redIdx = 0;
+  for (let col = 0; col < 5; col++) {
+    const count = col + 1;
+    const x = apexX + col * colStep;
+    const startY = pinkPx.y - ((count - 1) * spacing) / 2;
+    for (let row = 0; row < count; row++) {
+      const y = startY + row * spacing;
+      const felt = tablePxToFelt({ x, y });
+      redIdx++;
+      balls.push({
+        id: `red-${redIdx}-snk-${now}`,
+        ballType: 'red',
+        u: felt.u,
+        v: felt.v,
+      });
+    }
+  }
+
+  return sanitizeAllBalls(balls, size);
 }
 
 export function generateRandomLayout(tableSizeId: TableSizeId, count: number = 8): PlacedBall[] {

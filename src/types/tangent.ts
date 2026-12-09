@@ -1,4 +1,4 @@
-export type BallType =
+export type PoolBallType =
   | 'cue'
   | '1'
   | '2'
@@ -15,6 +15,17 @@ export type BallType =
   | '13'
   | '14'
   | '15';
+
+export type SnookerBallType =
+  | 'red'
+  | 'yellow'
+  | 'green'
+  | 'brown'
+  | 'blue'
+  | 'pink'
+  | 'black';
+
+export type BallType = PoolBallType | SnookerBallType;
 
 /**
  * Normalized playing-surface coordinates (independent of table artwork rails or table size).
@@ -41,14 +52,6 @@ export interface PlacedBall {
 
 export type StrokeStyle = 'solid' | 'dashed' | 'dotted';
 
-export type AnnotationColor =
-  | '#f8fafc' // Chalk White
-  | '#fbbf24' // Gold / Object Path
-  | '#38bdf8' // Sky Cyan / Cue Path
-  | '#34d399' // Emerald / Target
-  | '#fb7185' // Rose / Danger
-  | '#fb923c'; // Amber / Bank
-
 interface AnnotationBase {
   id: string;
   color: string;
@@ -57,7 +60,6 @@ interface AnnotationBase {
 
 export interface LineAnnotation extends AnnotationBase {
   type: 'line';
-  /** 2+ points: supports single lines and multi-rail bounce paths */
   points: FeltPoint[];
   strokeStyle: StrokeStyle;
   arrowEnd: boolean;
@@ -77,7 +79,6 @@ export interface CurveAnnotation extends AnnotationBase {
 export interface ZoneAnnotation extends AnnotationBase {
   type: 'zone';
   center: FeltPoint;
-  /** Radii in normalized felt-width (rx) and felt-height (ry) units */
   rx: number;
   ry: number;
   variant: 'target' | 'danger' | 'neutral';
@@ -133,7 +134,8 @@ export interface ShotFrame {
   notes?: string;
 }
 
-export type TableSizeId = '7ft' | '8ft' | '9ft';
+export type TableSizeId = '7ft' | '8ft' | '9ft' | '12ft-snooker';
+export type TableBrandId = 'brunswick' | 'diamond' | 'olhausen';
 export type ClothColorId =
   | 'classic-green'
   | 'tournament-blue'
@@ -145,6 +147,7 @@ export type BallStyleId = 'classic' | 'tv-pro' | 'minimal';
 
 export type ToolMode =
   | 'move'
+  | 'shoot'
   | 'object-line'
   | 'cue-path'
   | 'curve'
@@ -160,6 +163,7 @@ export interface SavedDiagram {
   name: string;
   frames: ShotFrame[];
   tableSizeId: TableSizeId;
+  tableBrandId?: TableBrandId;
   clothColorId: ClothColorId;
   ballStyleId: BallStyleId;
   updatedAt: string;
@@ -193,4 +197,37 @@ export interface DrillProgress {
   missed: number;
   streak: number;
   bestStreak: number;
+}
+
+// ---------- Real Physics Shot Simulation Types ----------
+
+export interface SimBallKeyframe {
+  id: string;
+  ballType: BallType;
+  u: number;
+  v: number;
+  pocketed: boolean;
+  /** Spin visual indicator (rad/s) */
+  wz: number;
+}
+
+export interface SimFrame {
+  t: number;
+  balls: SimBallKeyframe[];
+}
+
+export interface SimBallTrail {
+  ballId: string;
+  ballType: BallType;
+  points: FeltPoint[];
+}
+
+export interface ShotSimulationResult {
+  duration: number;
+  frames: SimFrame[];
+  trails: SimBallTrail[];
+  pocketed: Array<{ id: string; ballType: BallType; t: number; pocketId: string }>;
+  finalBalls: PlacedBall[];
+  scratched: boolean;
+  firstContactBallId: string | null;
 }

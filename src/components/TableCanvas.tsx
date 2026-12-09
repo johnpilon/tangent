@@ -4,6 +4,7 @@ import {
   useEffect,
   useId,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -13,9 +14,12 @@ import type {
   Annotation,
   BallStyleId,
   ClothColorId,
+  CueTipState,
   FeltPoint,
   PlacedBall,
+  ShotSimulationResult,
   StrokeStyle,
+  TableBrandId,
   TablePoint,
   TableSizeId,
   ToolMode,
@@ -24,8 +28,11 @@ import {
   CLOTH_COLORS,
   feltToTablePx,
   getBallRadiusPx,
+  SNOOKER_SPOTS,
   SPOTS,
   TABLE_ARTWORK,
+  TABLE_BRANDS,
+  TABLE_SIZES,
   tablePxToFelt,
 } from '@/lib/table-spec';
 import { resolveDraggedBallPx } from '@/lib/ball-placement';
@@ -51,6 +58,7 @@ interface TableCanvasProps {
   guideAnnotations?: readonly Annotation[];
   showGuide?: boolean;
   tableSizeId: TableSizeId;
+  tableBrandId: TableBrandId;
   clothColorId: ClothColorId;
   ballStyleId: BallStyleId;
   isPortrait: boolean;
@@ -62,6 +70,13 @@ interface TableCanvasProps {
   drawArrowEnd: boolean;
   selectedAnnotationId: string | null;
   isOverRemoveZone: boolean;
+  /** Shot Lab physics props */
+  aimTargetFelt: FeltPoint | null;
+  cueTip: CueTipState;
+  liveSimPreview: ShotSimulationResult | null;
+  replaySimulation: ShotSimulationResult | null;
+  replayTime: number;
+  onAimChange: (felt: FeltPoint) => void;
   onSelectAnnotation: (id: string | null) => void;
   onBallDragStart: () => void;
   onBallMove: (ballId: string, felt: FeltPoint) => void;
@@ -97,6 +112,51 @@ export const TABLE_ASSET_SRCS = {
   rails: brunswickRailsPng,
 };
 
+/** Smoothly interpolate ball positions from recorded 60fps physics keyframes at any time t */
+function sampleReplayBalls(sim: ShotSimulationResult, t: number): PlacedBall[] {
+  const { frames } = sim;
+  if (frames.length === 0) return sim.finalBalls;
+  if (t <= frames[0].t) {
+    return frames[0].balls
+      .filter((b) => !b.pocketed)
+      .map((b) => ({ id: b.id, ballType: b.ballType, u: b.u, v: b.v }));
+  }
+  const lastFrame = frames[frames.length - 1];
+  if (t >= lastFrame.t) {
+    return lastFrame.balls
+      .filter((b) => !b.pocketed)
+      .map((b) => ({ id: b.id, ballType: b.ballType, u: b.u, v: b.v }));
+  }
+
+  // Binary search for bracketing frames
+  let lo = 0;
+  let hi = frames.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (frames[mid].t <= t) lo = mid;
+    else hi = mid;
+  }
+
+  const f0 = frames[lo];
+  const f1 = frames[hi];
+  const alpha = f1.t > f0.t ? Math.max(0, Math.min(1, (t - f0.t) / (f1.t - f0.t))) : 0;
+
+  const result: PlacedBall[] = [];
+  for (let i = 0; i < f0.balls.length; i++) {
+    const b0 = f0.balls[i];
+    const b1 = f1.balls[i];
+    if (b0.pocketed) continue;
+    if (b1 && b1.pocketed && alpha > 0.5) continue;
+    result.push({
+      id: b0.id,
+      ballType: b0.ballType,
+      u: b1 ? b0.u + (b1.u - b0.u) * alpha : b0.u,
+      v: b1 ? b0.v + (b1.v - b0.v) * alpha : b0.v,
+    });
+  }
+  return result;
+}
+
 const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function TableCanvas(
   {
     balls,
@@ -104,6 +164,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     guideAnnotations = [],
     showGuide = true,
     tableSizeId,
+    tableBrandId,
     clothColorId,
     ballStyleId,
     isPortrait,
@@ -115,6 +176,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     drawArrowEnd,
     selectedAnnotationId,
     isOverRemoveZone,
+    aimTargetFelt,
+    cueTip,
+    liveSimPreview,
+    replaySimulation,
+    replayTime,
+    onAimChange,
     onSelectAnnotation,
     onBallDragStart,
     onBallMove,
@@ -153,9 +220,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
   const ballDragRef = useRef<BallDragState | null>(null);
   const drawGestureRef = useRef<DrawGestureState | null>(null);
+  const aimDraggingRef = useRef<number | null>(null);
   const curveHandleDragRef = useRef<{ id: string; pointerId: number } | null>(null);
 
-  // Multi-touch pinch zoom & stage pan tracking
   const activeTouchPointers = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchStartRef = useRef<{
     dist: number;
@@ -175,7 +242,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     onZoomChange?.(zoom);
   }, [zoom, onZoomChange]);
 
-  // Clear in-progress multi-point cue path if user switches tools
   useEffect(() => {
     if (toolMode !== 'cue-path') {
       setCueChainPoints([]);
@@ -201,13 +267,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     };
   }, []);
 
-  // Reset pan/zoom when orientation switches
   useEffect(() => {
     setZoom(1);
     setPan({ x: 0, y: 0 });
   }, [isPortrait]);
 
-  const padX = stageSize.width >= 768 ? 24 : 8;
+  const padX = stageSize.width >= 768 ? 24 : 6;
   const padY = stageSize.width >= 768 ? 16 : 6;
   const availW = Math.max(180, stageSize.width - padX * 2);
   const availH = Math.max(180, stageSize.height - padY * 2);
@@ -222,7 +287,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     tableCssHeight = tableCssWidth / TABLE_ARTWORK.aspectRatio;
   }
 
-  // Exact client -> table pixel coordinate conversion (accounting for zoom, pan & -90deg portrait rotation)
   const clientToTablePx = useCallback(
     (clientX: number, clientY: number): TablePoint => {
       const container = tableRef.current;
@@ -277,7 +341,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     [clientToTablePx]
   );
 
-  // Desktop wheel zoom
   const handleWheel = useCallback((e: React.WheelEvent<HTMLDivElement>) => {
     if (!e.ctrlKey && !e.metaKey && zoomRef.current === 1) return;
     e.preventDefault();
@@ -289,11 +352,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     });
   }, []);
 
-  // ---------- Ball Pointer Handlers (Move / Eraser) ----------
+  // ---------- Ball Drag Handlers ----------
 
   const handleBallPointerDown = useCallback(
     (e: React.PointerEvent<SVGGElement>, ball: PlacedBall) => {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
+      if (replaySimulation) return;
 
       if (toolMode === 'eraser') {
         e.preventDefault();
@@ -302,7 +366,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         return;
       }
 
-      // In drawing modes, let the stage handle snapping straight onto the ball!
       if (toolMode !== 'move') return;
 
       e.preventDefault();
@@ -327,7 +390,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       setDraggedBallId(ball.id);
       onBallDragStart();
     },
-    [clientToTablePx, onBallDragStart, onBallRemove, onSelectAnnotation, toolMode]
+    [clientToTablePx, onBallDragStart, onBallRemove, onSelectAnnotation, replaySimulation, toolMode]
   );
 
   const handleBallPointerMove = useCallback(
@@ -378,7 +441,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     [onBallDragEndClient]
   );
 
-  // ---------- Curve Handle Drag ----------
   const handleStartDragCurveControl = useCallback(
     (e: React.PointerEvent<SVGCircleElement>, id: string) => {
       e.preventDefault();
@@ -389,13 +451,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       } catch {
         // ignore
       }
-      // Snapshot undo once at drag start
       onUpdateAnnotation(id, (ann) => ann, true);
     },
     [onUpdateAnnotation]
   );
 
-  // ---------- Stage Pointer Handlers (Drawing, Erasing, Pinch-Zoom, Pan) ----------
+  // ---------- Stage Pointer Handlers ----------
 
   const buildDraftForGesture = useCallback(
     (
@@ -440,7 +501,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           const dx = ePx.x - sPx.x;
           const dy = ePx.y - sPx.y;
           const len = Math.hypot(dx, dy) || 1;
-          // Gentle automatic bow so curve immediately reads as a curve & can be bent further via handle
           const offset = Math.min(110, len * 0.22);
           const midPx = {
             x: (sPx.x + ePx.x) / 2 - (dy / len) * offset,
@@ -535,13 +595,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.pointerType === 'mouse' && e.button !== 0) return;
 
-      // Track touches for 2-finger pinch-to-zoom anywhere on the stage
       if (e.pointerType === 'touch') {
         activeTouchPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (activeTouchPointers.current.size === 2) {
-          // Cancel any in-progress single-finger draw/pan when second finger touches down
           drawGestureRef.current = null;
           singlePanRef.current = null;
+          aimDraggingRef.current = null;
           setDraftPreview(null);
           const pts = Array.from(activeTouchPointers.current.values());
           pinchStartRef.current = {
@@ -557,18 +616,27 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       const rawPx = clientToTablePx(e.clientX, e.clientY);
 
-      // Eraser: delete top-most annotation under pointer
-      if (toolMode === 'eraser') {
-        const hit = hitTestAnnotation(rawPx, annotationsRef.current, tableSizeId, 26);
-        if (hit) {
-          onDeleteAnnotation(hit.id);
+      // Shoot Mode: continuous silky-smooth aiming anywhere on the table!
+      if (toolMode === 'shoot') {
+        if (replaySimulation) return;
+        aimDraggingRef.current = e.pointerId;
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
         }
+        onAimChange(tablePxToFelt(rawPx));
         return;
       }
 
-      // Move mode: select annotation or pan when zoomed
+      if (toolMode === 'eraser') {
+        const hit = hitTestAnnotation(rawPx, annotationsRef.current, tableSizeId, 28);
+        if (hit) onDeleteAnnotation(hit.id);
+        return;
+      }
+
       if (toolMode === 'move') {
-        const hit = hitTestAnnotation(rawPx, annotationsRef.current, tableSizeId, 22);
+        const hit = hitTestAnnotation(rawPx, annotationsRef.current, tableSizeId, 24);
         if (hit) {
           onSelectAnnotation(hit.id);
           return;
@@ -590,16 +658,11 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         return;
       }
 
-      // Text tool: open callout input at tap point
       if (toolMode === 'text') {
-        const snapped = snapEnabled
-          ? snapTablePoint(rawPx, ballsRef.current, tableSizeId, { snapBalls: false, snapPockets: false })
-          : { point: tablePxToFelt(rawPx) };
-        onRequestTextInput(snapped.point);
+        onRequestTextInput(tablePxToFelt(rawPx));
         return;
       }
 
-      // Drawing gestures
       const snap = snapEnabled
         ? snapTablePoint(rawPx, ballsRef.current, tableSizeId, {
             snapBalls: toolMode !== 'zone-target' && toolMode !== 'zone-danger' && toolMode !== 'freehand',
@@ -625,9 +688,11 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     },
     [
       clientToTablePx,
+      onAimChange,
       onDeleteAnnotation,
       onRequestTextInput,
       onSelectAnnotation,
+      replaySimulation,
       snapEnabled,
       tableSizeId,
       toolMode,
@@ -636,7 +701,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
   const handleStagePointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
-      // Pinch-zoom handling
       if (e.pointerType === 'touch' && activeTouchPointers.current.has(e.pointerId)) {
         activeTouchPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (activeTouchPointers.current.size === 2 && pinchStartRef.current) {
@@ -658,20 +722,20 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         }
       }
 
-      // Curve control point handle drag
+      if (aimDraggingRef.current === e.pointerId) {
+        const rawPx = clientToTablePx(e.clientX, e.clientY);
+        onAimChange(tablePxToFelt(rawPx));
+        return;
+      }
+
       if (curveHandleDragRef.current && curveHandleDragRef.current.pointerId === e.pointerId) {
         const rawPx = clientToTablePx(e.clientX, e.clientY);
         const felt = tablePxToFelt(rawPx);
         const id = curveHandleDragRef.current.id;
-        onUpdateAnnotation(
-          id,
-          (ann) => (ann.type === 'curve' ? { ...ann, control: felt } : ann),
-          false
-        );
+        onUpdateAnnotation(id, (ann) => (ann.type === 'curve' ? { ...ann, control: felt } : ann), false);
         return;
       }
 
-      // Pan when zoomed in Move mode
       if (singlePanRef.current && singlePanRef.current.pointerId === e.pointerId) {
         setPan({
           x: singlePanRef.current.startPan.x + (e.clientX - singlePanRef.current.startX),
@@ -680,7 +744,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         return;
       }
 
-      // Live cursor preview for multi-point cue path
       if (toolMode === 'cue-path' && cueChainPoints.length > 0 && !drawGestureRef.current) {
         const rawPx = clientToTablePx(e.clientX, e.clientY);
         const snap = snapEnabled
@@ -690,7 +753,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         return;
       }
 
-      // Active draw gesture
       const gesture = drawGestureRef.current;
       if (!gesture || gesture.pointerId !== e.pointerId) return;
 
@@ -722,6 +784,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       buildDraftForGesture,
       clientToTablePx,
       cueChainPoints.length,
+      onAimChange,
       onUpdateAnnotation,
       snapEnabled,
       tableSizeId,
@@ -733,9 +796,19 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.pointerType === 'touch') {
         activeTouchPointers.current.delete(e.pointerId);
-        if (activeTouchPointers.current.size < 2) {
-          pinchStartRef.current = null;
+        if (activeTouchPointers.current.size < 2) pinchStartRef.current = null;
+      }
+
+      if (aimDraggingRef.current === e.pointerId) {
+        aimDraggingRef.current = null;
+        try {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // ignore
         }
+        return;
       }
 
       if (curveHandleDragRef.current?.pointerId === e.pointerId) {
@@ -763,7 +836,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       const rawPx = clientToTablePx(e.clientX, e.clientY);
       const dragDist = Math.hypot(rawPx.x - gesture.startPx.x, rawPx.y - gesture.startPx.y);
 
-      // Multi-rail Cue Path: tapping points builds a bounce chain; dragging > 28px draws a single arrow immediately
       if (gesture.mode === 'cue-path') {
         setDraftPreview(null);
         if (cueChainPoints.length === 0 && dragDist >= 28) {
@@ -780,13 +852,11 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             color: drawColor,
           });
         } else {
-          // Tap to append a bounce waypoint
           setCueChainPoints((prev) => [...prev, gesture.startFelt]);
         }
         return;
       }
 
-      // Single-drag shapes require meaningful movement (except zones which drop a sensible default size on tap)
       if (gesture.mode === 'zone-target' || gesture.mode === 'zone-danger') {
         const rad = dragDist < 16 ? 78 : Math.max(26, dragDist);
         onAddAnnotation({
@@ -824,10 +894,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           id: `${finalDraft.annotation.type}-${Date.now()}`,
         };
         onAddAnnotation(committed);
-        // Immediately select newly drawn curves so their bend handle is right there!
-        if (committed.type === 'curve') {
-          onSelectAnnotation(committed.id);
-        }
+        if (committed.type === 'curve') onSelectAnnotation(committed.id);
       }
     },
     [
@@ -845,8 +912,19 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   );
 
   const clothPreset = CLOTH_COLORS[clothColorId];
+  const brandPreset = TABLE_BRANDS[tableBrandId];
+  const tableSpec = TABLE_SIZES[tableSizeId];
   const ballRadiusPx = getBallRadiusPx(tableSizeId);
   const counterRotateDeg = isPortrait ? 90 : 0;
+  // Boost diagram typography & stroke readability on narrow mobile portrait viewports
+  const visualScale = isPortrait ? 1.42 : 1.0;
+
+  const renderedBalls = useMemo(
+    () => (replaySimulation ? sampleReplayBalls(replaySimulation, replayTime) : balls),
+    [balls, replaySimulation, replayTime]
+  );
+
+  const cueBall = useMemo(() => balls.find((b) => b.ballType === 'cue') ?? null, [balls]);
 
   const cursorClass =
     toolMode === 'eraser'
@@ -861,6 +939,38 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     ? [...guideAnnotations, ...annotations]
     : annotations;
 
+  // Snooker Baulk D geometry
+  const snookerBaulkX = feltToTablePx({ u: SNOOKER_SPOTS.baulkU, v: 0.5 }).x;
+  const snookerCenterY = feltToTablePx({ u: SNOOKER_SPOTS.baulkU, v: 0.5 }).y;
+  const snookerDRadPx = SNOOKER_SPOTS.dRadiusV * TABLE_ARTWORK.felt.height;
+
+  // Active simulation trails to render (either live aiming preview or replay ghost paths)
+  const activeSimToRender = replaySimulation ?? (toolMode === 'shoot' ? liveSimPreview : null);
+  const pocketedIdSet = useMemo(
+    () => new Set(activeSimToRender?.pocketed.map((p) => p.id) ?? []),
+    [activeSimToRender]
+  );
+
+  // Cue stick geometry while aiming in Shoot mode
+  const cueStickGeom = useMemo(() => {
+    if (toolMode !== 'shoot' || replaySimulation || !cueBall || !aimTargetFelt) return null;
+    const cPx = feltToTablePx({ u: cueBall.u, v: cueBall.v });
+    const tPx = feltToTablePx(aimTargetFelt);
+    const dx = tPx.x - cPx.x;
+    const dy = tPx.y - cPx.y;
+    const len = Math.hypot(dx, dy);
+    if (len < 6) return null;
+    const ux = dx / len;
+    const uy = dy / len;
+    // Pull cue stick back subtly proportional to shot speed (1..5)
+    const tipGap = ballRadiusPx + 14 + (cueTip.speed - 1) * 10;
+    const stickLen = 290;
+    const tip = { x: cPx.x - ux * tipGap, y: cPx.y - uy * tipGap };
+    const butt = { x: cPx.x - ux * (tipGap + stickLen), y: cPx.y - uy * (tipGap + stickLen) };
+    const wrapMid = { x: cPx.x - ux * (tipGap + stickLen * 0.62), y: cPx.y - uy * (tipGap + stickLen * 0.62) };
+    return { cPx, tPx, tip, butt, wrapMid };
+  }, [aimTargetFelt, ballRadiusPx, cueBall, cueTip.speed, replaySimulation, toolMode]);
+
   return (
     <div
       ref={stageRef}
@@ -873,7 +983,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       onPointerUp={handleStagePointerUp}
       onPointerCancel={handleStagePointerUp}
     >
-      {/* Multi-bounce cue path finish / cancel floating bar */}
+      {/* Multi-bounce cue path finish / cancel bar */}
       {toolMode === 'cue-path' && cueChainPoints.length > 0 && (
         <div
           className="absolute top-2 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900/95 border border-sky-400/40 shadow-xl backdrop-blur-md"
@@ -888,7 +998,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             <button
               type="button"
               onClick={commitCueChain}
-              className="px-2.5 py-0.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold transition-colors"
+              className="px-2.5 py-0.5 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold"
             >
               Finish Path
             </button>
@@ -899,7 +1009,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               setCueChainPoints([]);
               setCueChainCursor(null);
             }}
-            className="px-2 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-zinc-300 text-xs transition-colors"
+            className="px-2 py-0.5 rounded-full bg-white/10 hover:bg-white/20 text-zinc-300 text-xs"
           >
             Cancel
           </button>
@@ -914,7 +1024,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           transition: pinchStartRef.current || singlePanRef.current ? 'none' : 'transform 140ms ease-out',
         }}
       >
-        {/* Table Aspect Box (rotates -90deg cleanly for Portrait mobile) */}
         <div
           ref={tableRef}
           data-testid="pool-table-surface"
@@ -927,7 +1036,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             touchAction: 'none',
           }}
         >
-          {/* Layer 1: Masked Cloth + Cushions (recolors dynamically without touching wood/metal) */}
+          {/* Layer 1: Masked Cloth + Cushions */}
           <img
             src={brunswickClothPng}
             alt=""
@@ -939,15 +1048,18 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             draggable={false}
           />
 
-          {/* Layer 2: Untouched Mahogany Rails, Nickel Castings, Diamonds, and Netted Pockets */}
+          {/* Layer 2: Wood Rails, Castings, Diamonds, Pockets (brand finish applied here!) */}
           <img
             src={brunswickRailsPng}
             alt="Pool Table"
             className="block absolute inset-0 w-full h-full pointer-events-none select-none"
+            style={{
+              filter: brandPreset.railCssFilter === 'none' ? undefined : brandPreset.railCssFilter,
+            }}
             draggable={false}
           />
 
-          {/* Layer 3: Exact Isotropic SVG Stage (Diamond Grid + Shot Diagrams + Balls) */}
+          {/* Layer 3: Exact Isotropic SVG Stage */}
           <svg
             ref={svgRef}
             data-testid="pool-table-svg"
@@ -968,34 +1080,73 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               </clipPath>
             </defs>
 
-            {/* Subtle regulation Head String, Head Spot, Center Spot, Foot Spot (+ optional 8x4 Diamond Grid) */}
-            <g clipPath={`url(#${feltClipId})`} opacity={showDiamondGrid ? 1 : 0.45}>
-              {/* Head string (kitchen line at diamond 2) */}
-              <line
-                x1={feltToTablePx(SPOTS.headSpot).x}
-                y1={TABLE_ARTWORK.felt.top}
-                x2={feltToTablePx(SPOTS.headSpot).x}
-                y2={TABLE_ARTWORK.felt.bottom}
-                stroke="rgba(255, 255, 255, 0.24)"
-                strokeWidth={1.6}
-                strokeDasharray={showDiamondGrid ? undefined : '6 8'}
-              />
-
-              {/* Foot spot & Head spot markers */}
-              {[SPOTS.headSpot, SPOTS.centerSpot, SPOTS.footSpot].map((spot, idx) => {
-                const p = feltToTablePx(spot);
-                return (
-                  <circle
-                    key={idx}
-                    cx={p.x}
-                    cy={p.y}
-                    r={idx === 1 ? 3.5 : 4.5}
-                    fill={idx === 2 ? 'rgba(255, 255, 255, 0.42)' : 'rgba(255, 255, 255, 0.28)'}
+            {/* Felt Markings: Pool Kitchen/Spots OR Snooker Baulk Line + D + 6 Spots */}
+            <g clipPath={`url(#${feltClipId})`} opacity={showDiamondGrid ? 1 : 0.55}>
+              {tableSpec.isSnooker ? (
+                <>
+                  {/* Snooker Baulk Line */}
+                  <line
+                    x1={snookerBaulkX}
+                    y1={TABLE_ARTWORK.felt.top}
+                    x2={snookerBaulkX}
+                    y2={TABLE_ARTWORK.felt.bottom}
+                    stroke="rgba(255, 255, 255, 0.42)"
+                    strokeWidth={2}
                   />
-                );
-              })}
+                  {/* Snooker Semicircle "D" bulging left into Baulk */}
+                  <path
+                    d={`M ${snookerBaulkX} ${snookerCenterY - snookerDRadPx} A ${snookerDRadPx} ${snookerDRadPx} 0 0 0 ${snookerBaulkX} ${snookerCenterY + snookerDRadPx}`}
+                    fill="none"
+                    stroke="rgba(255, 255, 255, 0.42)"
+                    strokeWidth={2}
+                  />
+                  {/* 6 Regulation Snooker Color Spots */}
+                  {[
+                    SNOOKER_SPOTS.yellow,
+                    SNOOKER_SPOTS.brown,
+                    SNOOKER_SPOTS.green,
+                    SNOOKER_SPOTS.blue,
+                    SNOOKER_SPOTS.pink,
+                    SNOOKER_SPOTS.black,
+                  ].map((pt, i) => {
+                    const p = feltToTablePx(pt);
+                    return (
+                      <circle
+                        key={i}
+                        cx={p.x}
+                        cy={p.y}
+                        r={4}
+                        fill="rgba(255, 255, 255, 0.48)"
+                      />
+                    );
+                  })}
+                </>
+              ) : (
+                <>
+                  <line
+                    x1={feltToTablePx(SPOTS.headSpot).x}
+                    y1={TABLE_ARTWORK.felt.top}
+                    x2={feltToTablePx(SPOTS.headSpot).x}
+                    y2={TABLE_ARTWORK.felt.bottom}
+                    stroke="rgba(255, 255, 255, 0.24)"
+                    strokeWidth={1.6}
+                    strokeDasharray={showDiamondGrid ? undefined : '6 8'}
+                  />
+                  {[SPOTS.headSpot, SPOTS.centerSpot, SPOTS.footSpot].map((spot, idx) => {
+                    const p = feltToTablePx(spot);
+                    return (
+                      <circle
+                        key={idx}
+                        cx={p.x}
+                        cy={p.y}
+                        r={idx === 1 ? 3.5 : 4.5}
+                        fill={idx === 2 ? 'rgba(255, 255, 255, 0.42)' : 'rgba(255, 255, 255, 0.28)'}
+                      />
+                    );
+                  })}
+                </>
+              )}
 
-              {/* Full 8x4 Diamond reference grid when toggled ON */}
               {showDiamondGrid && (
                 <>
                   {[1, 2, 3, 4, 5, 6, 7].map((d) => {
@@ -1007,7 +1158,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                         y1={TABLE_ARTWORK.felt.top}
                         x2={x}
                         y2={TABLE_ARTWORK.felt.bottom}
-                        stroke="rgba(255, 255, 255, 0.14)"
+                        stroke="rgba(255, 255, 255, 0.15)"
                         strokeWidth={d === 4 ? 1.8 : 1.1}
                         strokeDasharray={d === 2 ? undefined : '4 6'}
                       />
@@ -1022,7 +1173,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                         y1={y}
                         x2={TABLE_ARTWORK.felt.right}
                         y2={y}
-                        stroke="rgba(255, 255, 255, 0.14)"
+                        stroke="rgba(255, 255, 255, 0.15)"
                         strokeWidth={d === 2 ? 1.8 : 1.1}
                         strokeDasharray="4 6"
                       />
@@ -1032,17 +1183,76 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               )}
             </g>
 
-            {/* Annotations / Shot Diagrams Layer */}
+            {/* Diagram / Guide Annotations Layer */}
             <DiagramLayer
               annotations={combinedAnnotations}
               draft={draftPreview}
               selectedId={selectedAnnotationId}
               tableSizeId={tableSizeId}
               counterRotateDeg={counterRotateDeg}
-              interactiveHandles={toolMode === 'move'}
+              visualScale={visualScale}
+              interactiveHandles={toolMode === 'move' && !replaySimulation}
               onStartDragCurveControl={handleStartDragCurveControl}
-              onSelectAnnotation={toolMode === 'move' ? onSelectAnnotation : undefined}
+              onSelectAnnotation={toolMode === 'move' && !replaySimulation ? onSelectAnnotation : undefined}
             />
+
+            {/* Real-Time Physics Simulation Preview & Replay Trails */}
+            {activeSimToRender && (
+              <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
+                {activeSimToRender.trails.map((tr) => {
+                  const isCue = tr.ballType === 'cue';
+                  const willPocket = pocketedIdSet.has(tr.ballId);
+                  const ptsStr = tr.points
+                    .map((p) => {
+                      const px = feltToTablePx(p);
+                      return `${px.x.toFixed(1)},${px.y.toFixed(1)}`;
+                    })
+                    .join(' ');
+                  const strokeColor = isCue
+                    ? activeSimToRender.scratched
+                      ? '#fb7185'
+                      : '#38bdf8'
+                    : willPocket
+                      ? '#34d399'
+                      : '#fbbf24';
+                  const lastPt = feltToTablePx(tr.points[tr.points.length - 1]);
+
+                  return (
+                    <g key={tr.ballId} opacity={replaySimulation ? 0.52 : 0.92}>
+                      <polyline
+                        points={ptsStr}
+                        fill="none"
+                        stroke="rgba(0,0,0,0.45)"
+                        strokeWidth={(isCue ? 5.2 : 5.6) * (isPortrait ? 1.18 : 1)}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      <polyline
+                        points={ptsStr}
+                        fill="none"
+                        stroke={strokeColor}
+                        strokeWidth={(isCue ? 3.2 : 3.6) * (isPortrait ? 1.18 : 1)}
+                        strokeDasharray={isCue ? '9 6' : undefined}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      />
+                      {/* Final predicted resting ghost ring while aiming */}
+                      {!replaySimulation && !willPocket && (
+                        <circle
+                          cx={lastPt.x}
+                          cy={lastPt.y}
+                          r={ballRadiusPx}
+                          fill={isCue ? 'rgba(56, 189, 248, 0.14)' : 'rgba(251, 191, 36, 0.14)'}
+                          stroke={strokeColor}
+                          strokeWidth={2.2}
+                          strokeDasharray="5 4"
+                        />
+                      )}
+                    </g>
+                  );
+                })}
+              </g>
+            )}
 
             {/* Multi-rail cue path live preview */}
             <MultiPointCuePreview
@@ -1054,11 +1264,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
             {/* Balls Layer */}
             <g clipPath={`url(#${feltClipId})`}>
-              {balls.map((ball) => {
+              {renderedBalls.map((ball) => {
                 const px = feltToTablePx({ u: ball.u, v: ball.v });
                 const isDragging = draggedBallId === ball.id;
                 const fadeRemove = isDragging && isOverRemoveZone;
-                const ballPointerEvents = toolMode === 'move' || toolMode === 'eraser' ? 'all' : 'none';
+                const ballPointerEvents =
+                  !replaySimulation && (toolMode === 'move' || toolMode === 'eraser') ? 'all' : 'none';
 
                 return (
                   <g
@@ -1082,12 +1293,11 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     onPointerUp={(e) => finishBallDrag(e, ball.id)}
                     onPointerCancel={(e) => finishBallDrag(e, ball.id)}
                     onDoubleClick={(e) => {
-                      if (toolMode !== 'move') return;
+                      if (toolMode !== 'move' || replaySimulation) return;
                       e.stopPropagation();
                       onBallRemove(ball.id);
                     }}
                   >
-                    {/* Generous touch target around each ball */}
                     <circle cx="0" cy="0" r={Math.round(ballRadiusPx * 1.65)} fill="transparent" />
                     <Ball
                       ballType={ball.ballType}
@@ -1100,6 +1310,72 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 );
               })}
             </g>
+
+            {/* Shoot Mode Aim Reticle & Cue Stick Overlay */}
+            {cueStickGeom && (
+              <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
+                {/* Subtle primary aim sightline */}
+                <line
+                  x1={cueStickGeom.cPx.x}
+                  y1={cueStickGeom.cPx.y}
+                  x2={cueStickGeom.tPx.x}
+                  y2={cueStickGeom.tPx.y}
+                  stroke="rgba(255, 255, 255, 0.35)"
+                  strokeWidth={2}
+                  strokeDasharray="4 5"
+                />
+                {/* Draggable Aim Reticle */}
+                <circle
+                  cx={cueStickGeom.tPx.x}
+                  cy={cueStickGeom.tPx.y}
+                  r={18 * visualScale}
+                  fill="rgba(56, 189, 248, 0.12)"
+                  stroke="#38bdf8"
+                  strokeWidth={2.2}
+                />
+                <circle cx={cueStickGeom.tPx.x} cy={cueStickGeom.tPx.y} r={4} fill="#38bdf8" />
+
+                {/* Realistic Cue Stick behind Cue Ball */}
+                <line
+                  x1={cueStickGeom.tip.x}
+                  y1={cueStickGeom.tip.y}
+                  x2={cueStickGeom.butt.x}
+                  y2={cueStickGeom.butt.y}
+                  stroke="rgba(0,0,0,0.45)"
+                  strokeWidth={13}
+                  strokeLinecap="round"
+                />
+                {/* Maple shaft */}
+                <line
+                  x1={cueStickGeom.tip.x}
+                  y1={cueStickGeom.tip.y}
+                  x2={cueStickGeom.wrapMid.x}
+                  y2={cueStickGeom.wrapMid.y}
+                  stroke="#e7cfa6"
+                  strokeWidth={7.5}
+                  strokeLinecap="round"
+                />
+                {/* Dark wrap butt */}
+                <line
+                  x1={cueStickGeom.wrapMid.x}
+                  y1={cueStickGeom.wrapMid.y}
+                  x2={cueStickGeom.butt.x}
+                  y2={cueStickGeom.butt.y}
+                  stroke="#27272a"
+                  strokeWidth={10.5}
+                  strokeLinecap="round"
+                />
+                {/* Blue chalked cue tip */}
+                <circle
+                  cx={cueStickGeom.tip.x}
+                  cy={cueStickGeom.tip.y}
+                  r={4.2}
+                  fill="#38bdf8"
+                  stroke="#f8fafc"
+                  strokeWidth={1.6}
+                />
+              </g>
+            )}
           </svg>
         </div>
       </div>

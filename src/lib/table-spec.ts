@@ -2,6 +2,7 @@ import type {
   BallStyleId,
   ClothColorId,
   FeltPoint,
+  TableBrandId,
   TablePoint,
   TableSizeId,
 } from '@/types/tangent';
@@ -10,11 +11,16 @@ export interface TableSizeSpec {
   id: TableSizeId;
   label: string;
   shortLabel: string;
+  subLabel: string;
   /** Physical playing surface length & width in meters (cushion nose to cushion nose) */
   bedWidthM: number;
   bedHeightM: number;
-  /** Standard pool ball diameter in meters (2.25 in = 0.05715 m) */
+  /** Physical ball diameter in meters (2.25 in = 0.05715 m for pool; 52.5mm for snooker) */
   ballDiameterM: number;
+  /** Base pocket capture radius in meters */
+  cornerPocketM: number;
+  sidePocketM: number;
+  isSnooker: boolean;
   description: string;
 }
 
@@ -23,28 +29,96 @@ export const TABLE_SIZES: Record<TableSizeId, TableSizeSpec> = {
     id: '7ft',
     label: '7ft Bar Box',
     shortLabel: '7 ft',
-    bedWidthM: 1.9812, // 78 in
-    bedHeightM: 0.9906, // 39 in
+    subLabel: 'Bar Box',
+    bedWidthM: 1.9812,
+    bedHeightM: 0.9906,
     ballDiameterM: 0.05715,
+    cornerPocketM: 0.062,
+    sidePocketM: 0.068,
+    isSnooker: false,
     description: 'League bar table (78" × 39") — larger ball-to-table ratio',
   },
   '8ft': {
     id: '8ft',
     label: '8ft Home / League',
     shortLabel: '8 ft',
-    bedWidthM: 2.2352, // 88 in
-    bedHeightM: 1.1176, // 44 in
+    subLabel: 'League',
+    bedWidthM: 2.2352,
+    bedHeightM: 1.1176,
     ballDiameterM: 0.05715,
+    cornerPocketM: 0.060,
+    sidePocketM: 0.066,
+    isSnooker: false,
     description: 'Standard home & APA 8-foot table (88" × 44")',
   },
   '9ft': {
     id: '9ft',
     label: '9ft Tournament',
     shortLabel: '9 ft',
-    bedWidthM: 2.54, // 100 in
-    bedHeightM: 1.27, // 50 in
+    subLabel: 'Pro Pool',
+    bedWidthM: 2.54,
+    bedHeightM: 1.27,
     ballDiameterM: 0.05715,
+    cornerPocketM: 0.057,
+    sidePocketM: 0.063,
+    isSnooker: false,
     description: 'Pro regulation tournament table (100" × 50")',
+  },
+  '12ft-snooker': {
+    id: '12ft-snooker',
+    label: '12ft Snooker',
+    shortLabel: '12 ft',
+    subLabel: 'Snooker',
+    bedWidthM: 3.569,
+    bedHeightM: 1.778,
+    ballDiameterM: 0.0525,
+    cornerPocketM: 0.044,
+    sidePocketM: 0.048,
+    isSnooker: true,
+    description: 'Full championship snooker table (12ft) with Baulk D & tighter pockets',
+  },
+};
+
+export interface TableBrandPreset {
+  id: TableBrandId;
+  label: string;
+  tagline: string;
+  /** CSS filter applied strictly to the wood/metal rail frame layer */
+  railCssFilter: string;
+  /** Physics pocket-tightness multiplier (Diamond Pro-Am plays tighter!) */
+  pocketScale: number;
+  /** Cushion restitution (bounce lively factor) */
+  cushionRestitution: number;
+  swatch: string;
+}
+
+export const TABLE_BRANDS: Record<TableBrandId, TableBrandPreset> = {
+  brunswick: {
+    id: 'brunswick',
+    label: 'Brunswick Gold Crown',
+    tagline: 'Mahogany rails · brushed nickel · classic league pockets',
+    railCssFilter: 'none',
+    pocketScale: 1.0,
+    cushionRestitution: 0.84,
+    swatch: '#7c240a',
+  },
+  diamond: {
+    id: 'diamond',
+    label: 'Diamond Pro-Am',
+    tagline: 'Dark charcoal-walnut · tight pro-cut pockets · lively rails',
+    railCssFilter: 'saturate(0.32) brightness(0.64) contrast(1.18)',
+    pocketScale: 0.88,
+    cushionRestitution: 0.87,
+    swatch: '#2a2422',
+  },
+  olhausen: {
+    id: 'olhausen',
+    label: 'Olhausen Classic',
+    tagline: 'Warm honey oak · generous home pockets · Accu-Fast cushions',
+    railCssFilter: 'hue-rotate(15deg) saturate(1.06) brightness(1.2)',
+    pocketScale: 1.06,
+    cushionRestitution: 0.85,
+    swatch: '#a6571f',
   },
 };
 
@@ -52,7 +126,6 @@ export interface ClothColorPreset {
   id: ClothColorId;
   label: string;
   swatch: string;
-  /** CSS filter applied strictly to the masked cloth layer (rails stay untouched) */
   cssFilter: string;
   previewFelt: string;
 }
@@ -136,18 +209,12 @@ export interface PocketSpec {
     | 'bottom-right';
   label: string;
   type: 'corner' | 'side';
-  /** Pocket center in artwork pixels (1683 x 935) */
   x: number;
   y: number;
-  /** Snap/aim target point right inside the pocket mouth in normalized felt coords */
   aimFelt: FeltPoint;
   radius: number;
 }
 
-/**
- * Exact calibrated measurements for the Brunswick mahogany PNG (1683 x 935).
- * Inner cushion noses measured pixel-by-pixel from the source artwork.
- */
 export const TABLE_ARTWORK = {
   width: 1683,
   height: 935,
@@ -160,7 +227,6 @@ export const TABLE_ARTWORK = {
     width: 1450,
     height: 690,
   },
-  /** Exact measured diamond sight X coordinates along top/bottom rails (for subtle overlay alignment) */
   longRailDiamondX: [280, 481, 676, 842, 1008, 1203, 1398] as const,
   shortRailDiamondY: [280, 463, 647] as const,
   pockets: [
@@ -223,15 +289,15 @@ export const TABLE_ARTWORK = {
 
 /**
  * Ball radius in artwork pixels for the selected physical table size.
- * Uses true physical ball-diameter / bed-width ratio with a tiny readability floor on 9ft
- * so ball numerals remain crisp on phone screens while visually differentiating 7ft / 8ft / 9ft.
+ * Preserves clear size differentiation (7ft > 8ft > 9ft > 12ft Snooker)
+ * while staying crisp and legible on mobile phone screens.
  */
 export function getBallRadiusPx(tableSizeId: TableSizeId): number {
   const spec = TABLE_SIZES[tableSizeId];
   const physicalRadiusPx = (spec.ballDiameterM / 2 / spec.bedWidthM) * TABLE_ARTWORK.felt.width;
-  // Physical radii on 1450px bed: 7ft = 20.9px, 8ft = 18.5px, 9ft = 16.3px.
-  // Applying a gentle 1.08x optical boost makes numbers crisp on mobile while keeping size differences unmistakable.
-  return Number((physicalRadiusPx * 1.08).toFixed(2));
+  // Optical readability boost on snooker (12ft physical is 10.6px -> boost to 13.8px so balls are tappable on phones)
+  const boost = spec.isSnooker ? 1.28 : 1.08;
+  return Number((physicalRadiusPx * boost).toFixed(2));
 }
 
 export function getPlayableBoundsPx(tableSizeId: TableSizeId) {
@@ -247,7 +313,6 @@ export function getPlayableBoundsPx(tableSizeId: TableSizeId) {
   };
 }
 
-/** Convert normalized felt coordinates (u in 0..1, v in 0..1) -> artwork SVG pixels */
 export function feltToTablePx(pt: FeltPoint): TablePoint {
   return {
     x: TABLE_ARTWORK.felt.left + pt.u * TABLE_ARTWORK.felt.width,
@@ -255,7 +320,6 @@ export function feltToTablePx(pt: FeltPoint): TablePoint {
   };
 }
 
-/** Convert artwork SVG pixels -> normalized felt coordinates (u in 0..1, v in 0..1) */
 export function tablePxToFelt(pt: TablePoint): FeltPoint {
   return {
     u: Number(((pt.x - TABLE_ARTWORK.felt.left) / TABLE_ARTWORK.felt.width).toFixed(5)),
@@ -263,11 +327,6 @@ export function tablePxToFelt(pt: TablePoint): FeltPoint {
   };
 }
 
-/**
- * Helper to express billiard diamond coordinates cleanly:
- * dX in 0..8 (0 = head rail, 2 = head spot, 4 = center, 6 = foot spot, 8 = foot rail)
- * dY in 0..4 (0 = top rail, 2 = center string, 4 = bottom rail)
- */
 export function diamond(dX: number, dY: number): FeltPoint {
   return {
     u: Number((dX / 8).toFixed(5)),
@@ -279,4 +338,16 @@ export const SPOTS = {
   headSpot: diamond(2, 2),
   centerSpot: diamond(4, 2),
   footSpot: diamond(6, 2),
+} as const;
+
+/** Regulation Snooker table landmarks in normalized felt coordinates */
+export const SNOOKER_SPOTS = {
+  baulkU: 0.206, // 29 in / 140.5 in
+  dRadiusV: 0.164, // 11.5 in / 70 in
+  yellow: { u: 0.206, v: 0.5 + 0.164 }, // bottom corner of D (right side from baulk looking up)
+  brown: { u: 0.206, v: 0.5 },
+  green: { u: 0.206, v: 0.5 - 0.164 },
+  blue: { u: 0.5, v: 0.5 },
+  pink: { u: 0.75, v: 0.5 },
+  black: { u: 0.909, v: 0.5 }, // 12.75 in from top cushion
 } as const;

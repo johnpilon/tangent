@@ -18,6 +18,8 @@ import {
 import { computeGhostBallGeometry } from './geometry';
 import { BUILT_IN_DRILLS } from './drills';
 import { decodeShareHash, encodeShareHash } from './storage';
+import { simulateShot } from './billiards-physics';
+import { generateSnookerRack } from './ball-placement';
 import type { TableSizeId } from '@/types/tangent';
 
 describe('table-spec coordinates', () => {
@@ -141,5 +143,136 @@ describe('share link encoding', () => {
     expect(decoded?.title).toBe('League 8-Ball');
     expect(decoded?.clothColorId).toBe('tournament-blue');
     expect(decoded?.frames[0].balls[0].ballType).toBe('cue');
+  });
+});
+
+describe('3D-spin billiards physics engine', () => {
+  // Straight-in diagonal shot aimed cleanly into the top-right corner pocket (1-ball drops, no rebound kiss)
+  const diagCornerBalls = [
+    { id: 'cue', ballType: 'cue' as const, u: 0.45, v: 0.55 },
+    { id: 'obj1', ballType: '1' as const, u: 0.72, v: 0.28 },
+  ];
+
+  it('straight-in stop shot pockets 1-ball and freezes cue ball near impact', () => {
+    const res = simulateShot({
+      balls: diagCornerBalls,
+      aimTargetFelt: { u: 0.72, v: 0.28 },
+      cueTip: { tipX: 0, tipY: -0.25, speed: 3, enabled: true },
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    expect(res.pocketed.some((p) => p.id === 'obj1')).toBe(true);
+    const cueFinal = res.finalBalls.find((b) => b.id === 'cue')!;
+    // Cue ball stops very close to the 1-ball's impact spot (0.72, 0.28)
+    expect(Math.hypot(cueFinal.u - 0.72, cueFinal.v - 0.28)).toBeLessThan(0.11);
+  });
+
+  it('straight-in high follow rolls cue ball forward past impact into or near corner', () => {
+    const res = simulateShot({
+      balls: diagCornerBalls,
+      aimTargetFelt: { u: 0.72, v: 0.28 },
+      cueTip: { tipX: 0, tipY: 0.65, speed: 3, enabled: true },
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    expect(res.pocketed.some((p) => p.id === 'obj1')).toBe(true);
+    // High follow either follows right into the corner pocket (scratched) or stops well past (0.72, 0.28)
+    const cueFinal = res.finalBalls.find((b) => b.id === 'cue');
+    expect(res.scratched || (cueFinal !== undefined && cueFinal.u > 0.82)).toBe(true);
+  });
+
+  it('straight-in low draw pulls cue ball cleanly backward past starting position (even into bottom-left pocket!)', () => {
+    const res = simulateShot({
+      balls: diagCornerBalls,
+      aimTargetFelt: { u: 0.72, v: 0.28 },
+      cueTip: { tipX: 0, tipY: -0.68, speed: 4, enabled: true },
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    expect(res.pocketed.some((p) => p.id === 'obj1')).toBe(true);
+    const drewIntoBL = res.pocketed.some((p) => p.id === 'cue' && p.pocketId === 'bottom-left');
+    const cueFinal = res.finalBalls.find((b) => b.id === 'cue');
+    expect(drewIntoBL || (cueFinal !== undefined && cueFinal.u < 0.45 && cueFinal.v > 0.55)).toBe(true);
+  });
+
+  it('cut shot follow/stun/draw separates cue ball into 3 distinct lanes', () => {
+    // 25-deg cut: cue at (0.35, 0.52), 1-ball at (0.65, 0.40) aimed slightly below center to cut up-right
+    const cutBalls = [
+      { id: 'cue', ballType: 'cue' as const, u: 0.35, v: 0.52 },
+      { id: 'obj1', ballType: '1' as const, u: 0.65, v: 0.4 },
+    ];
+    const aim = { u: 0.635, v: 0.42 };
+    const follow = simulateShot({
+      balls: cutBalls,
+      aimTargetFelt: aim,
+      cueTip: { tipX: 0, tipY: 0.55, speed: 2, enabled: true },
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    const stun = simulateShot({
+      balls: cutBalls,
+      aimTargetFelt: aim,
+      cueTip: { tipX: 0, tipY: -0.22, speed: 2, enabled: true },
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    const draw = simulateShot({
+      balls: cutBalls,
+      aimTargetFelt: aim,
+      cueTip: { tipX: 0, tipY: -0.62, speed: 2, enabled: true },
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+
+    const fCue = follow.finalBalls.find((b) => b.id === 'cue')!;
+    const sCue = stun.finalBalls.find((b) => b.id === 'cue')!;
+    const dCue = draw.finalBalls.find((b) => b.id === 'cue')!;
+    // Follow curves forward (+u) past stun, and draw hooks backward (-u) behind stun
+    expect(fCue.u).toBeGreaterThan(sCue.u + 0.04);
+    expect(sCue.u).toBeGreaterThan(dCue.u + 0.04);
+  });
+
+  it('right English rebounds visibly further right off top rail than center ball', () => {
+    // Shoot straight up into top rail at u=0.35 (well away from top-middle side pocket at u=0.5)
+    const singleCue = [{ id: 'cue', ballType: 'cue' as const, u: 0.35, v: 0.7 }];
+    const center = simulateShot({
+      balls: singleCue,
+      aimTargetFelt: { u: 0.35, v: 0.0 },
+      cueTip: { tipX: 0, tipY: 0, speed: 3, enabled: true },
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    const rightEnglish = simulateShot({
+      balls: singleCue,
+      aimTargetFelt: { u: 0.35, v: 0.0 },
+      cueTip: { tipX: 0.65, tipY: 0, speed: 3, enabled: true },
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    const centerCue = center.finalBalls.find((b) => b.id === 'cue')!;
+    const englishCue = rightEnglish.finalBalls.find((b) => b.id === 'cue')!;
+    expect(englishCue.u).toBeGreaterThan(centerCue.u + 0.06);
+  });
+
+  it('pockets a clean straight-in corner shot', () => {
+    const cornerSetup = [
+      { id: 'cue', ballType: 'cue' as const, u: 0.5, v: 0.5 },
+      { id: 'obj1', ballType: '1' as const, u: 0.75, v: 0.25 },
+    ];
+    const res = simulateShot({
+      balls: cornerSetup,
+      aimTargetFelt: { u: 0.75, v: 0.25 },
+      cueTip: { tipX: 0, tipY: -0.2, speed: 3, enabled: true },
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    expect(res.pocketed.some((p) => p.id === 'obj1' && p.pocketId === 'top-right')).toBe(true);
+    expect(res.scratched).toBe(false);
+  });
+
+  it('generates valid 22-ball Snooker rack on 12ft table', () => {
+    const rack = generateSnookerRack();
+    expect(rack.length).toBe(22);
+    expect(rack.filter((b) => b.ballType === 'red').length).toBe(15);
   });
 });

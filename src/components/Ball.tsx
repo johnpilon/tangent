@@ -11,7 +11,6 @@ interface BallProps {
   showShadow?: boolean;
 }
 
-// Official WPA / Classic Aramith colors
 const CLASSIC_COLORS: Record<string, string> = {
   '1': '#F5C400',
   '2': '#0B4FA8',
@@ -28,9 +27,16 @@ const CLASSIC_COLORS: Record<string, string> = {
   '13': '#F25C19',
   '14': '#0D6E38',
   '15': '#7A141E',
+  // Snooker solid balls
+  red: '#C81919',
+  yellow: '#F5C400',
+  green: '#0B6E38',
+  brown: '#7C421C',
+  blue: '#0D52B3',
+  pink: '#EB6FA4',
+  black: '#141416',
 };
 
-// Aramith Pro-Cup TV set (Pink 4/12, Light Brown/Tan 7/15)
 const TV_PRO_COLORS: Record<string, string> = {
   ...CLASSIC_COLORS,
   '4': '#E566A6',
@@ -38,6 +44,8 @@ const TV_PRO_COLORS: Record<string, string> = {
   '7': '#9E6234',
   '15': '#9E6234',
 };
+
+const SNOOKER_TYPES = new Set(['red', 'yellow', 'green', 'brown', 'blue', 'pink', 'black']);
 
 const IVORY_BASE = '#FAF7EF';
 const NUMBER_DISC_WHITE = '#FCFBF7';
@@ -59,7 +67,8 @@ export default function Ball({
   const normalizedType = String(ballType);
   const ballNum = parseInt(normalizedType, 10);
   const isCue = normalizedType === 'cue';
-  const isStripe = !isCue && !Number.isNaN(ballNum) && ballNum >= 9 && ballNum <= 15;
+  const isSnookerBall = SNOOKER_TYPES.has(normalizedType);
+  const isStripe = !isCue && !isSnookerBall && !Number.isNaN(ballNum) && ballNum >= 9 && ballNum <= 15;
   const isDoubleDigit = normalizedType.length > 1;
   const needsUnderline = normalizedType === '6' || normalizedType === '9';
 
@@ -97,7 +106,6 @@ export default function Ball({
         )}
       </defs>
 
-      {/* Soft grounded shadow on felt */}
       {showShadow && (
         <circle
           cx={isDragging ? radius * 0.14 : radius * 0.07}
@@ -107,7 +115,6 @@ export default function Ball({
         />
       )}
 
-      {/* Dragging or selected contact ring */}
       {(isDragging || isSelected) && (
         <circle
           cx="0"
@@ -119,7 +126,6 @@ export default function Ball({
         />
       )}
 
-      {/* Spherical ball body */}
       <g clipPath={`url(#${clipId})`}>
         {isStripe ? (
           <>
@@ -136,7 +142,7 @@ export default function Ball({
           <circle cx="0" cy="0" r={radius} fill={fillColor} />
         )}
 
-        {/* Cue ball markings: classic single red dot or Pro-Cup 6-dot measles look */}
+        {/* Cue ball markings */}
         {isCue && ballStyle === 'tv-pro' && (
           <>
             <circle cx={0} cy={0} r={radius * 0.11} fill="#D61F1F" opacity={0.95} />
@@ -155,8 +161,8 @@ export default function Ball({
           />
         )}
 
-        {/* Number disc & optically centered numeral */}
-        {!isCue && (
+        {/* Pool numbered balls (Snooker balls are unnumbered pure solids) */}
+        {!isCue && !isSnookerBall && (
           <>
             <circle
               cx="0"
@@ -216,7 +222,6 @@ export default function Ball({
         )}
       </g>
 
-      {/* Crisp dark rim */}
       <circle
         cx="0"
         cy="0"

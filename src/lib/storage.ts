@@ -4,6 +4,7 @@ import type {
   DrillProgress,
   SavedDiagram,
   ShotFrame,
+  TableBrandId,
   TableSizeId,
 } from '@/types/tangent';
 
@@ -13,6 +14,7 @@ const PREFS_KEY = 'tangent:prefs:v1';
 
 export interface UserPrefs {
   tableSizeId: TableSizeId;
+  tableBrandId: TableBrandId;
   clothColorId: ClothColorId;
   ballStyleId: BallStyleId;
   showDiamondGrid: boolean;
@@ -21,6 +23,7 @@ export interface UserPrefs {
 
 export const DEFAULT_PREFS: UserPrefs = {
   tableSizeId: '8ft',
+  tableBrandId: 'brunswick',
   clothColorId: 'classic-green',
   ballStyleId: 'classic',
   showDiamondGrid: false,
@@ -87,6 +90,7 @@ export interface SharePayload {
   title: string;
   frames: ShotFrame[];
   tableSizeId: TableSizeId;
+  tableBrandId?: TableBrandId;
   clothColorId: ClothColorId;
   ballStyleId: BallStyleId;
 }

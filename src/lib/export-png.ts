@@ -1,5 +1,5 @@
-import type { ClothColorId, CueTipState } from '@/types/tangent';
-import { CLOTH_COLORS, TABLE_ARTWORK } from './table-spec';
+import type { ClothColorId, CueTipState, TableBrandId } from '@/types/tangent';
+import { CLOTH_COLORS, TABLE_ARTWORK, TABLE_BRANDS } from './table-spec';
 import { describeCueTip, SPEED_LABELS } from './geometry';
 
 function loadImage(src: string): Promise<HTMLImageElement> {
@@ -17,20 +17,18 @@ export interface ExportDiagramOptions {
   clothSrc: string;
   railsSrc: string;
   clothColorId: ClothColorId;
+  tableBrandId: TableBrandId;
   title: string;
   frameLabel?: string;
   cueTip?: CueTipState;
 }
 
-/**
- * Renders the full layered table (recolored cloth + crisp rails) + live SVG overlay
- * (grid, annotations, balls) + title/spin footer into a high-resolution PNG download.
- */
 export async function exportDiagramToPng({
   svgElement,
   clothSrc,
   railsSrc,
   clothColorId,
+  tableBrandId,
   title,
   frameLabel,
   cueTip,
@@ -71,8 +69,12 @@ export async function exportDiagramToPng({
   ctx.drawImage(clothImg, padX, padTop, TABLE_ARTWORK.width, TABLE_ARTWORK.height);
   ctx.restore();
 
-  // Layer 2: Untouched wood rails, castings, diamonds, and netted pockets
+  // Layer 2: Wood rails, castings, diamonds, and netted pockets with active table brand finish
+  ctx.save();
+  const brandPreset = TABLE_BRANDS[tableBrandId];
+  ctx.filter = brandPreset.railCssFilter === 'none' ? 'none' : brandPreset.railCssFilter;
   ctx.drawImage(railsImg, padX, padTop, TABLE_ARTWORK.width, TABLE_ARTWORK.height);
+  ctx.restore();
 
   // Layer 3: Live SVG overlay (grid + annotations + balls)
   const clone = svgElement.cloneNode(true) as SVGSVGElement;
