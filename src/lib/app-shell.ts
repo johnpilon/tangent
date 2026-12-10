@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useState, type RefObject } from 'react';
 
 /** Short, wide viewport: a phone held sideways. The table needs every pixel of height. */
 export const SHORT_LANDSCAPE_QUERY = '(orientation: landscape) and (max-height: 520px)';
@@ -32,10 +32,43 @@ export function isStandaloneDisplay(): boolean {
   );
 }
 
+const FULLSCREEN_PREF_KEY = 'tangent.fullscreen';
+
+/** The user pressed "exit full screen" themselves: do not put them back in on the next visit */
+function fullscreenOptedOut(): boolean {
+  try {
+    return window.localStorage.getItem(FULLSCREEN_PREF_KEY) === 'off';
+  } catch {
+    return false;
+  }
+}
+
+function rememberFullscreenChoice(wanted: boolean): void {
+  try {
+    if (wanted) window.localStorage.removeItem(FULLSCREEN_PREF_KEY);
+    else window.localStorage.setItem(FULLSCREEN_PREF_KEY, 'off');
+  } catch {
+    /* private mode: the choice just lasts for this visit */
+  }
+}
+
+/** A phone or tablet: the finger is the pointer */
+function isTouchFirstDevice(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(pointer: coarse)').matches
+  );
+}
+
 /**
  * Browser full screen (hides the address bar and system bars on Android).
  * `available` is false where the browser cannot do it (iPhone Safari) or when
  * the app already runs without browser bars from the home screen.
+ *
+ * On a phone it is the default: browsers only allow full screen in answer to a
+ * touch, so the app goes full screen on the first tap. Leaving it with the
+ * button is remembered, and the app then stays out until the button is used again.
  */
 export function useFullscreen(): {
   available: boolean;
@@ -59,10 +92,33 @@ export function useFullscreen(): {
     return () => document.removeEventListener('fullscreenchange', onChange);
   }, []);
 
+  // Full screen by default on phones: enter on the first touch of this visit
+  useEffect(() => {
+    if (!available || !isTouchFirstDevice() || fullscreenOptedOut()) return;
+    let triesLeft = 3;
+    const stop = () => window.removeEventListener('pointerup', onFirstTouch, true);
+    const onFirstTouch = () => {
+      if (document.fullscreenElement || fullscreenOptedOut()) {
+        stop();
+        return;
+      }
+      triesLeft -= 1;
+      if (triesLeft <= 0) stop();
+      void document.documentElement
+        .requestFullscreen({ navigationUI: 'hide' })
+        .then(stop)
+        .catch(() => {});
+    };
+    window.addEventListener('pointerup', onFirstTouch, true);
+    return stop;
+  }, [available]);
+
   const toggle = useCallback(() => {
     if (document.fullscreenElement) {
+      rememberFullscreenChoice(false);
       void document.exitFullscreen().catch(() => {});
     } else {
+      rememberFullscreenChoice(true);
       void document.documentElement
         .requestFullscreen({ navigationUI: 'hide' })
         .catch(() => {});
@@ -70,6 +126,51 @@ export function useFullscreen(): {
   }, []);
 
   return { available, active, toggle };
+}
+
+/**
+ * How hard a single row of controls has to squeeze to stay on the screen.
+ * 0 = everything shown. While the last control pokes out past the row's right edge the level
+ * goes up one step (the caller drops a label per step), up to `maxLevel`. It starts over
+ * whenever `contentKey` changes, the window is resized, or the web fonts finish loading.
+ * Measured rather than guessed from the screen width, because a phone set to large text
+ * makes the same controls wider.
+ */
+export function useFitLevel(
+  rowRef: RefObject<HTMLElement>,
+  maxLevel: number,
+  contentKey: string
+): number {
+  const [epoch, setEpoch] = useState(0);
+  const key = `${contentKey}|${epoch}`;
+  const [fit, setFit] = useState<{ key: string; level: number }>({ key, level: 0 });
+  const level = fit.key === key ? fit.level : 0;
+
+  useEffect(() => {
+    const bump = () => setEpoch((e) => e + 1);
+    window.addEventListener('resize', bump);
+    let alive = true;
+    const fonts = (document as Document & { fonts?: { ready: Promise<unknown> } }).fonts;
+    if (fonts) void fonts.ready.then(() => alive && bump()).catch(() => {});
+    return () => {
+      alive = false;
+      window.removeEventListener('resize', bump);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    const row = rowRef.current;
+    if (!row || level >= maxLevel) return;
+    const last = row.lastElementChild;
+    if (!last) return;
+    const padRight = parseFloat(window.getComputedStyle(row).paddingRight) || 0;
+    const roomRight = row.getBoundingClientRect().right - padRight;
+    if (last.getBoundingClientRect().right > roomRight + 0.5) {
+      setFit({ key, level: level + 1 });
+    }
+  }, [key, level, maxLevel, rowRef]);
+
+  return level;
 }
 
 /**

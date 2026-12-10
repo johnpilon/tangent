@@ -540,31 +540,20 @@ export function generateSnookerRack(): PlacedBall[] {
   return sanitizeAllBalls(balls, size);
 }
 
-export function generateRandomLayout(tableSizeId: TableSizeId, count: number = 8): PlacedBall[] {
+/**
+ * Scatter the given balls at random legal spots on the table (cue ball included):
+ * nothing overlapping, nothing sitting in a pocket mouth, a little air between balls.
+ */
+export function scatterBalls(tableSizeId: TableSizeId, ballTypes: readonly BallType[]): PlacedBall[] {
   const bounds = getPlayableBoundsPx(tableSizeId);
-  const allObj: BallType[] = [
-    '1', '2', '3', '4', '5', '6', '7', '8',
-    '9', '10', '11', '12', '13', '14', '15',
-  ];
-  const shuffled = [...allObj].sort(() => Math.random() - 0.5).slice(0, Math.max(0, count - 1));
   const now = Date.now();
   const placedPx: TablePoint[] = [];
   const balls: PlacedBall[] = [];
-
-  const cuePx = feltToTablePx(SPOTS.headSpot);
-  placedPx.push(cuePx);
-  balls.push({
-    id: `cue-rnd-${now}`,
-    ballType: 'cue',
-    u: SPOTS.headSpot.u,
-    v: SPOTS.headSpot.v,
-  });
-
   const minSpacing = bounds.ballDiameter * 1.4;
   const w = bounds.right - bounds.left;
   const h = bounds.bottom - bounds.top;
 
-  for (let i = 0; i < shuffled.length; i++) {
+  for (let i = 0; i < ballTypes.length; i++) {
     let chosen: TablePoint | null = null;
     for (let attempt = 0; attempt < 100; attempt++) {
       const probe = { x: bounds.left + Math.random() * w, y: bounds.top + Math.random() * h };
@@ -584,8 +573,8 @@ export function generateRandomLayout(tableSizeId: TableSizeId, count: number = 8
       placedPx.push(chosen);
       const felt = tablePxToFelt(chosen);
       balls.push({
-        id: `${shuffled[i]}-rnd-${now}-${i}`,
-        ballType: shuffled[i],
+        id: `${ballTypes[i]}-rnd-${now}-${i}`,
+        ballType: ballTypes[i],
         u: felt.u,
         v: felt.v,
       });
@@ -593,4 +582,27 @@ export function generateRandomLayout(tableSizeId: TableSizeId, count: number = 8
   }
 
   return balls;
+}
+
+/** A fresh random practice layout: the cue ball plus `count - 1` object balls picked at random */
+export function generateRandomLayout(tableSizeId: TableSizeId, count: number = 8): PlacedBall[] {
+  const pick = <T,>(list: readonly T[], k: number): T[] => {
+    const pool = [...list];
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    return pool.slice(0, Math.max(0, k));
+  };
+  if (tableSizeId === '12ft-snooker') {
+    const colours: BallType[] = ['yellow', 'green', 'brown', 'blue', 'pink', 'black'];
+    const nColours = Math.min(colours.length, Math.max(1, Math.floor((count - 1) / 2)));
+    const reds: BallType[] = Array.from({ length: Math.max(0, count - 1 - nColours) }, () => 'red');
+    return scatterBalls(tableSizeId, ['cue', ...reds, ...pick(colours, nColours)]);
+  }
+  const objects: BallType[] = [
+    '1', '2', '3', '4', '5', '6', '7', '8',
+    '9', '10', '11', '12', '13', '14', '15',
+  ];
+  return scatterBalls(tableSizeId, ['cue', ...pick(objects, count - 1)]);
 }

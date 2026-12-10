@@ -45,6 +45,7 @@ import type {
 } from '@/types/tangent';
 import {
   generateRandomLayout,
+  scatterBalls,
   resolveBallPlaceFelt,
   sanitizeAllBalls,
 } from '@/lib/ball-placement';
@@ -66,7 +67,7 @@ import {
 import { exportDiagramToPng } from '@/lib/export-png';
 import { describeCueTip } from '@/lib/geometry';
 import { BACK_PRIORITY, useBackDismiss } from '@/lib/back-stack';
-import { SHORT_LANDSCAPE_QUERY, useFullscreen, useMediaQuery } from '@/lib/app-shell';
+import { SHORT_LANDSCAPE_QUERY, useFitLevel, useFullscreen, useMediaQuery } from '@/lib/app-shell';
 import TableCanvas, {
   TABLE_ASSET_SRCS,
   type TableCanvasHandle,
@@ -807,10 +808,17 @@ export default function App() {
     [clearReplay, initSmartAim, prefs.tableSizeId, pushUndo, toolMode]
   );
 
+  /**
+   * Roll the dice: the balls already on the table are thrown to new random spots.
+   * With an empty (or one-ball) table it deals a fresh spread of the cue ball and seven others.
+   */
   const handleRandomLayout = useCallback(() => {
-    const size = prefs.tableSizeId === '12ft-snooker' ? '8ft' : prefs.tableSizeId;
-    handleApplyRack('Random Spread', generateRandomLayout(size, 8), size);
-  }, [handleApplyRack, prefs.tableSizeId]);
+    const size = prefs.tableSizeId;
+    const current = activeFrame.balls.map((b) => b.ballType);
+    const layout =
+      current.length >= 2 ? scatterBalls(size, current) : generateRandomLayout(size, 8);
+    handleApplyRack('Random Spread', layout, size);
+  }, [activeFrame.balls, handleApplyRack, prefs.tableSizeId]);
 
   const loadDrillStep = useCallback(
     (drill: Drill, stepIdx: number) => {
@@ -1154,6 +1162,14 @@ export default function App() {
   const shotInline = toolMode === 'shoot' && shortLandscape;
   const shotStacked = toolMode === 'shoot' && !shortLandscape;
   const fullscreen = useFullscreen();
+
+  // Bottom dock: drop labels one at a time rather than let the wheel button slide off the screen
+  const dockRowRef = useRef<HTMLDivElement>(null);
+  const dockSqueeze = useFitLevel(
+    dockRowRef,
+    2,
+    `${toolMode}|${isDrawToolActive || drawTrayOpen}|${shotInline}|${hudHidden}|${String(activeFrame.balls.length).length}`
+  );
 
   // Android Back: step out of whatever is open instead of leaving the app.
   useBackDismiss(Boolean(activeDrill), handleExitDrill, BACK_PRIORITY.mode);
@@ -1787,12 +1803,15 @@ export default function App() {
                 onToggleBall={handleToggleRackBall}
                 onDropFromRack={handleDropFromRack}
                 onRackLiftChange={setIsRackLifting}
+                onRandomize={handleRandomLayout}
               />
             </div>
           )}
 
           {/* Slim Floating Thumb Dock (Balls · Move / Shoot / Draw · Magic Radial Command Wheel) */}
           <div
+            ref={dockRowRef}
+            data-testid="thumb-dock"
             className={`w-full flex items-center justify-between gap-1.5 sm:gap-2 ${
               shotInline
                 ? 'pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))]'
@@ -1831,7 +1850,7 @@ export default function App() {
                   8
                 </span>
               </span>
-              <span className="text-[11px] sm:text-xs font-bold">Balls</span>
+              {dockSqueeze < 1 && <span className="text-[11px] sm:text-xs font-bold">Balls</span>}
               {activeFrame.balls.length > 0 && (
                 <span className="px-1.5 py-0.5 rounded-full bg-white/10 text-[10px] font-bold tabular-nums text-zinc-200">
                   {activeFrame.balls.length}
@@ -1860,7 +1879,7 @@ export default function App() {
                 }`}
               >
                 <MousePointer2 className="w-3.5 h-3.5 flex-shrink-0" />
-                <span className={shotInline ? 'hidden' : ''}>Move</span>
+                <span className={shotInline || (dockSqueeze >= 2 && toolMode !== 'move') ? 'hidden' : ''}>Move</span>
               </button>
 
               <button
@@ -1878,7 +1897,7 @@ export default function App() {
                 }`}
               >
                 <Zap className="w-3.5 h-3.5 flex-shrink-0" />
-                <span className={shotInline ? 'hidden' : ''}>Shoot</span>
+                <span className={shotInline || (dockSqueeze >= 2 && toolMode !== 'shoot') ? 'hidden' : ''}>Shoot</span>
               </button>
 
               <button
@@ -1904,7 +1923,7 @@ export default function App() {
                 }`}
               >
                 <Pencil className="w-3.5 h-3.5 flex-shrink-0" />
-                <span className={shotInline ? 'hidden' : ''}>Draw</span>
+                <span className={shotInline || (dockSqueeze >= 2 && !(isDrawToolActive || drawTrayOpen)) ? 'hidden' : ''}>Draw</span>
               </button>
             </div>
 

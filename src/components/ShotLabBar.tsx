@@ -308,7 +308,7 @@ export default function ShotLabBar({
           data-testid="shot-spin-trigger"
           onClick={onOpenSpinPad}
           title="Adjust English, Follow/Draw & Cue Elevation"
-          className={`flex items-center gap-1.5 sm:gap-2 px-2 py-1.5 rounded-xl border transition-colors flex-shrink-0 ${
+          className={`flex items-center gap-1.5 sm:gap-2 px-2 py-1.5 rounded-xl border transition-colors min-w-0 flex-shrink ${
             isElevated
               ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/45'
               : 'bg-zinc-950/80 hover:bg-zinc-800 border-white/10'
@@ -320,12 +320,12 @@ export default function ShotLabBar({
             <line x1="0" y1="-10" x2="0" y2="10" stroke="rgba(0,0,0,0.18)" strokeWidth="0.8" />
             <circle cx={cueTip.tipX * 13} cy={-cueTip.tipY * 13} r="3.4" fill="#dc2626" />
           </svg>
-          <div className="text-left leading-tight">
+          <div className="text-left leading-tight min-w-0">
             <div className="text-[10.5px] sm:text-[11px] font-semibold text-white whitespace-nowrap max-w-[78px] sm:max-w-[115px] truncate">
               {describeCueTip(cueTip.tipX, cueTip.tipY)}
             </div>
             <div
-              className={`text-[9.5px] sm:text-[10px] font-semibold whitespace-nowrap ${
+              className={`text-[9.5px] sm:text-[10px] font-semibold whitespace-nowrap truncate ${
                 isElevated ? 'text-amber-300' : 'text-emerald-300'
               }`}
             >
@@ -335,7 +335,7 @@ export default function ShotLabBar({
         </button>
 
         {/* Continuous Color-Coded Fine Speed Slider + 1-5 Detents */}
-        <div className="flex-1 min-w-[120px] max-w-[260px]">
+        <div className="flex-1 min-w-[112px] max-w-[260px]">
           <SpeedSlider
             compact
             speedFine={speedFine}

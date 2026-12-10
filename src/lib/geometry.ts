@@ -303,7 +303,7 @@ export const SPEED_LABELS: Record<1 | 2 | 3 | 4 | 5, string> = {
   2: 'Soft',
   3: 'Medium',
   4: 'Firm',
-  5: 'Power',
+  5: 'Break',
 };
 
 const SPEED_COLOR_STOPS: ReadonlyArray<[number, number, number]> = [
@@ -311,7 +311,7 @@ const SPEED_COLOR_STOPS: ReadonlyArray<[number, number, number]> = [
   [52, 211, 153],  // 2: Emerald (Soft)
   [251, 191, 36],  // 3: Gold (Medium)
   [249, 115, 22],  // 4: Orange (Firm)
-  [244, 63, 94],   // 5: Crimson (Power)
+  [244, 63, 94],   // 5: Crimson (Break)
 ];
 
 /** Smooth color representation across continuous shot speed [1.0 .. 5.0] */

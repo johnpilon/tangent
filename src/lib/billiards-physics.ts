@@ -11,7 +11,7 @@ import type {
   TableBrandId,
   TableSizeId,
 } from '@/types/tangent';
-import { TABLE_ARTWORK, TABLE_BRANDS, TABLE_SIZES } from './table-spec';
+import { TABLE_ARTWORK, TABLE_BRANDS, TABLE_SIZES, getBallRadiusPx } from './table-spec';
 
 const GRAVITY = 9.81; // m/s^2
 const MU_SLIDE = 0.2; // Cloth sliding friction (Simonis worsted ~0.18-0.21)
@@ -20,6 +20,23 @@ const MU_SPIN_Z = 0.044; // Vertical-axis sidespin decay
 const MU_BALL_BALL = 0.055; // Ball-to-ball collision-induced throw friction
 const RESTITUTION_BALL = 0.94; // Phenolic resin ball-ball COR
 const MU_CUSHION = 0.22; // Cushion rubber tangential grip (English response)
+
+// Ball-ball contact is a stiff, lightly damped spring acting for under a millisecond, stepped far
+// finer than the rest of the simulation. Unlike trading impulses one pair at a time, this lets a
+// ball that touches several others push on all of them at once, which is what carries a break
+// through a tight rack instead of down a single line of balls.
+const CONTACT_TIME_S = 0.0008;
+const CONTACT_OMEGA = Math.PI / CONTACT_TIME_S;
+/** Spring stiffness per unit ball mass (s^-2) */
+const CONTACT_STIFFNESS = (CONTACT_OMEGA * CONTACT_OMEGA) / 2;
+const CONTACT_ZETA =
+  -Math.log(RESTITUTION_BALL) / Math.hypot(Math.PI, Math.log(RESTITUTION_BALL));
+const CONTACT_DAMPING = CONTACT_ZETA * CONTACT_OMEGA;
+const CONTACT_SUBSTEPS = 48;
+/** Deepest squeeze the spring is allowed to act on (m): keeps a bad start from exploding */
+const CONTACT_MAX_SQUEEZE_M = 0.004;
+/** Balls drawn this close (px beyond touching) count as touching: a racked or frozen group */
+const FROZEN_SLACK_PX = 1.0;
 
 const STOP_SPEED_EPS = 0.008; // m/s
 const STOP_SPIN_EPS = 0.02;
@@ -31,7 +48,7 @@ export const SPEED_TO_MPS: Record<CueSpeed, number> = {
   2: 1.45, // Soft
   3: 2.35, // Medium
   4: 3.45, // Firm
-  5: 4.85, // Power / Break
+  5: 8.0, // Break (about 18 mph, a solid club-player break)
 };
 
 /** Smoothly interpolate physical stroke speed (m/s) across continuous speedFine in [1.0, 5.0] */
@@ -110,64 +127,6 @@ function buildPhysicalPockets(tableSizeId: TableSizeId, tableBrandId: TableBrand
   });
 }
 
-function resolveBallBallCollision(a: PhysBall, b: PhysBall, R: number): number {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const distSq = dx * dx + dy * dy;
-  const minDist = R * 2;
-  if (distSq >= minDist * minDist || distSq < 1e-12) return 0;
-
-  const dist = Math.sqrt(distSq);
-  const nx = dx / dist;
-  const ny = dy / dist;
-
-  // Separate slight overlap cleanly
-  const overlap = minDist - dist;
-  a.x -= nx * (overlap * 0.5 + 1e-5);
-  a.y -= ny * (overlap * 0.5 + 1e-5);
-  b.x += nx * (overlap * 0.5 + 1e-5);
-  b.y += ny * (overlap * 0.5 + 1e-5);
-
-  // Relative velocity along line of centers
-  const rvx = b.vx - a.vx;
-  const rvy = b.vy - a.vy;
-  const vn = rvx * nx + rvy * ny;
-  if (vn >= 0) return 0; // Separating
-
-  // Normal elastic impulse (equal mass balls)
-  const jn = -0.5 * (1 + RESTITUTION_BALL) * vn;
-  a.vx -= jn * nx;
-  a.vy -= jn * ny;
-  b.vx += jn * nx;
-  b.vy += jn * ny;
-
-  // Tangential impulse: Collision-Induced Throw (CIT) + Spin-Induced Throw (SIT)
-  const tx = -ny;
-  const ty = nx;
-  const vtLinear = (a.vx - b.vx) * tx + (a.vy - b.vy) * ty;
-  // Cue ball sidespin (wz) rubs contact patch tangentially
-  const vtSpin = R * (a.wz + b.wz);
-  const vtTotal = vtLinear - vtSpin * 0.35;
-
-  if (Math.abs(vtTotal) > 1e-5) {
-    const maxJt = MU_BALL_BALL * jn;
-    const jt = Math.max(-maxJt, Math.min(maxJt, vtTotal * 0.25));
-    a.vx -= jt * tx;
-    a.vy -= jt * ty;
-    b.vx += jt * tx;
-    b.vy += jt * ty;
-
-    // Slight spin transfer to struck ball
-    const dWz = (jt * 0.6) / R;
-    a.wz -= dWz;
-    b.wz += dWz * 0.5;
-  }
-
-  // Note: horizontal spin (ux, uy) is preserved across impact!
-  // That preservation is exactly what makes follow, stun, and draw curves emerge physically.
-  return Math.abs(vn);
-}
-
 function resolveCushionBounce(
   b: PhysBall,
   W: number,
@@ -232,8 +191,10 @@ function resolveCushionBounce(
   b.vx = nextVn * nx + nextVt * tx;
   b.vy = nextVn * ny + nextVt * ty;
 
-  // Cushion transfers part of sidespin into tangential rebound velocity
-  b.wz += (2.5 * jt) / R;
+  // The same rub that kicks the ball along the rail is paid for out of its sidespin
+  // (and a ball arriving with no spin picks some up): the contact point ends up gripping,
+  // never slipping faster than it came in, so a rail can only ever take energy away.
+  b.wz -= (2.5 * jt) / R;
   // Slightly dampen forward/back roll along the normal on cushion compression
   const un = b.ux * nx + b.uy * ny;
   const ut = b.ux * tx + b.uy * ty;
@@ -379,154 +340,279 @@ export function simulateShot({
   const trailMinDistM = R * 0.55;
   let elapsed = 0;
 
+  // ---- Ball-ball contact bookkeeping (pair key = i * n + j, i < j) ----
+  const n = physBalls.length;
+  const twoR = R * 2;
+  /** Centre distance at which each pair touches */
+  const contactDist = new Float64Array(n * n).fill(twoR);
+  const inContact = new Uint8Array(n * n);
+  const contactImpulse = new Float64Array(n * n);
+  const contactStart = new Float64Array(n * n);
+  // Balls are drawn a little larger than life, and the table artwork is not exactly 2:1, so a rack
+  // that looks tight is several millimetres loose in true scale. Whatever is drawn touching is
+  // treated as touching: those pairs make contact at the distance they start at, until they part.
+  const touchPx = getBallRadiusPx(tableSizeId) * 2 + FROZEN_SLACK_PX;
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const dPx = Math.hypot(
+        ((physBalls[i].x - physBalls[j].x) / W) * TABLE_ARTWORK.felt.width,
+        ((physBalls[i].y - physBalls[j].y) / H) * TABLE_ARTWORK.felt.height
+      );
+      if (dPx <= touchPx) {
+        contactDist[i * n + j] = Math.hypot(
+          physBalls[i].x - physBalls[j].x,
+          physBalls[i].y - physBalls[j].y
+        );
+      }
+    }
+  }
+
+  const endContact = (key: number) => {
+    inContact[key] = 0;
+    // Closing speed an instant collision would have needed for the same push
+    const impactSpeed = contactImpulse[key] / (0.5 * (1 + RESTITUTION_BALL));
+    if (recordFrames && impactSpeed > 0.08) {
+      soundEvents.push({
+        t: contactStart[key],
+        kind: 'ball',
+        intensity: Math.min(1, impactSpeed / 3.2),
+      });
+    }
+  };
+
+  /** Pairs close enough to touch during the current step */
+  const nearPairs: number[] = [];
+
+  const applyContacts = (h: number, tNow: number) => {
+    for (let k = 0; k < nearPairs.length; k++) {
+      const key = nearPairs[k];
+      const j = key % n;
+      const a = physBalls[(key - j) / n];
+      const b = physBalls[j];
+      if (a.pocketed || b.pocketed) {
+        if (inContact[key]) endContact(key);
+        continue;
+      }
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy);
+      const reach = contactDist[key];
+      const squeeze = reach - dist;
+      if (squeeze <= 1e-7 || dist < 1e-9) {
+        if (inContact[key]) endContact(key);
+        // A racked / frozen pair that has parted is an ordinary pair from now on
+        if (reach !== twoR && dist > Math.max(reach, twoR) + 0.0005) contactDist[key] = twoR;
+        continue;
+      }
+      const nx = dx / dist;
+      const ny = dy / dist;
+      const vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+      if (!inContact[key]) {
+        inContact[key] = 1;
+        contactImpulse[key] = 0;
+        contactStart[key] = tNow;
+        if (!firstContactBallId) {
+          if (a.ballType === 'cue') firstContactBallId = b.id;
+          else if (b.ballType === 'cue') firstContactBallId = a.id;
+        }
+      }
+
+      // Spring pushes the two apart; the damper takes the little energy a real collision loses
+      const force =
+        CONTACT_STIFFNESS * Math.min(squeeze, CONTACT_MAX_SQUEEZE_M) - CONTACT_DAMPING * vn;
+      if (force <= 0) continue;
+      const jn = force * h;
+      a.vx -= jn * nx;
+      a.vy -= jn * ny;
+      b.vx += jn * nx;
+      b.vy += jn * ny;
+      contactImpulse[key] += jn;
+
+      // Rubbing at the contact: Collision-Induced Throw (CIT) + Spin-Induced Throw (SIT)
+      const tx = -ny;
+      const ty = nx;
+      const vtLinear = (a.vx - b.vx) * tx + (a.vy - b.vy) * ty;
+      const vtTotal = vtLinear - R * (a.wz + b.wz) * 0.35;
+      if (Math.abs(vtTotal) > 1e-5) {
+        const maxJt = MU_BALL_BALL * jn;
+        const jt = Math.max(-maxJt, Math.min(maxJt, vtTotal * 0.25));
+        a.vx -= jt * tx;
+        a.vy -= jt * ty;
+        b.vx += jt * tx;
+        b.vy += jt * ty;
+        // Slight spin transfer to struck ball
+        const dWz = (jt * 0.6) / R;
+        a.wz -= dWz;
+        b.wz += dWz * 0.5;
+      }
+      // Note: horizontal spin (ux, uy) is preserved across impact!
+      // That preservation is exactly what makes follow, stun, and draw curves emerge physically.
+    }
+  };
+
+  /** Cloth friction, movement, pockets and cushions for one ball over `h` seconds */
+  const advanceBall = (b: PhysBall, h: number, tNow: number): boolean => {
+    const speed = Math.hypot(b.vx, b.vy);
+    const slipX = b.vx - b.ux;
+    const slipY = b.vy - b.uy;
+    const slipSpeed = Math.hypot(slipX, slipY);
+
+    if (speed < STOP_SPEED_EPS && slipSpeed < STOP_SPIN_EPS && Math.abs(b.wz) < 0.2) {
+      b.vx = 0;
+      b.vy = 0;
+      b.ux = 0;
+      b.uy = 0;
+      b.wz = 0;
+      return false;
+    }
+
+    if (slipSpeed > SLIP_EPS) {
+      // Sliding phase: kinetic friction decelerates velocity & torques roll toward matching velocity
+      const sx = slipX / slipSpeed;
+      const sy = slipY / slipSpeed;
+      const dvSlide = MU_SLIDE * GRAVITY * h;
+      const duSlide = 2.5 * dvSlide;
+
+      // Prevent overshooting pure-roll transition within a single step
+      const totalSlipClose = dvSlide + duSlide;
+      if (totalSlipClose >= slipSpeed) {
+        const frac = slipSpeed / totalSlipClose;
+        b.vx -= sx * dvSlide * frac;
+        b.vy -= sy * dvSlide * frac;
+        b.ux = b.vx;
+        b.uy = b.vy;
+      } else {
+        b.vx -= sx * dvSlide;
+        b.vy -= sy * dvSlide;
+        b.ux += sx * duSlide;
+        b.uy += sy * duSlide;
+      }
+    } else if (speed > STOP_SPEED_EPS) {
+      // Pure rolling phase: gentle rolling resistance
+      const decel = MU_ROLL * GRAVITY * h;
+      if (decel >= speed) {
+        b.vx = 0;
+        b.vy = 0;
+        b.ux = 0;
+        b.uy = 0;
+      } else {
+        const factor = (speed - decel) / speed;
+        b.vx *= factor;
+        b.vy *= factor;
+        b.ux = b.vx;
+        b.uy = b.vy;
+      }
+    } else {
+      b.vx = 0;
+      b.vy = 0;
+      b.ux = 0;
+      b.uy = 0;
+    }
+
+    // Sidespin (wz) decay on cloth
+    if (Math.abs(b.wz) > 0.05) {
+      const dWz = ((5 * MU_SPIN_Z * GRAVITY) / (2 * R)) * h;
+      if (Math.abs(b.wz) <= dWz) b.wz = 0;
+      else b.wz -= Math.sign(b.wz) * dWz;
+    } else {
+      b.wz = 0;
+    }
+
+    b.x += b.vx * h;
+    b.y += b.vy * h;
+
+    // Pocket capture check
+    for (let pIdx = 0; pIdx < pockets.length; pIdx++) {
+      const p = pockets[pIdx];
+      if (Math.hypot(b.x - p.x, b.y - p.y) <= p.captureR) {
+        b.pocketed = true;
+        b.x = p.x;
+        b.y = p.y;
+        b.vx = 0;
+        b.vy = 0;
+        b.ux = 0;
+        b.uy = 0;
+        b.wz = 0;
+        pocketedEvents.push({ id: b.id, ballType: b.ballType, t: tNow, pocketId: p.id });
+        if (recordFrames) {
+          soundEvents.push({ t: tNow, kind: 'pocket', intensity: 0.8 });
+        }
+        if (b.ballType === 'cue') scratched = true;
+        // Record final point into pocket for trail
+        const tr = trailMap.get(b.id);
+        if (tr) {
+          const pSpec = TABLE_ARTWORK.pockets.find((ps) => ps.id === p.id);
+          tr.push(pSpec ? { ...pSpec.aimFelt } : { u: p.x / W, v: p.y / H });
+        }
+        return true;
+      }
+    }
+
+    // Cushion bounce with English
+    const railImpact = resolveCushionBounce(b, W, H, R, brand.cushionRestitution, pockets);
+    if (recordFrames && railImpact > 0.12) {
+      soundEvents.push({
+        t: tNow,
+        kind: 'cushion',
+        intensity: Math.min(1, railImpact / 3.4),
+      });
+    }
+    return true;
+  };
+
   for (let step = 1; step <= maxSteps; step++) {
     elapsed = step * dt;
     let anyMoving = false;
 
-    // 1. Integrate cloth physics (sliding vs rolling) + advance positions
-    for (let i = 0; i < physBalls.length; i++) {
+    // 1. Which pairs could touch during this step, and is any of them actually closing or pressed?
+    let vMax = 0;
+    for (let i = 0; i < n; i++) {
       const b = physBalls[i];
-      if (b.pocketed) continue;
-
-      const speed = Math.hypot(b.vx, b.vy);
-      const slipX = b.vx - b.ux;
-      const slipY = b.vy - b.uy;
-      const slipSpeed = Math.hypot(slipX, slipY);
-
-      if (speed < STOP_SPEED_EPS && slipSpeed < STOP_SPIN_EPS && Math.abs(b.wz) < 0.2) {
-        b.vx = 0;
-        b.vy = 0;
-        b.ux = 0;
-        b.uy = 0;
-        b.wz = 0;
-        continue;
-      }
-
-      anyMoving = true;
-
-      if (slipSpeed > SLIP_EPS) {
-        // Sliding phase: kinetic friction decelerates velocity & torques roll toward matching velocity
-        const sx = slipX / slipSpeed;
-        const sy = slipY / slipSpeed;
-        const dvSlide = MU_SLIDE * GRAVITY * dt;
-        const duSlide = 2.5 * dvSlide;
-
-        // Prevent overshooting pure-roll transition within a single dt
-        const totalSlipClose = dvSlide + duSlide;
-        if (totalSlipClose >= slipSpeed) {
-          const frac = slipSpeed / totalSlipClose;
-          b.vx -= sx * dvSlide * frac;
-          b.vy -= sy * dvSlide * frac;
-          b.ux = b.vx;
-          b.uy = b.vy;
-        } else {
-          b.vx -= sx * dvSlide;
-          b.vy -= sy * dvSlide;
-          b.ux += sx * duSlide;
-          b.uy += sy * duSlide;
-        }
-      } else if (speed > STOP_SPEED_EPS) {
-        // Pure rolling phase: gentle rolling resistance
-        const decel = MU_ROLL * GRAVITY * dt;
-        if (decel >= speed) {
-          b.vx = 0;
-          b.vy = 0;
-          b.ux = 0;
-          b.uy = 0;
-        } else {
-          const factor = (speed - decel) / speed;
-          b.vx *= factor;
-          b.vy *= factor;
-          b.ux = b.vx;
-          b.uy = b.vy;
-        }
-      } else {
-        b.vx = 0;
-        b.vy = 0;
-        b.ux = 0;
-        b.uy = 0;
-      }
-
-      // Sidespin (wz) decay on cloth
-      if (Math.abs(b.wz) > 0.05) {
-        const dWz = ((5 * MU_SPIN_Z * GRAVITY) / (2 * R)) * dt;
-        if (Math.abs(b.wz) <= dWz) b.wz = 0;
-        else b.wz -= Math.sign(b.wz) * dWz;
-      } else {
-        b.wz = 0;
-      }
-
-      b.x += b.vx * dt;
-      b.y += b.vy * dt;
-
-      // 2. Pocket capture check
-      let dropped = false;
-      for (let pIdx = 0; pIdx < pockets.length; pIdx++) {
-        const p = pockets[pIdx];
-        if (Math.hypot(b.x - p.x, b.y - p.y) <= p.captureR) {
-          b.pocketed = true;
-          b.x = p.x;
-          b.y = p.y;
-          b.vx = 0;
-          b.vy = 0;
-          b.ux = 0;
-          b.uy = 0;
-          b.wz = 0;
-          pocketedEvents.push({ id: b.id, ballType: b.ballType, t: elapsed, pocketId: p.id });
-          if (recordFrames) {
-            soundEvents.push({ t: elapsed, kind: 'pocket', intensity: 0.8 });
-          }
-          if (b.ballType === 'cue') scratched = true;
-          // Record final point into pocket for trail
-          const tr = trailMap.get(b.id);
-          if (tr) {
-            const pSpec = TABLE_ARTWORK.pockets.find((ps) => ps.id === p.id);
-            tr.push(pSpec ? { ...pSpec.aimFelt } : { u: p.x / W, v: p.y / H });
-          }
-          dropped = true;
-          break;
-        }
-      }
-      if (dropped) continue;
-
-      // 3. Cushion bounce with English
-      const railImpact = resolveCushionBounce(b, W, H, R, brand.cushionRestitution, pockets);
-      if (recordFrames && railImpact > 0.12) {
-        soundEvents.push({
-          t: elapsed,
-          kind: 'cushion',
-          intensity: Math.min(1, railImpact / 3.4),
-        });
-      }
+      if (!b.pocketed) vMax = Math.max(vMax, Math.hypot(b.vx, b.vy));
     }
-
-    // 4. Pairwise ball-ball collisions (2 solver passes handle tight racks cleanly)
-    for (let pass = 0; pass < 2; pass++) {
-      for (let i = 0; i < physBalls.length; i++) {
+    nearPairs.length = 0;
+    let contactsLive = false;
+    if (vMax > 0) {
+      // A ball struck mid-step can run on into a third, so the net is cast by the fastest ball
+      const net = 2 * vMax * dt + 0.0005;
+      for (let i = 0; i < n; i++) {
         const a = physBalls[i];
         if (a.pocketed) continue;
-        for (let j = i + 1; j < physBalls.length; j++) {
+        const aSpeed = Math.hypot(a.vx, a.vy);
+        for (let j = i + 1; j < n; j++) {
           const b = physBalls[j];
           if (b.pocketed) continue;
-          const impactSpeed = resolveBallBallCollision(a, b, R);
-          if (impactSpeed > 0) {
-            if (recordFrames && impactSpeed > 0.08) {
-              soundEvents.push({
-                t: elapsed,
-                kind: 'ball',
-                intensity: Math.min(1, impactSpeed / 3.2),
-              });
-            }
-            if (!firstContactBallId) {
-              if (a.ballType === 'cue') firstContactBallId = b.id;
-              else if (b.ballType === 'cue') firstContactBallId = a.id;
-            }
+          const key = i * n + j;
+          const gap = Math.hypot(b.x - a.x, b.y - a.y) - contactDist[key];
+          if (gap >= net) continue;
+          nearPairs.push(key);
+          const closing = aSpeed + Math.hypot(b.vx, b.vy);
+          if ((closing > 0 && gap < closing * dt * 1.5 + 0.0005) || gap < -0.00005) {
+            contactsLive = true;
           }
         }
       }
     }
 
-    // 5. Append trail points for moving balls
+    // 2. Advance: finely while balls are in (or about to make) contact, in one go otherwise
+    if (contactsLive) {
+      const h = dt / CONTACT_SUBSTEPS;
+      for (let s = 0; s < CONTACT_SUBSTEPS; s++) {
+        const tNow = elapsed - dt + (s + 1) * h;
+        applyContacts(h, tNow);
+        for (let i = 0; i < n; i++) {
+          const b = physBalls[i];
+          if (!b.pocketed && advanceBall(b, h, tNow)) anyMoving = true;
+        }
+      }
+    } else {
+      for (let i = 0; i < n; i++) {
+        const b = physBalls[i];
+        if (!b.pocketed && advanceBall(b, dt, elapsed)) anyMoving = true;
+      }
+    }
+
+    // 3. Append trail points for moving balls
     if (step % 4 === 0) {
       for (let i = 0; i < physBalls.length; i++) {
         const b = physBalls[i];

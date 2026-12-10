@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { Trash2 } from 'lucide-react';
+import { Dices, Trash2 } from 'lucide-react';
 import type { BallStyleId, BallType } from '@/types/tangent';
 import Ball from './Ball';
 
@@ -37,6 +37,8 @@ interface BallRackProps {
   onToggleBall: (ballType: BallType) => void;
   onDropFromRack: (ballType: BallType, clientX: number, clientY: number) => void;
   onRackLiftChange?: (lifting: boolean) => void;
+  /** Throw the balls to random spots (shows a dice button at the front of the tray) */
+  onRandomize?: () => void;
 }
 
 export default function BallRack({
@@ -50,11 +52,13 @@ export default function BallRack({
   onToggleBall,
   onDropFromRack,
   onRackLiftChange,
+  onRandomize,
 }: BallRackProps) {
   const activeSet = new Set(activeBallTypes);
   const redCountOnTable = activeBallTypes.filter((t) => t === 'red').length;
   const rackBalls = isSnooker ? SNOOKER_BALLS : POOL_BALLS;
   const dragRef = useRef<RackDragState | null>(null);
+  const [diceRolls, setDiceRolls] = useState(0);
   const [liftedBall, setLiftedBall] = useState<{
     ballType: BallType;
     x: number;
@@ -207,7 +211,26 @@ export default function BallRack({
               </span>
             </div>
           ) : (
-            <div className="relative rounded-2xl bg-zinc-950/82 border border-white/15 backdrop-blur-xl shadow-2xl overflow-hidden">
+            <div className="relative rounded-2xl bg-zinc-950/82 border border-white/15 backdrop-blur-xl shadow-2xl overflow-hidden flex items-stretch">
+              {onRandomize && (
+                <button
+                  type="button"
+                  data-testid="randomize-layout-button"
+                  aria-label="Randomize ball layout"
+                  title="Randomize: throw the balls to new random spots"
+                  onClick={() => {
+                    setDiceRolls((n) => n + 1);
+                    onRandomize();
+                  }}
+                  className="flex-shrink-0 w-12 flex items-center justify-center border-r border-white/10 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 active:bg-sky-500/35 transition-colors"
+                >
+                  <Dices
+                    className="w-5 h-5 transition-transform duration-300 ease-out"
+                    style={{ transform: `rotate(${diceRolls * 180}deg)` }}
+                  />
+                </button>
+              )}
+              <div className="relative flex-1 min-w-0">
               <div className="pointer-events-none absolute inset-y-0 left-0 w-4 bg-gradient-to-r from-zinc-900/95 to-transparent z-10 md:hidden" />
               <div className="pointer-events-none absolute inset-y-0 right-0 w-4 bg-gradient-to-l from-zinc-900/95 to-transparent z-10 md:hidden" />
 
@@ -273,6 +296,7 @@ export default function BallRack({
                     </button>
                   );
                 })}
+              </div>
               </div>
             </div>
           )}

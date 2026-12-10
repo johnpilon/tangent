@@ -5,6 +5,7 @@ import {
   getBallRadiusPx,
   getPlayableBoundsPx,
   TABLE_ARTWORK,
+  TABLE_SIZES,
   tablePxToFelt,
 } from './table-spec';
 import {
@@ -19,7 +20,7 @@ import { computeGhostBallGeometry } from './geometry';
 import { BUILT_IN_DRILLS } from './drills';
 import { decodeShareHash, encodeShareHash } from './storage';
 import { simulateShot } from './billiards-physics';
-import { generateSnookerRack } from './ball-placement';
+import { generateSnookerRack, scatterBalls } from './ball-placement';
 import {
   applyHomography,
   computeHomography,
@@ -310,6 +311,146 @@ describe('3D-spin billiards physics engine', () => {
     const rack = generateSnookerRack();
     expect(rack.length).toBe(22);
     expect(rack.filter((b) => b.ballType === 'red').length).toBe(15);
+  });
+
+  /** How far (in metres) each object ball of a rack ended up from where it started */
+  const breakTravel = (tableSizeId: TableSizeId, speed: 1 | 5) => {
+    const spec = TABLE_SIZES[tableSizeId];
+    const rack = generateEightBallRack(tableSizeId);
+    const objects = rack.filter((b) => b.ballType !== 'cue');
+    const apex = [...objects].sort((p, q) => p.u - q.u)[0];
+    const res = simulateShot({
+      balls: rack,
+      aimTargetFelt: { u: apex.u, v: apex.v },
+      cueTip: { tipX: 0, tipY: 0, speed, enabled: true },
+      tableSizeId,
+      tableBrandId: 'brunswick',
+    });
+    const travel = objects.map((b) => {
+      const end = res.finalBalls.find((f) => f.id === b.id);
+      // A pocketed ball has left the table: count it as having gone half a table
+      if (!end) return spec.bedWidthM / 2;
+      return Math.hypot((end.u - b.u) * spec.bedWidthM, (end.v - b.v) * spec.bedHeightM);
+    });
+    return { travel, spec, res };
+  };
+
+  it('a full-power break scatters the whole rack', () => {
+    for (const size of ['7ft', '9ft'] as const) {
+      const { travel, spec } = breakTravel(size, 5);
+      const moved = travel.filter((d) => d > spec.ballDiameterM * 2).length;
+      const mean = travel.reduce((sum, d) => sum + d, 0) / travel.length;
+      expect(moved).toBeGreaterThanOrEqual(13);
+      expect(mean).toBeGreaterThan(0.45);
+    }
+  });
+
+  it('a touch-speed hit barely disturbs a rack', () => {
+    const { travel, spec } = breakTravel('7ft', 1);
+    expect(travel.filter((d) => d > spec.ballDiameterM * 2).length).toBeLessThanOrEqual(2);
+  });
+
+  it('a ball driven into two touching balls sends them apart evenly', () => {
+    const spec = TABLE_SIZES['9ft'];
+    const r = spec.ballDiameterM / 2;
+    const at = (id: string, ballType: PlacedBall['ballType'], x: number, y: number): PlacedBall => ({
+      id,
+      ballType,
+      u: x / spec.bedWidthM,
+      v: 0.5 + y / spec.bedHeightM,
+    });
+    // The middle ball rests against both of the others; the cue ball hits it dead straight
+    const backX = 1.3 + Math.sqrt(3) * r;
+    const res = simulateShot({
+      balls: [at('cue', 'cue', 0.7, 0), at('mid', '1', 1.3, 0), at('up', '2', backX, -r), at('down', '3', backX, r)],
+      aimTargetFelt: { u: 1.3 / spec.bedWidthM, v: 0.5 },
+      cueTip: { tipX: 0, tipY: 0, speed: 3, enabled: true },
+      tableSizeId: '9ft',
+      tableBrandId: 'brunswick',
+    });
+    const up = res.finalBalls.find((b) => b.id === 'up');
+    const down = res.finalBalls.find((b) => b.id === 'down');
+    // Either both drop or both stay, and they finish as mirror images across the table's long axis
+    expect(Boolean(up)).toBe(Boolean(down));
+    if (up && down) {
+      expect(Math.abs(up.u - down.u)).toBeLessThan(0.03);
+      expect(Math.abs(up.v + down.v - 1)).toBeLessThan(0.03);
+      expect(down.v - up.v).toBeGreaterThan(0.1);
+    }
+  });
+
+  it('a rail never hands a ball more speed than it arrived with', () => {
+    const spec = TABLE_SIZES['7ft'];
+    let seed = 12345;
+    const rnd = () => (seed = (seed * 1664525 + 1013904223) >>> 0) / 4294967296;
+    let railHits = 0;
+    let worstCentre = 0;
+    let worstSpin = 0;
+    for (let trial = 0; trial < 160; trial++) {
+      const u = 0.15 + rnd() * 0.7;
+      const v = 0.15 + rnd() * 0.7;
+      const angle = rnd() * Math.PI * 2;
+      const tipX = trial % 2 ? 0 : (rnd() - 0.5) * 1.2;
+      const res = simulateShot({
+        balls: [{ id: 'cue', ballType: 'cue', u, v }],
+        aimTargetFelt: { u: u + Math.cos(angle) * 0.2, v: v + Math.sin(angle) * 0.4 },
+        cueTip: { tipX, tipY: 0, speed: 5, enabled: true },
+        tableSizeId: '7ft',
+        tableBrandId: 'brunswick',
+      });
+      const dropT = res.pocketed.length ? res.pocketed[0].t : Infinity;
+      const f = res.frames;
+      const speed: number[] = [0];
+      const dir: Array<[number, number]> = [[0, 0]];
+      for (let k = 1; k < f.length; k++) {
+        const dt = f[k].t - f[k - 1].t;
+        const vx = ((f[k].balls[0].u - f[k - 1].balls[0].u) * spec.bedWidthM) / dt;
+        const vy = ((f[k].balls[0].v - f[k - 1].balls[0].v) * spec.bedHeightM) / dt;
+        speed.push(Math.hypot(vx, vy));
+        dir.push([vx, vy]);
+      }
+      for (let k = 8; k < f.length - 7; k++) {
+        const turned =
+          Math.sign(dir[k][0]) !== Math.sign(dir[k - 1][0]) ||
+          Math.sign(dir[k][1]) !== Math.sign(dir[k - 1][1]);
+        if (!turned || speed[k - 2] < 0.2 || f[k].t > dropT - 0.3) continue;
+        railHits++;
+        const gain = Math.max(...speed.slice(k + 2, k + 7)) / Math.max(...speed.slice(k - 6, k - 1));
+        if (tipX === 0) worstCentre = Math.max(worstCentre, gain);
+        else worstSpin = Math.max(worstSpin, gain);
+      }
+    }
+    expect(railHits).toBeGreaterThan(300);
+    // Hit dead centre, every rail costs speed
+    expect(worstCentre).toBeLessThanOrEqual(1.0);
+    // Running english may carry a ball off a rail a little quicker, but not by much
+    expect(worstSpin).toBeLessThan(1.5);
+  });
+
+  it('randomize scatters exactly the balls it is given, apart and on the cloth', () => {
+    const types: PlacedBall['ballType'][] = ['cue', '1', '8', '9', '15'];
+    for (const size of ['7ft', '9ft'] as const) {
+      const spec = TABLE_SIZES[size];
+      for (let round = 0; round < 20; round++) {
+        const balls = scatterBalls(size, types);
+        expect(balls.map((b) => b.ballType)).toEqual(types);
+        for (const b of balls) {
+          expect(b.u).toBeGreaterThan(0);
+          expect(b.u).toBeLessThan(1);
+          expect(b.v).toBeGreaterThan(0);
+          expect(b.v).toBeLessThan(1);
+        }
+        for (let i = 0; i < balls.length; i++) {
+          for (let j = i + 1; j < balls.length; j++) {
+            const d = Math.hypot(
+              (balls[i].u - balls[j].u) * spec.bedWidthM,
+              (balls[i].v - balls[j].v) * spec.bedHeightM
+            );
+            expect(d).toBeGreaterThan(spec.ballDiameterM);
+          }
+        }
+      }
+    }
   });
 });
 
