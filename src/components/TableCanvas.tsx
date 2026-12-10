@@ -22,6 +22,7 @@ import type {
   TableBrandId,
   TablePoint,
   TableSizeId,
+  TextAnnotation,
   ToolMode,
 } from '@/types/tangent';
 import {
@@ -94,6 +95,7 @@ interface TableCanvasProps {
   onUpdateAnnotation: (id: string, updater: (ann: Annotation) => Annotation, recordUndo?: boolean) => void;
   onDeleteAnnotation: (id: string) => void;
   onRequestTextInput: (felt: FeltPoint) => void;
+  onEditTextAnnotation?: (ann: TextAnnotation) => void;
   onZoomChange?: (zoom: number) => void;
   onInteractingChange?: (active: boolean) => void;
 }
@@ -210,6 +212,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     onUpdateAnnotation,
     onDeleteAnnotation,
     onRequestTextInput,
+    onEditTextAnnotation,
     onZoomChange,
     onInteractingChange,
   },
@@ -263,6 +266,14 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     moved: boolean;
   } | null>(null);
   const curveHandleDragRef = useRef<{ id: string; pointerId: number } | null>(null);
+  const textDragRef = useRef<{
+    id: string;
+    pointerId: number;
+    startPx: TablePoint;
+    startPos: FeltPoint;
+    moved: boolean;
+    wasAlreadySelected: boolean;
+  } | null>(null);
   const eraserDraggingRef = useRef<number | null>(null);
   const erasedIdsThisStrokeRef = useRef<Set<string>>(new Set());
 
@@ -748,8 +759,24 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       }
 
       if (toolMode === 'move') {
-        const hit = hitTestAnnotation(rawPx, annotationsRef.current, tableSizeId, 24);
+        const hit = hitTestAnnotation(rawPx, annotationsRef.current, tableSizeId, 34);
         if (hit) {
+          if (hit.type === 'text') {
+            textDragRef.current = {
+              id: hit.id,
+              pointerId: e.pointerId,
+              startPx: rawPx,
+              startPos: { ...hit.position },
+              moved: false,
+              wasAlreadySelected: selectedAnnotationId === hit.id,
+            };
+            try {
+              e.currentTarget.setPointerCapture(e.pointerId);
+            } catch {
+              // ignore
+            }
+            onInteractingChange?.(true);
+          }
           onSelectAnnotation(hit.id);
           return;
         }
@@ -771,6 +798,15 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       }
 
       if (toolMode === 'text') {
+        const textAnns = annotationsRef.current.filter(
+          (a): a is TextAnnotation => a.type === 'text'
+        );
+        const hitText = hitTestAnnotation(rawPx, textAnns, tableSizeId, 44);
+        if (hitText && hitText.type === 'text') {
+          onSelectAnnotation(hitText.id);
+          onEditTextAnnotation?.(hitText);
+          return;
+        }
         onRequestTextInput(tablePxToFelt(rawPx));
         return;
       }
@@ -804,10 +840,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       isPortrait,
       onAimChange,
       onDeleteAnnotation,
+      onEditTextAnnotation,
       onInteractingChange,
       onRequestTextInput,
       onSelectAnnotation,
       replaySimulation,
+      selectedAnnotationId,
       snapEnabled,
       tableSizeId,
       toolMode,
@@ -871,6 +909,31 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           return;
         }
         onAimChange(tablePxToFelt(rawPx));
+        return;
+      }
+
+      if (textDragRef.current && textDragRef.current.pointerId === e.pointerId) {
+        const td = textDragRef.current;
+        const rawPx = clientToTablePx(e.clientX, e.clientY);
+        const dx = rawPx.x - td.startPx.x;
+        const dy = rawPx.y - td.startPx.y;
+        if (!td.moved && Math.hypot(dx, dy) > 8) {
+          td.moved = true;
+          onUpdateAnnotation(td.id, (ann) => ann, true);
+        }
+        if (td.moved) {
+          const basePx = feltToTablePx(td.startPos);
+          const nextFelt = tablePxToFelt({ x: basePx.x + dx, y: basePx.y + dy });
+          const clampedFelt: FeltPoint = {
+            u: Math.max(0.02, Math.min(0.98, nextFelt.u)),
+            v: Math.max(0.04, Math.min(0.96, nextFelt.v)),
+          };
+          onUpdateAnnotation(
+            td.id,
+            (ann) => (ann.type === 'text' ? { ...ann, position: clampedFelt } : ann),
+            false
+          );
+        }
         return;
       }
 
@@ -994,6 +1057,26 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         return;
       }
 
+      if (textDragRef.current?.pointerId === e.pointerId) {
+        const td = textDragRef.current;
+        textDragRef.current = null;
+        onInteractingChange?.(false);
+        try {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // ignore
+        }
+        if (!td.moved && td.wasAlreadySelected) {
+          const ann = annotationsRef.current.find(
+            (a): a is TextAnnotation => a.id === td.id && a.type === 'text'
+          );
+          if (ann) onEditTextAnnotation?.(ann);
+        }
+        return;
+      }
+
       if (curveHandleDragRef.current?.pointerId === e.pointerId) {
         curveHandleDragRef.current = null;
         return;
@@ -1058,11 +1141,14 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       if (dragDist < 14) {
         setDraftPreview(null);
-        if (gesture.mode === 'curve') {
-          const hit = hitTestAnnotation(rawPx, annotationsRef.current, tableSizeId, 34);
-          if (hit && hit.type === 'curve') {
-            onSelectAnnotation(hit.id);
+        const hit = hitTestAnnotation(rawPx, annotationsRef.current, tableSizeId, 38);
+        if (hit) {
+          onSelectAnnotation(hit.id);
+          if (hit.type === 'text') {
+            onEditTextAnnotation?.(hit);
           }
+        } else {
+          onSelectAnnotation(null);
         }
         return;
       }
@@ -1095,10 +1181,55 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       drawColor,
       drawStrokeStyle,
       onAddAnnotation,
+      onEditTextAnnotation,
+      onInteractingChange,
       onSelectAnnotation,
       snapEnabled,
       tableSizeId,
     ]
+  );
+
+  const handleStagePointerCancel = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (e.pointerType === 'touch') {
+        activeTouchPointers.current.delete(e.pointerId);
+        if (activeTouchPointers.current.size < 2) pinchStartRef.current = null;
+      }
+      if (aimDraggingRef.current === e.pointerId) {
+        aimDraggingRef.current = null;
+        aimSteerRef.current = null;
+        onInteractingChange?.(false);
+      }
+      if (eraserDraggingRef.current === e.pointerId) {
+        eraserDraggingRef.current = null;
+        erasedIdsThisStrokeRef.current.clear();
+        setEraserCursorPx(null);
+        onInteractingChange?.(false);
+      }
+      if (textDragRef.current?.pointerId === e.pointerId) {
+        textDragRef.current = null;
+        onInteractingChange?.(false);
+      }
+      if (curveHandleDragRef.current?.pointerId === e.pointerId) {
+        curveHandleDragRef.current = null;
+      }
+      if (singlePanRef.current?.pointerId === e.pointerId) {
+        singlePanRef.current = null;
+      }
+      if (drawGestureRef.current?.pointerId === e.pointerId) {
+        drawGestureRef.current = null;
+        setDraftPreview(null);
+        onInteractingChange?.(false);
+      }
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+    },
+    [onInteractingChange]
   );
 
   const clothPreset = CLOTH_COLORS[clothColorId];
@@ -1305,7 +1436,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       onPointerDown={handleStagePointerDown}
       onPointerMove={handleStagePointerMove}
       onPointerUp={handleStagePointerUp}
-      onPointerCancel={handleStagePointerUp}
+      onPointerCancel={handleStagePointerCancel}
       onPointerLeave={() => {
         if (eraserDraggingRef.current === null) setEraserCursorPx(null);
       }}
@@ -1430,7 +1561,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             </defs>
 
             {/* Felt Markings: Pool Kitchen/Spots OR Snooker Baulk Line + D + 6 Spots */}
-            <g clipPath={`url(#${feltClipId})`} opacity={showDiamondGrid ? 1 : 0.55}>
+            <g clipPath={`url(#${feltClipId})`} opacity={showDiamondGrid ? 1 : 0.65}>
               {tableSpec.isSnooker ? (
                 <>
                   {/* Snooker Baulk Line */}
@@ -1496,40 +1627,56 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 </>
               )}
 
-              {showDiamondGrid && (
-                <>
-                  {[1, 2, 3, 4, 5, 6, 7].map((d) => {
-                    const x = TABLE_ARTWORK.felt.left + (d / 8) * TABLE_ARTWORK.felt.width;
-                    return (
-                      <line
-                        key={`vx-${d}`}
-                        x1={x}
-                        y1={TABLE_ARTWORK.felt.top}
-                        x2={x}
-                        y2={TABLE_ARTWORK.felt.bottom}
-                        stroke="rgba(255, 255, 255, 0.15)"
-                        strokeWidth={d === 4 ? 1.8 : 1.1}
-                        strokeDasharray={d === 2 ? undefined : '4 6'}
-                      />
-                    );
-                  })}
-                  {[1, 2, 3].map((d) => {
-                    const y = TABLE_ARTWORK.felt.top + (d / 4) * TABLE_ARTWORK.felt.height;
-                    return (
-                      <line
-                        key={`hy-${d}`}
-                        x1={TABLE_ARTWORK.felt.left}
-                        y1={y}
-                        x2={TABLE_ARTWORK.felt.right}
-                        y2={y}
-                        stroke="rgba(255, 255, 255, 0.15)"
-                        strokeWidth={d === 2 ? 1.8 : 1.1}
-                        strokeDasharray="4 6"
-                      />
-                    );
-                  })}
-                </>
-              )}
+              {showDiamondGrid && (() => {
+                const gridScale = isPortrait ? 1.5 : 1.15;
+                return (
+                  <>
+                    {[1, 2, 3, 4, 5, 6, 7].map((d) => {
+                      const x = TABLE_ARTWORK.felt.left + (d / 8) * TABLE_ARTWORK.felt.width;
+                      const isMajor = d === 4 || d === 2;
+                      return (
+                        <line
+                          key={`vx-${d}`}
+                          x1={x}
+                          y1={TABLE_ARTWORK.felt.top}
+                          x2={x}
+                          y2={TABLE_ARTWORK.felt.bottom}
+                          stroke={isMajor ? 'rgba(255, 255, 255, 0.56)' : 'rgba(255, 255, 255, 0.36)'}
+                          strokeWidth={(isMajor ? 2.6 : 2.0) * gridScale}
+                          strokeDasharray={d === 2 ? undefined : '10 8'}
+                        />
+                      );
+                    })}
+                    {[1, 2, 3].map((d) => {
+                      const y = TABLE_ARTWORK.felt.top + (d / 4) * TABLE_ARTWORK.felt.height;
+                      const isMajor = d === 2;
+                      return (
+                        <line
+                          key={`hy-${d}`}
+                          x1={TABLE_ARTWORK.felt.left}
+                          y1={y}
+                          x2={TABLE_ARTWORK.felt.right}
+                          y2={y}
+                          stroke={isMajor ? 'rgba(255, 255, 255, 0.56)' : 'rgba(255, 255, 255, 0.36)'}
+                          strokeWidth={(isMajor ? 2.6 : 2.0) * gridScale}
+                          strokeDasharray="10 8"
+                        />
+                      );
+                    })}
+                    {[1, 2, 3, 4, 5, 6, 7].flatMap((dx) =>
+                      [1, 2, 3].map((dy) => (
+                        <circle
+                          key={`grid-dot-${dx}-${dy}`}
+                          cx={TABLE_ARTWORK.felt.left + (dx / 8) * TABLE_ARTWORK.felt.width}
+                          cy={TABLE_ARTWORK.felt.top + (dy / 4) * TABLE_ARTWORK.felt.height}
+                          r={3.2 * gridScale}
+                          fill="rgba(255, 255, 255, 0.5)"
+                        />
+                      ))
+                    )}
+                  </>
+                );
+              })()}
             </g>
 
             {/* Diagram / Guide Annotations Layer */}
@@ -1540,10 +1687,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               tableSizeId={tableSizeId}
               counterRotateDeg={counterRotateDeg}
               visualScale={visualScale}
-              interactiveHandles={(toolMode === 'move' || toolMode === 'curve') && !replaySimulation}
+              interactiveHandles={(toolMode === 'move' || toolMode === 'curve' || toolMode === 'text') && !replaySimulation}
               onStartDragCurveControl={handleStartDragCurveControl}
               onSelectAnnotation={
-                (toolMode === 'move' || toolMode === 'curve') && !replaySimulation
+                (toolMode === 'move' || toolMode === 'curve' || toolMode === 'text') && !replaySimulation
                   ? onSelectAnnotation
                   : undefined
               }

@@ -511,7 +511,7 @@ export default function ToolRadialDisc({
         {open && hoveredMeta && (
           <div
             className={`absolute left-0 ${
-              compact ? '-top-[200px]' : '-top-[246px]'
+              compact ? '-top-[216px]' : '-top-[264px]'
             } px-3 py-1 rounded-full bg-zinc-900/95 border border-sky-400/50 text-xs font-bold text-white shadow-2xl whitespace-nowrap pointer-events-none`}
           >
             <span className={hoveredMeta.accentText}>{hoveredMeta.short}</span>
@@ -519,102 +519,115 @@ export default function ToolRadialDisc({
           </div>
         )}
 
-        {/* Orbital Color & Style Strip above the fan when open */}
+        {/* Orbital 2-Row Color & Style Card above the fan when open (never clips off screen!) */}
         {open && (
           <div
             onPointerDown={(e) => e.stopPropagation()}
             className={`absolute left-0 ${
-              compact ? '-top-[198px]' : '-top-[244px]'
-            } max-w-[calc(100vw-20px)] flex items-center gap-1.5 px-2 py-1.5 rounded-2xl bg-zinc-900/95 border border-white/15 backdrop-blur-xl shadow-2xl overflow-x-auto no-scrollbar`}
+              compact ? '-top-[224px]' : '-top-[276px]'
+            } w-[min(324px,calc(100vw-20px))] flex flex-col gap-1.5 p-2 rounded-2xl bg-zinc-900/95 border border-white/15 backdrop-blur-xl shadow-2xl`}
             style={{
               opacity: hoveredMeta ? 0 : 1,
               transition: 'opacity 140ms ease',
             }}
           >
-            {/* 6 Color Swatches */}
-            <div className="flex items-center gap-1 flex-shrink-0">
-              {DRAW_COLOR_SWATCHES.map((c) => (
+            {/* Row 1: All 6 Color Swatches + Clear All Pill */}
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                {DRAW_COLOR_SWATCHES.map((c) => (
+                  <button
+                    key={c.hex}
+                    type="button"
+                    title={c.label}
+                    aria-label={c.label}
+                    data-testid={`radial-color-${c.hex.replace('#', '')}`}
+                    onClick={() => onChangeColor(c.hex)}
+                    className={`w-5 h-5 rounded-full border-2 transition-transform ${
+                      drawColor === c.hex
+                        ? 'border-white scale-110 shadow-sm'
+                        : 'border-white/25 hover:scale-105'
+                    }`}
+                    style={{ backgroundColor: c.hex }}
+                  />
+                ))}
+              </div>
+
+              {annotationCount > 0 && (
                 <button
-                  key={c.hex}
                   type="button"
-                  title={c.label}
-                  aria-label={c.label}
-                  data-testid={`radial-color-${c.hex.replace('#', '')}`}
-                  onClick={() => onChangeColor(c.hex)}
-                  className={`w-5 h-5 rounded-full border-2 transition-transform ${
-                    drawColor === c.hex
-                      ? 'border-white scale-110 shadow-sm'
-                      : 'border-white/25 hover:scale-105'
-                  }`}
-                  style={{ backgroundColor: c.hex }}
-                />
-              ))}
+                  data-testid="draw-clear-all"
+                  onClick={() => {
+                    onClearAnnotations();
+                    onOpenChange(false);
+                  }}
+                  title="Clear all drawn markups on this frame"
+                  className="h-6 px-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/45 text-rose-200 text-[10.5px] font-bold flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Clear ({annotationCount})</span>
+                </button>
+              )}
             </div>
 
-            <div className="w-px h-4 bg-white/12 flex-shrink-0" />
+            {/* Row 2: Stroke · Arrow · Snap · Curve Presets (wraps cleanly, zero horizontal clipping) */}
+            <div className="flex items-center gap-1 flex-wrap">
+              <button
+                type="button"
+                onClick={cycleStrokeStyle}
+                title={`Stroke style: ${drawStrokeStyle} (tap to cycle)`}
+                className="h-6 px-2 rounded-lg bg-zinc-950/80 hover:bg-zinc-800 border border-white/10 text-[10.5px] font-semibold text-zinc-200 flex items-center gap-1 whitespace-nowrap flex-shrink-0 capitalize"
+              >
+                <svg width="16" height="6" viewBox="0 0 16 6" className="flex-shrink-0">
+                  <line
+                    x1="1"
+                    y1="3"
+                    x2="15"
+                    y2="3"
+                    stroke={drawColor}
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    strokeDasharray={
+                      drawStrokeStyle === 'dashed'
+                        ? '4 3'
+                        : drawStrokeStyle === 'dotted'
+                          ? '1 3.2'
+                          : undefined
+                    }
+                  />
+                </svg>
+                <span>{drawStrokeStyle}</span>
+              </button>
 
-            {/* 1-tap Stroke Style Cycle */}
-            <button
-              type="button"
-              onClick={cycleStrokeStyle}
-              title={`Stroke style: ${drawStrokeStyle} (tap to cycle)`}
-              className="h-6 px-2 rounded-lg bg-zinc-950/80 hover:bg-zinc-800 border border-white/10 text-[10.5px] font-semibold text-zinc-200 flex items-center gap-1 whitespace-nowrap flex-shrink-0 capitalize"
-            >
-              <svg width="16" height="6" viewBox="0 0 16 6" className="flex-shrink-0">
-                <line
-                  x1="1"
-                  y1="3"
-                  x2="15"
-                  y2="3"
-                  stroke={drawColor}
-                  strokeWidth="2"
-                  strokeLinecap="round"
-                  strokeDasharray={
-                    drawStrokeStyle === 'dashed'
-                      ? '4 3'
-                      : drawStrokeStyle === 'dotted'
-                        ? '1 3.2'
-                        : undefined
-                  }
-                />
-              </svg>
-              <span>{drawStrokeStyle}</span>
-            </button>
+              <button
+                type="button"
+                onClick={onToggleArrowEnd}
+                title="Toggle arrowhead on lines & curves"
+                className={`h-6 px-2 rounded-lg text-[10.5px] font-semibold border flex items-center gap-1 whitespace-nowrap flex-shrink-0 transition-colors ${
+                  drawArrowEnd
+                    ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
+                    : 'bg-zinc-950/75 border-white/10 text-zinc-400'
+                }`}
+              >
+                <ArrowUpRight className="w-3 h-3" />
+                <span>Arrow</span>
+              </button>
 
-            {/* Arrow Toggle */}
-            <button
-              type="button"
-              onClick={onToggleArrowEnd}
-              title="Toggle arrowhead on lines & curves"
-              className={`h-6 px-2 rounded-lg text-[10.5px] font-semibold border flex items-center gap-1 whitespace-nowrap flex-shrink-0 transition-colors ${
-                drawArrowEnd
-                  ? 'bg-emerald-500/20 border-emerald-400/45 text-emerald-200'
-                  : 'bg-zinc-950/75 border-white/10 text-zinc-400'
-              }`}
-            >
-              <ArrowUpRight className="w-3 h-3" />
-              <span>Arrow</span>
-            </button>
+              <button
+                type="button"
+                onClick={onToggleSnap}
+                title="Snap lines to balls and pockets"
+                data-testid="radial-snap-toggle"
+                className={`h-6 px-2 rounded-lg text-[10.5px] font-semibold border flex items-center gap-1 whitespace-nowrap flex-shrink-0 transition-colors ${
+                  snapEnabled
+                    ? 'bg-sky-500/20 border-sky-400/45 text-sky-200'
+                    : 'bg-zinc-950/75 border-white/10 text-zinc-400'
+                }`}
+              >
+                <Magnet className="w-3 h-3" />
+                <span>Snap</span>
+              </button>
 
-            {/* Snap Magnet Toggle */}
-            <button
-              type="button"
-              onClick={onToggleSnap}
-              title="Snap lines to balls and pockets"
-              className={`h-6 px-2 rounded-lg text-[10.5px] font-semibold border flex items-center gap-1 whitespace-nowrap flex-shrink-0 transition-colors ${
-                snapEnabled
-                  ? 'bg-sky-500/20 border-sky-400/45 text-sky-200'
-                  : 'bg-zinc-950/75 border-white/10 text-zinc-400'
-              }`}
-            >
-              <Magnet className="w-3 h-3" />
-              <span>Snap</span>
-            </button>
-
-            {/* Curve Bend Presets when curve tool is active */}
-            {toolMode === 'curve' && (
-              <>
-                <div className="w-px h-4 bg-white/12 flex-shrink-0" />
+              {toolMode === 'curve' && (
                 <div className="flex items-center gap-0.5 bg-zinc-950/80 p-0.5 rounded-lg border border-sky-400/25 flex-shrink-0">
                   {CURVE_BEND_PRESETS.map((preset) => (
                     <button
@@ -634,28 +647,8 @@ export default function ToolRadialDisc({
                     </button>
                   ))}
                 </div>
-              </>
-            )}
-
-            {/* Clear All Markups */}
-            {annotationCount > 0 && (
-              <>
-                <div className="w-px h-4 bg-white/12 flex-shrink-0" />
-                <button
-                  type="button"
-                  data-testid="draw-clear-all"
-                  onClick={() => {
-                    onClearAnnotations();
-                    onOpenChange(false);
-                  }}
-                  title="Clear all drawn markups on this frame"
-                  className="h-6 px-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/45 text-rose-200 text-[10.5px] font-bold flex items-center gap-1 whitespace-nowrap flex-shrink-0"
-                >
-                  <Trash2 className="w-3 h-3" />
-                  <span>Clear ({annotationCount})</span>
-                </button>
-              </>
-            )}
+              )}
+            </div>
           </div>
         )}
 

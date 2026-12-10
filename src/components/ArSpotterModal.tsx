@@ -16,6 +16,7 @@ import {
   FlipHorizontal2,
   Flashlight,
   Footprints,
+  Image as ImageIcon,
   Layers,
   Move,
   Play,
@@ -122,6 +123,7 @@ interface ArSpotterModalProps {
   onImportSnapshot: (payload: ArSnapshotImport) => void;
   onSelectDrillFromAr?: (drill: Drill) => void;
   onSyncVirtualBalls?: (balls: PlacedBall[]) => void;
+  onOpenPhotoScanner?: () => void;
 }
 
 interface PendingSnapshot {
@@ -239,6 +241,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     onImportSnapshot,
     onSelectDrillFromAr,
     onSyncVirtualBalls,
+    onOpenPhotoScanner,
   },
   ref
 ) {
@@ -2686,6 +2689,23 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                     <Play className="w-4 h-4" />
                   </button>
                 </>
+              )}
+
+              {onOpenPhotoScanner && !frozen && (
+                <button
+                  type="button"
+                  data-testid="ar-import-photo-btn"
+                  onClick={() => {
+                    closeAll();
+                    onOpenPhotoScanner();
+                  }}
+                  title="Import existing table photo from gallery"
+                  aria-label="Import existing table photo"
+                  className="h-9 px-2.5 rounded-2xl bg-zinc-950/80 hover:bg-zinc-900 border border-sky-400/35 text-sky-200 text-xs font-bold flex items-center gap-1.5 backdrop-blur-xl"
+                >
+                  <ImageIcon className="w-3.5 h-3.5 text-sky-300" />
+                  <span className="hidden sm:inline">Photo</span>
+                </button>
               )}
 
               <button

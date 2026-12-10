@@ -47,6 +47,7 @@ import type {
   StrokeStyle,
   TableBrandId,
   TableSizeId,
+  TextAnnotation,
   ToolMode,
 } from '@/types/tangent';
 import {
@@ -201,6 +202,8 @@ export default function App() {
   const [spinPadOpen, setSpinPadOpen] = useState(false);
   const [pendingTextPoint, setPendingTextPoint] = useState<FeltPoint | null>(null);
   const [pendingTextValue, setPendingTextValue] = useState('');
+  const [editingTextId, setEditingTextId] = useState<string | null>(null);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
 
   // Camera Table Scanner + Cinematic Real->Virtual Crossfade + Before/After Drill Grade
   const [scannerOpen, setScannerOpen] = useState(false);
@@ -238,6 +241,12 @@ export default function App() {
   const scanCollapseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeFrame = frames[activeFrameIndex] ?? frames[0];
+  const displayBalls = useMemo(
+    () => (replaySim ? replaySim.finalBalls : activeFrame.balls),
+    [activeFrame.balls, replaySim]
+  );
+  const hasTableContent =
+    displayBalls.length > 0 || activeFrame.annotations.length > 0 || frames.length > 1;
   // Pool drills use an 8ft scale without permanently overwriting a user's saved 12ft-snooker preference!
   const effectiveTableSizeId: TableSizeId =
     activeDrill && prefs.tableSizeId === '12ft-snooker' ? '8ft' : prefs.tableSizeId;
@@ -593,6 +602,7 @@ export default function App() {
         setToolMode('move');
         setSelectedAnnotationId(null);
         setPendingTextPoint(null);
+        setEditingTextId(null);
         setSpinPadOpen(false);
       }
     };
@@ -741,6 +751,9 @@ export default function App() {
     (mode: ToolMode, defaultColor?: string, defaultStyle?: StrokeStyle) => {
       clearReplay();
       setToolMode(mode);
+      if (mode !== 'move') {
+        setOnboardingDismissed(true);
+      }
       if (mode !== 'move' && mode !== 'shoot') {
         lastDrawToolRef.current = mode;
       }
@@ -1040,15 +1053,27 @@ export default function App() {
   const handleCommitText = (e: React.FormEvent) => {
     e.preventDefault();
     const txt = pendingTextValue.trim();
-    if (pendingTextPoint && txt) {
+    if (editingTextId) {
+      if (txt) {
+        handleUpdateAnnotation(
+          editingTextId,
+          (ann) => (ann.type === 'text' ? { ...ann, text: txt } : ann),
+          true
+        );
+        setSelectedAnnotationId(editingTextId);
+      }
+    } else if (pendingTextPoint && txt) {
+      const newId = `text-${Date.now()}`;
       handleAddAnnotation({
-        id: `text-${Date.now()}`,
+        id: newId,
         type: 'text',
         position: pendingTextPoint,
         text: txt,
         color: drawColor,
       });
+      setSelectedAnnotationId(newId);
     }
+    setEditingTextId(null);
     setPendingTextPoint(null);
     setPendingTextValue('');
   };
@@ -1377,12 +1402,27 @@ export default function App() {
     arSpotterRef.current?.launch(intent);
   }, []);
 
+  const getResolvedFramesForSave = useCallback((): ShotFrame[] => {
+    const resolved = structuredClone(framesRef.current);
+    if (replaySim) {
+      const idx = activeIdxRef.current;
+      if (resolved[idx]) {
+        resolved[idx] = {
+          ...resolved[idx],
+          balls: sanitizeAllBalls(replaySim.finalBalls, effectiveTableSizeId),
+        };
+      }
+    }
+    return resolved;
+  }, [effectiveTableSizeId, replaySim]);
+
   const handleSaveDiagram = useCallback(
     (name: string) => {
+      const resolvedFrames = getResolvedFramesForSave();
       const item: SavedDiagram = {
         id: `saved-${Date.now()}`,
         name,
-        frames: structuredClone(framesRef.current),
+        frames: resolvedFrames,
         tableSizeId: effectiveTableSizeId,
         tableBrandId: prefs.tableBrandId,
         clothColorId: prefs.clothColorId,
@@ -1394,15 +1434,24 @@ export default function App() {
       saveSavedDiagrams(next);
       setSavedDiagrams(next);
       setTitle(name);
+      if (replaySim) {
+        pushUndo();
+        setFrames(structuredClone(resolvedFrames));
+        clearReplay();
+      }
       notify(`Saved "${name}"`);
     },
     [
+      clearReplay,
       effectiveTableSizeId,
+      getResolvedFramesForSave,
       notify,
       prefs.ballStyleId,
       prefs.clothColorId,
       prefs.clothSpeedId,
       prefs.tableBrandId,
+      pushUndo,
+      replaySim,
       savedDiagrams,
     ]
   );
@@ -1471,7 +1520,7 @@ export default function App() {
     try {
       const hash = encodeShareHash({
         title,
-        frames: framesRef.current,
+        frames: getResolvedFramesForSave(),
         tableSizeId: effectiveTableSizeId,
         tableBrandId: prefs.tableBrandId,
         clothColorId: prefs.clothColorId,
@@ -1487,6 +1536,7 @@ export default function App() {
     }
   }, [
     effectiveTableSizeId,
+    getResolvedFramesForSave,
     notify,
     prefs.ballStyleId,
     prefs.clothColorId,
@@ -1531,6 +1581,7 @@ export default function App() {
   }, []);
 
   const openDrawer = (tab: DrawerTab) => {
+    setOnboardingDismissed(true);
     setDrawerTab(tab);
     setDrawerOpen(true);
   };
@@ -1574,7 +1625,10 @@ export default function App() {
   useBackDismiss(radialWheelOpen, () => setRadialWheelOpen(false));
   useBackDismiss(toolDiscOpen, () => setToolDiscOpen(false));
   useBackDismiss(spinPadOpen, () => setSpinPadOpen(false));
-  useBackDismiss(pendingTextPoint !== null, () => setPendingTextPoint(null));
+  useBackDismiss(pendingTextPoint !== null, () => {
+    setPendingTextPoint(null);
+    setEditingTextId(null);
+  });
 
   const renderShotLab = (inline: boolean) => (
     <ShotLabBar
@@ -1630,6 +1684,14 @@ export default function App() {
     >
       {/* FULL-BLEED EDGE-TO-EDGE POOL TABLE STAGE (100% viewport!) */}
       <main
+        onPointerDownCapture={(e) => {
+          if (
+            !onboardingDismissed &&
+            !(e.target as HTMLElement).closest('[data-onboarding-card]')
+          ) {
+            setOnboardingDismissed(true);
+          }
+        }}
         className={`absolute inset-0 z-0 transition-[padding] duration-200 ${
           hudHidden
             ? 'p-1'
@@ -1682,8 +1744,15 @@ export default function App() {
           onUpdateAnnotation={handleUpdateAnnotation}
           onDeleteAnnotation={handleDeleteAnnotation}
           onRequestTextInput={(felt) => {
+            setEditingTextId(null);
             setPendingTextPoint(felt);
             setPendingTextValue('');
+          }}
+          onEditTextAnnotation={(ann: TextAnnotation) => {
+            setEditingTextId(ann.id);
+            setPendingTextPoint(ann.position);
+            setPendingTextValue(ann.text);
+            setSelectedAnnotationId(ann.id);
           }}
           onZoomChange={setZoomLevel}
           onInteractingChange={setIsTableInteracting}
@@ -1694,17 +1763,33 @@ export default function App() {
           activeFrame.annotations.length === 0 &&
           !activeDrill &&
           toolMode !== 'shoot' &&
-          !hudHidden && (
-            <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-max max-w-[90%] flex flex-col items-center gap-2.5">
-              <div className="px-4 py-2 rounded-2xl bg-zinc-950/78 border border-white/12 backdrop-blur-md text-center shadow-xl">
-                <div className="text-xs sm:text-sm font-semibold text-zinc-100">
+          !hudHidden &&
+          !onboardingDismissed && (
+            <div
+              data-onboarding-card
+              className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-max max-w-[92%] flex flex-col items-center gap-2.5"
+            >
+              <div className="pointer-events-auto relative px-4 py-2.5 rounded-2xl bg-zinc-950/78 border border-white/12 backdrop-blur-md text-center shadow-xl">
+                <button
+                  type="button"
+                  data-testid="onboard-dismiss"
+                  aria-label="Dismiss starter tips"
+                  onClick={() => setOnboardingDismissed(true)}
+                  className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center transition-colors"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+                <div className="text-xs sm:text-sm font-semibold text-zinc-100 px-5">
                   Start on the table
                 </div>
-                <div className="mt-2 flex items-center justify-center gap-1.5 flex-wrap pointer-events-auto">
+                <div className="mt-2 flex items-center justify-center gap-1.5 flex-wrap">
                   <button
                     type="button"
                     data-testid="onboard-8ball"
-                    onClick={() => handleQuickRack('8-ball')}
+                    onClick={() => {
+                      setOnboardingDismissed(true);
+                      handleQuickRack('8-ball');
+                    }}
                     className="h-8 px-3 rounded-full bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-zinc-950 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all"
                   >
                     <LayoutGrid className="w-3.5 h-3.5" />
@@ -1713,7 +1798,10 @@ export default function App() {
                   <button
                     type="button"
                     data-testid="onboard-drill"
-                    onClick={() => openDrawer('drills')}
+                    onClick={() => {
+                      setOnboardingDismissed(true);
+                      openDrawer('drills');
+                    }}
                     className="h-8 px-3 rounded-full bg-sky-500/20 hover:bg-sky-500/32 active:scale-95 border border-sky-400/45 text-sky-100 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all"
                   >
                     <Target className="w-3.5 h-3.5 text-sky-300" />
@@ -1722,11 +1810,27 @@ export default function App() {
                   <button
                     type="button"
                     data-testid="onboard-map"
-                    onClick={() => handleLaunchAr('simulate')}
+                    onClick={() => {
+                      setOnboardingDismissed(true);
+                      handleLaunchAr('simulate');
+                    }}
                     className="h-8 px-3 rounded-full bg-fuchsia-500/20 hover:bg-fuchsia-500/32 active:scale-95 border border-fuchsia-400/45 text-fuchsia-100 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all"
                   >
                     <Wand2 className="w-3.5 h-3.5 text-fuchsia-300" />
                     <span>Map Table</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="onboard-photo"
+                    onClick={() => {
+                      setOnboardingDismissed(true);
+                      setScannerDrillMode(false);
+                      setScannerOpen(true);
+                    }}
+                    className="h-8 px-3 rounded-full bg-amber-500/20 hover:bg-amber-500/32 active:scale-95 border border-amber-400/45 text-amber-100 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all"
+                  >
+                    <ImageIcon className="w-3.5 h-3.5 text-amber-300" />
+                    <span>Import Photo</span>
                   </button>
                 </div>
               </div>
@@ -1795,7 +1899,7 @@ export default function App() {
                 disabled={undoStack.length === 0}
                 title="Undo (Ctrl+Z)"
                 aria-label="Undo"
-                className="w-8 h-7 rounded-xl flex items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
+                className="hidden md:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
               >
                 <Undo2 className="w-4 h-4" />
               </button>
@@ -1959,13 +2063,24 @@ export default function App() {
 
               <button
                 type="button"
+                data-testid="top-save-button"
                 onClick={() => openDrawer('saved')}
-                title="Save, Load & Share"
-                aria-label="Save and share"
-                className="h-7 px-2.5 rounded-xl flex items-center gap-1 bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-semibold transition-colors"
+                title={hasTableContent ? 'Save, Load & Share' : 'Saved Layouts & Library'}
+                aria-label={hasTableContent ? 'Save and share' : 'Saved layouts and library'}
+                className={`h-7 px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-semibold transition-colors ${
+                  hasTableContent
+                    ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/45'
+                    : 'bg-white/5 hover:bg-white/12 text-zinc-300 hover:text-white border border-white/10'
+                }`}
               >
                 <Bookmark className="w-3.5 h-3.5" />
                 <span className="hidden sm:inline">Save</span>
+                {hasTableContent && (
+                  <span
+                    className="w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0"
+                    aria-hidden="true"
+                  />
+                )}
               </button>
             </div>
           </div>
@@ -2172,19 +2287,31 @@ export default function App() {
         </div>
       )}
 
-      {/* Inline Text Callout Input Popover */}
+      {/* Inline Text Callout Input Popover (Create or Edit / Delete) */}
       {pendingTextPoint && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-[2px] px-4"
           onPointerDown={(e) => {
-            if (e.target === e.currentTarget) setPendingTextPoint(null);
+            if (e.target === e.currentTarget) {
+              setPendingTextPoint(null);
+              setEditingTextId(null);
+            }
           }}
         >
           <form
             onSubmit={handleCommitText}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape') {
+                e.stopPropagation();
+                setPendingTextPoint(null);
+                setEditingTextId(null);
+              }
+            }}
             className="w-full max-w-xs rounded-2xl bg-zinc-950 border border-white/15 p-3.5 shadow-2xl space-y-2.5"
           >
-            <div className="text-xs font-semibold text-white">Add Shot Label</div>
+            <div className="text-xs font-semibold text-white">
+              {editingTextId ? 'Edit Shot Label' : 'Add Shot Label'}
+            </div>
             <input
               autoFocus
               type="text"
@@ -2194,21 +2321,44 @@ export default function App() {
               placeholder="e.g. 1, STUN, 2 RAILS..."
               className="w-full px-3 py-2 rounded-xl bg-zinc-900 border border-white/15 focus:border-emerald-400 focus:outline-none text-sm text-white"
             />
-            <div className="flex justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setPendingTextPoint(null)}
-                className="px-3 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-white"
-              >
-                Cancel
-              </button>
-              <button
-                type="submit"
-                disabled={!pendingTextValue.trim()}
-                className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 text-xs font-semibold"
-              >
-                Place Label
-              </button>
+            <div className="flex items-center justify-between gap-2">
+              {editingTextId ? (
+                <button
+                  type="button"
+                  data-testid="text-modal-delete"
+                  onClick={() => {
+                    handleDeleteAnnotation(editingTextId);
+                    setEditingTextId(null);
+                    setPendingTextPoint(null);
+                    setPendingTextValue('');
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-rose-200 text-xs font-semibold flex items-center gap-1"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete</span>
+                </button>
+              ) : (
+                <span />
+              )}
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPendingTextPoint(null);
+                    setEditingTextId(null);
+                  }}
+                  className="px-3 py-1.5 rounded-lg text-xs text-zinc-400 hover:text-white"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={!pendingTextValue.trim()}
+                  className="px-3.5 py-1.5 rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 text-xs font-semibold"
+                >
+                  {editingTextId ? 'Save' : 'Place Label'}
+                </button>
+              </div>
             </div>
           </form>
         </div>
@@ -2226,6 +2376,22 @@ export default function App() {
                 hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
               }`}
             >
+              {selectedAnnotation.type === 'text' && (
+                <button
+                  type="button"
+                  data-testid="selected-markup-edit"
+                  onClick={() => {
+                    setEditingTextId(selectedAnnotation.id);
+                    setPendingTextPoint(selectedAnnotation.position);
+                    setPendingTextValue(selectedAnnotation.text);
+                  }}
+                  className="h-7 px-2.5 rounded-full bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/40 text-sky-200 text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Pencil className="w-3.5 h-3.5" />
+                  <span>Edit</span>
+                </button>
+              )}
+
               {selectedIsCurve && (
                 <button
                   type="button"
@@ -2288,7 +2454,9 @@ export default function App() {
                 className="h-7 px-2.5 rounded-full bg-rose-500/22 hover:bg-rose-500/35 border border-rose-400/45 text-rose-200 text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                <span>Delete Markup</span>
+                <span>
+                  Delete<span className="hidden sm:inline"> Markup</span>
+                </span>
               </button>
 
               <button
@@ -2329,9 +2497,49 @@ export default function App() {
                 onRackLiftChange={setIsRackLifting}
                 onRandomize={handleRandomLayout}
                 onQuickRack={handleQuickRack}
+                onClose={() => setRackOpen(false)}
               />
             </div>
           )}
+
+          {/* Lower Thumb-Zone Undo / Redo Row on Mobile */}
+          {!toolDiscOpen &&
+            !radialWheelOpen &&
+            !isDraggingTableBall &&
+            !hudAutoFaded &&
+            !shotInline && (
+              <div className="md:hidden w-full max-w-xl px-2.5 sm:px-4 flex justify-end gap-1.5 pointer-events-none">
+                {redoStack.length > 0 && (
+                  <button
+                    type="button"
+                    data-testid="lower-redo-button"
+                    onClick={handleRedo}
+                    title="Redo"
+                    aria-label="Redo"
+                    className="pointer-events-auto h-7 px-2.5 rounded-full bg-zinc-950/88 hover:bg-zinc-900 border border-white/15 text-zinc-200 text-[11px] font-semibold flex items-center gap-1 backdrop-blur-xl shadow-lg active:scale-95 transition-all"
+                  >
+                    <Redo2 className="w-3.5 h-3.5" />
+                    <span>Redo</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="lower-undo-button"
+                  onClick={handleUndo}
+                  disabled={undoStack.length === 0}
+                  title="Undo"
+                  aria-label="Undo"
+                  className={`pointer-events-auto h-7 px-2.5 rounded-full border text-[11px] font-semibold flex items-center gap-1 backdrop-blur-xl shadow-lg transition-all ${
+                    undoStack.length > 0
+                      ? 'bg-zinc-950/90 hover:bg-zinc-900 border-white/20 text-zinc-100 active:scale-95'
+                      : 'bg-zinc-950/60 border-white/10 text-zinc-400 opacity-35 pointer-events-none'
+                  }`}
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                  <span>Undo</span>
+                </button>
+              </div>
+            )}
 
           {/* Twin-Thumb Dock: [ToolRadialDisc] · [Balls | Move | Shoot | Draw] · [RadialNavWheel] */}
           <div
@@ -2351,6 +2559,7 @@ export default function App() {
                   onOpenChange={(next) => {
                     setToolDiscOpen(next);
                     if (next) {
+                      setOnboardingDismissed(true);
                       setRadialWheelOpen(false);
                       if (window.innerWidth < 768) setRackOpen(false);
                     }
@@ -2392,6 +2601,7 @@ export default function App() {
                     type="button"
                     data-testid="toggle-rack-button"
                     onClick={() => {
+                      setOnboardingDismissed(true);
                       setToolDiscOpen(false);
                       if (toolMode === 'shoot') {
                         handleSelectTool('move');
@@ -2531,7 +2741,10 @@ export default function App() {
                 open={radialWheelOpen}
                 onOpenChange={(next) => {
                   setRadialWheelOpen(next);
-                  if (next) setToolDiscOpen(false);
+                  if (next) {
+                    setOnboardingDismissed(true);
+                    setToolDiscOpen(false);
+                  }
                 }}
                 hidden={hudAutoFaded}
                 compact={shortLandscape}
@@ -2567,9 +2780,12 @@ export default function App() {
         open={drawerOpen}
         initialTab={drawerTab}
         activeDrillId={activeDrill?.id ?? null}
-        ballCount={activeFrame.balls.length}
+        ballCount={displayBalls.length}
         annotationCount={activeFrame.annotations.length}
         frameCount={frames.length}
+        previewBalls={displayBalls}
+        hasUnsavedWork={hasTableContent}
+        defaultSaveTitle={title}
         tableSizeId={prefs.tableSizeId}
         tableBrandId={prefs.tableBrandId}
         clothColorId={prefs.clothColorId}
@@ -2628,6 +2844,10 @@ export default function App() {
         onSyncVirtualBalls={(nextBalls) => {
           const sanitized = sanitizeAllBalls(nextBalls, effectiveTableSizeId);
           updateActiveFrame((f) => ({ ...f, balls: sanitized }));
+        }}
+        onOpenPhotoScanner={() => {
+          setScannerDrillMode(false);
+          setScannerOpen(true);
         }}
       />
 

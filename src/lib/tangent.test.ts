@@ -1351,20 +1351,49 @@ describe('built-in drills on the physics engine', () => {
   });
 
   it('no built-in drill shot scratches unless the drill asks for it', () => {
+    const unexpectedScratches: string[] = [];
     for (const drill of BUILT_IN_DRILLS) {
       for (const step of drill.steps) {
         if (step.expectCueScratch) continue;
+        const cue = step.balls.find((b) => b.ballType === 'cue');
         const obj = step.balls.find((b) => b.ballType !== 'cue')!;
-        const line = step.guideAnnotations.find(
-          (a) => a.type === 'line' && Math.hypot(a.points[0].u - obj.u, a.points[0].v - obj.v) < 1e-3
-        );
         const ghost = step.guideAnnotations.find((a) => a.type === 'ghost');
+        const cueLine = cue
+          ? step.guideAnnotations.find(
+              (a) =>
+                a.type === 'line' &&
+                Math.hypot(a.points[0].u - cue.u, a.points[0].v - cue.v) < 1e-3
+            )
+          : undefined;
+        const objLine = step.guideAnnotations.find(
+          (a) =>
+            a.type === 'line' &&
+            step.balls.some(
+              (b) => b.ballType !== 'cue' && Math.hypot(a.points[0].u - b.u, a.points[0].v - b.v) < 1e-3
+            )
+        );
+        const linedObj =
+          objLine && objLine.type === 'line'
+            ? step.balls.find(
+                (b) =>
+                  b.ballType !== 'cue' &&
+                  Math.hypot(objLine.points[0].u - b.u, objLine.points[0].v - b.v) < 1e-3
+              ) ?? obj
+            : obj;
+
         const aim =
           ghost && ghost.type === 'ghost'
             ? tablePxToFelt(computeGhostBallGeometry(ghost.objectPos, ghost.targetPos, '8ft').ghostPx)
-            : line && line.type === 'line'
-              ? tablePxToFelt(computeGhostBallGeometry(obj, line.points[1], '8ft').ghostPx)
-              : { u: obj.u, v: obj.v };
+            : step.cueTip.shotMode === 'jump' &&
+                cueLine &&
+                cueLine.type === 'line' &&
+                cueLine.points.length >= 2
+              ? cueLine.points[1]
+              : objLine && objLine.type === 'line'
+                ? tablePxToFelt(computeGhostBallGeometry(linedObj, objLine.points[1], '8ft').ghostPx)
+                : cueLine && cueLine.type === 'line' && cueLine.points.length >= 2
+                  ? cueLine.points[1]
+                  : { u: obj.u, v: obj.v };
         const res = simulateShot({
           balls: step.balls,
           aimTargetFelt: aim,
@@ -1372,8 +1401,81 @@ describe('built-in drills on the physics engine', () => {
           tableSizeId: '8ft',
           tableBrandId: 'brunswick',
         });
-        expect(res.scratched, `${drill.name} / ${step.label}`).toBe(false);
+        if (res.scratched) {
+          unexpectedScratches.push(`${drill.name} / ${step.label}`);
+        }
       }
     }
+    expect(unexpectedScratches).toEqual([]);
+  });
+
+  it('has 17+ valid non-overlapping in-bounds drills across all 3 difficulty levels', () => {
+    const spec = TABLE_SIZES['8ft'];
+    expect(BUILT_IN_DRILLS.length).toBeGreaterThanOrEqual(17);
+    const ids = new Set(BUILT_IN_DRILLS.map((d) => d.id));
+    expect(ids.size).toBe(BUILT_IN_DRILLS.length);
+    for (const diff of ['beginner', 'intermediate', 'advanced'] as const) {
+      expect(BUILT_IN_DRILLS.filter((d) => d.difficulty === diff).length).toBeGreaterThanOrEqual(4);
+    }
+
+    for (const drill of BUILT_IN_DRILLS) {
+      expect(drill.steps.length, drill.name).toBeGreaterThanOrEqual(1);
+      for (const step of drill.steps) {
+        for (const b of step.balls) {
+          expect(b.u, `${drill.name} / ${step.label} / ${b.id} u`).toBeGreaterThan(0.02);
+          expect(b.u, `${drill.name} / ${step.label} / ${b.id} u`).toBeLessThan(0.98);
+          expect(b.v, `${drill.name} / ${step.label} / ${b.id} v`).toBeGreaterThan(0.04);
+          expect(b.v, `${drill.name} / ${step.label} / ${b.id} v`).toBeLessThan(0.96);
+        }
+        for (let i = 0; i < step.balls.length; i++) {
+          for (let j = i + 1; j < step.balls.length; j++) {
+            const a = step.balls[i];
+            const b = step.balls[j];
+            const distM = Math.hypot(
+              (a.u - b.u) * spec.bedWidthM,
+              (a.v - b.v) * spec.bedHeightM
+            );
+            expect(
+              distM,
+              `${drill.name} / ${step.label}: overlap between ${a.id} and ${b.id}`
+            ).toBeGreaterThanOrEqual(spec.ballDiameterM * 0.99);
+          }
+        }
+      }
+    }
+  });
+
+  it('Jump Over Obstacle drill clears blocking balls cleanly in 3D without clipping', () => {
+    const drill = BUILT_IN_DRILLS.find((d) => d.id === 'jump-over-obstacle')!;
+    expect(drill).toBeDefined();
+    expect(drill.steps).toHaveLength(2);
+
+    const step1 = drill.steps[0];
+    const obj1 = step1.balls.find((b) => b.id === 'jm1-1')!;
+    const res1 = simulateShot({
+      balls: step1.balls,
+      aimTargetFelt: { u: obj1.u, v: obj1.v },
+      cueTip: step1.cueTip,
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    expect(res1.peakHeightM!).toBeGreaterThan(0.055);
+    expect(res1.clearedBallIds).toContain('jm1-8');
+    expect(res1.clippedBallIds).not.toContain('jm1-8');
+    expect(res1.jumpedOffTable).toBe(false);
+
+    const step2 = drill.steps[1];
+    const obj2 = step2.balls.find((b) => b.id === 'jm2-9')!;
+    const res2 = simulateShot({
+      balls: step2.balls,
+      aimTargetFelt: { u: obj2.u, v: obj2.v },
+      cueTip: step2.cueTip,
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    expect(res2.peakHeightM!).toBeGreaterThan(0.055);
+    expect(res2.clearedBallIds).toContain('jm2-7');
+    expect(res2.clippedBallIds).not.toContain('jm2-7');
+    expect(res2.jumpedOffTable).toBe(false);
   });
 });

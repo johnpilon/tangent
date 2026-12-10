@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BACK_PRIORITY, useBackDismiss } from '@/lib/back-stack';
 import {
+  AlertTriangle,
   Camera,
   Check,
+  CheckCircle2,
   ChevronLeft,
   Crop,
   Image as ImageIcon,
@@ -78,6 +80,44 @@ type StepPhase = 'capture' | 'align' | 'verify';
 
 const CORNER_LABELS = ['TL', 'TR', 'BR', 'BL'] as const;
 
+type PhotoQualityTier = 'good' | 'fair' | 'poor';
+
+function assessPhotoQuality(
+  confidence: number,
+  corners: QuadCorners,
+  w: number,
+  h: number
+): { tier: PhotoQualityTier; label: string; hint: string } {
+  let area2 = 0;
+  for (let i = 0; i < corners.length; i++) {
+    const a = corners[i];
+    const b = corners[(i + 1) % corners.length];
+    area2 += a.x * b.y - b.x * a.y;
+  }
+  const areaFrac = Math.abs(area2) * 0.5 / Math.max(1, w * h);
+  const minSide = Math.min(w, h);
+
+  if (confidence >= 0.72 && areaFrac >= 0.08 && areaFrac <= 0.96 && minSide >= 300) {
+    return {
+      tier: 'good',
+      label: 'Great photo · Table locked cleanly',
+      hint: 'All 4 rails detected accurately — tap any ball below if you want to tweak a number.',
+    };
+  }
+  if (confidence >= 0.42 && areaFrac >= 0.05 && minSide >= 240) {
+    return {
+      tier: 'fair',
+      label: 'Usable angle · Double-check the 4 corner handles',
+      hint: 'Perspective is workable — confirm the green handles sit on the 4 corner pockets.',
+    };
+  }
+  return {
+    tier: 'poor',
+    label: 'Hard to auto-detect table',
+    hint: 'Drag the 4 handles to the corner pockets, or pick a clearer photo showing all 4 rails with less glare.',
+  };
+}
+
 export default function TableScannerModal({
   open,
   tableSizeId,
@@ -109,6 +149,7 @@ export default function TableScannerModal({
   const [editingBallId, setEditingBallId] = useState<string | null>(null);
   const [overlayOpacity, setOverlayOpacity] = useState(0.9);
   const [isProcessing, setIsProcessing] = useState(false);
+  const [imageError, setImageError] = useState<string | null>(null);
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
   const galleryInputRef = useRef<HTMLInputElement>(null);
@@ -134,6 +175,7 @@ export default function TableScannerModal({
     setDetectedBalls([]);
     setEditingBallId(null);
     setActiveCornerIdx(null);
+    setImageError(null);
   }, [open]);
 
   const runWarpAndDetectOn = useCallback(
@@ -204,6 +246,7 @@ export default function TableScannerModal({
   // Load any photo URL/File onto an offscreen canvas -> AUTO-DETECT 4 corners -> AUTO-FLATTEN & DETECT BALLS!
   const loadPhotoFromUrl = useCallback(
     (url: string) => {
+      setImageError(null);
       setIsProcessing(true);
       const img = new Image();
       img.onload = () => {
@@ -249,6 +292,7 @@ export default function TableScannerModal({
         setIsProcessing(false);
       };
       img.onerror = () => {
+        setImageError('Could not read that image file. Try a standard JPG/PNG/HEIC photo from your camera roll.');
         setIsProcessing(false);
       };
       img.src = url;
@@ -259,12 +303,17 @@ export default function TableScannerModal({
   const handleFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    setImageError(null);
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
         isDemoPhotoRef.current = false;
         loadPhotoFromUrl(reader.result);
       }
+    };
+    reader.onerror = () => {
+      setImageError('Could not read that image file. Try a standard JPG/PNG/HEIC photo from your camera roll.');
+      setIsProcessing(false);
     };
     reader.readAsDataURL(file);
     e.target.value = '';
@@ -506,6 +555,11 @@ export default function TableScannerModal({
     onClose();
   };
 
+  const photoQuality = useMemo(
+    () => assessPhotoQuality(autoCornerConfidence, corners, photoSize.w, photoSize.h),
+    [autoCornerConfidence, corners, photoSize.h, photoSize.w]
+  );
+
   useBackDismiss(open, onClose, BACK_PRIORITY.fullView);
 
   if (!open) return null;
@@ -599,6 +653,16 @@ export default function TableScannerModal({
           {/* STEP 1: CAPTURE / UPLOAD */}
           {phase === 'capture' && (
             <div className="space-y-3.5">
+              {imageError && (
+                <div
+                  data-testid="scanner-image-error"
+                  className="rounded-2xl bg-rose-500/15 border border-rose-400/40 p-3 flex items-start gap-2.5 text-xs text-rose-100"
+                >
+                  <AlertTriangle className="w-4 h-4 text-rose-300 flex-shrink-0 mt-0.5" />
+                  <span>{imageError}</span>
+                </div>
+              )}
+
               {isDrillAfterShotMode && activeDrillStep && (
                 <div className="rounded-2xl bg-emerald-950/35 border border-emerald-500/30 p-3 text-xs text-emerald-100">
                   <div className="font-semibold text-emerald-300 mb-0.5">
@@ -630,14 +694,14 @@ export default function TableScannerModal({
                   type="button"
                   data-testid="scanner-gallery-btn"
                   onClick={() => galleryInputRef.current?.click()}
-                  className="p-5 rounded-2xl bg-zinc-900 hover:bg-zinc-800 border border-white/10 hover:border-white/25 flex flex-col items-center justify-center gap-2 text-center transition-all"
+                  className="p-5 rounded-2xl bg-sky-500/10 hover:bg-sky-500/20 border border-sky-400/35 hover:border-sky-300/60 flex flex-col items-center justify-center gap-2 text-center transition-all"
                 >
-                  <div className="w-12 h-12 rounded-2xl bg-zinc-800 text-sky-300 flex items-center justify-center border border-white/10">
+                  <div className="w-12 h-12 rounded-2xl bg-sky-500/20 text-sky-300 flex items-center justify-center border border-sky-400/35 shadow-lg">
                     <ImageIcon className="w-6 h-6" />
                   </div>
-                  <div className="text-sm font-bold text-white">Upload Existing Photo</div>
-                  <div className="text-xs text-zinc-400">
-                    Pick any pool table picture from your camera roll
+                  <div className="text-sm font-bold text-white">Import Existing Photo</div>
+                  <div className="text-xs text-zinc-300">
+                    Analyze any pool table picture from your phone gallery
                   </div>
                 </button>
               </div>
@@ -663,6 +727,42 @@ export default function TableScannerModal({
           {/* STEP 2: 4-CORNER PERSPECTIVE ALIGNMENT */}
           {phase === 'align' && photoSrc && (
             <div className="space-y-3">
+              {/* Photo Suitability Feedback Banner */}
+              <div
+                data-testid="scanner-photo-quality"
+                className={`rounded-2xl border px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs ${
+                  photoQuality.tier === 'good'
+                    ? 'bg-emerald-500/10 border-emerald-400/35 text-emerald-100'
+                    : photoQuality.tier === 'fair'
+                    ? 'bg-amber-500/12 border-amber-400/35 text-amber-100'
+                    : 'bg-rose-500/12 border-rose-400/40 text-rose-100'
+                }`}
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  {photoQuality.tier === 'good' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-300 flex-shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle
+                      className={`w-4 h-4 flex-shrink-0 mt-0.5 ${
+                        photoQuality.tier === 'fair' ? 'text-amber-300' : 'text-rose-300'
+                      }`}
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <div className="font-semibold">{photoQuality.label}</div>
+                    <div className="text-[11px] opacity-85 leading-snug">{photoQuality.hint}</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="scanner-choose-different-btn"
+                  onClick={() => galleryInputRef.current?.click()}
+                  className="h-7 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-[11px] font-semibold text-white whitespace-nowrap"
+                >
+                  Choose Different Photo
+                </button>
+              </div>
+
               <div className="relative flex justify-center">
                 <div
                   ref={alignContainerRef}
@@ -828,6 +928,44 @@ export default function TableScannerModal({
           {/* STEP 3: VERIFY & 1-TAP BALL CORRECTION */}
           {phase === 'verify' && warpedDataUrl && (
             <div className="space-y-3.5">
+              {/* Photo Suitability Quality Banner */}
+              <div
+                data-testid="scanner-photo-quality"
+                className={`rounded-2xl border px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs ${
+                  photoQuality.tier === 'good'
+                    ? 'bg-emerald-500/10 border-emerald-400/35 text-emerald-100'
+                    : photoQuality.tier === 'fair'
+                    ? 'bg-amber-500/12 border-amber-400/35 text-amber-100'
+                    : 'bg-rose-500/12 border-rose-400/40 text-rose-100'
+                }`}
+              >
+                <div className="flex items-start gap-2 min-w-0">
+                  {photoQuality.tier === 'good' ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-300 flex-shrink-0 mt-0.5" />
+                  ) : (
+                    <AlertTriangle
+                      className={`w-4 h-4 flex-shrink-0 mt-0.5 ${
+                        photoQuality.tier === 'fair' ? 'text-amber-300' : 'text-rose-300'
+                      }`}
+                    />
+                  )}
+                  <div className="min-w-0">
+                    <div className="font-semibold">{photoQuality.label}</div>
+                    <div className="text-[11px] opacity-85 leading-snug">{photoQuality.hint}</div>
+                  </div>
+                </div>
+                {photoQuality.tier === 'poor' && (
+                  <button
+                    type="button"
+                    data-testid="scanner-choose-different-btn"
+                    onClick={() => galleryInputRef.current?.click()}
+                    className="h-7 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-[11px] font-semibold text-white whitespace-nowrap"
+                  >
+                    Choose Different Photo
+                  </button>
+                )}
+              </div>
+
               {/* Auto-Corner Status + Auto Cloth-Color Sync Bar */}
               <div className="flex items-center justify-between gap-2 flex-wrap rounded-xl bg-zinc-900/80 border border-white/10 px-3 py-2">
                 <div className="flex items-center gap-2 flex-wrap text-xs">

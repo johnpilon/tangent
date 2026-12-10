@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { ChevronDown, Dices, Trash2 } from 'lucide-react';
+import { useRef, useState } from 'react';
+import { Dices, Trash2, X } from 'lucide-react';
 import type { BallStyleId, BallType } from '@/types/tangent';
 import Ball from './Ball';
 
@@ -32,7 +32,6 @@ interface RackDragState {
   clientY: number;
   isLifted: boolean;
   isTouch: boolean;
-  abortedToScroll: boolean;
 }
 
 interface BallRackProps {
@@ -46,10 +45,12 @@ interface BallRackProps {
   onToggleBall: (ballType: BallType) => void;
   onDropFromRack: (ballType: BallType, clientX: number, clientY: number) => void;
   onRackLiftChange?: (lifting: boolean) => void;
-  /** Throw the balls to random spots (shows a dice button at the front of the tray) */
+  /** Throw the balls to random spots (shows a dice button in the tray bar) */
   onRandomize?: () => void;
   /** 1-tap quick rack presets (8-Ball / 9-Ball / 10-Ball / Snooker) */
   onQuickRack?: (preset: QuickRackPreset) => void;
+  /** Compact close button callback for the floating rack grid */
+  onClose?: () => void;
 }
 
 export default function BallRack({
@@ -65,31 +66,18 @@ export default function BallRack({
   onRackLiftChange,
   onRandomize,
   onQuickRack,
+  onClose,
 }: BallRackProps) {
   const activeSet = new Set(activeBallTypes);
   const redCountOnTable = activeBallTypes.filter((t) => t === 'red').length;
   const rackBalls = isSnooker ? SNOOKER_BALLS : POOL_BALLS;
   const dragRef = useRef<RackDragState | null>(null);
   const [diceRolls, setDiceRolls] = useState(0);
-  const [quickRackOpen, setQuickRackOpen] = useState(false);
   const [liftedBall, setLiftedBall] = useState<{
     ballType: BallType;
     x: number;
     y: number;
   } | null>(null);
-
-  useEffect(() => {
-    if (isDraggingTableBall) setQuickRackOpen(false);
-  }, [isDraggingTableBall]);
-
-  useEffect(() => {
-    if (!quickRackOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setQuickRackOpen(false);
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [quickRackOpen]);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>, ballType: BallType) => {
     if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -104,21 +92,18 @@ export default function BallRack({
       clientY: e.clientY,
       isLifted: false,
       isTouch,
-      abortedToScroll: false,
     };
 
-    if (!isTouch) {
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLButtonElement>) => {
     const drag = dragRef.current;
-    if (!drag || drag.pointerId !== e.pointerId || drag.abortedToScroll) return;
+    if (!drag || drag.pointerId !== e.pointerId) return;
 
     const dx = e.clientX - drag.startX;
     const dy = e.clientY - drag.startY;
@@ -126,25 +111,14 @@ export default function BallRack({
     drag.clientY = e.clientY;
 
     if (!drag.isLifted) {
-      if (drag.isTouch) {
-        if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy)) {
-          drag.abortedToScroll = true;
-          return;
-        }
-        if (dy < -14 && Math.abs(dy) > Math.abs(dx)) {
-          drag.isLifted = true;
-          try {
-            e.currentTarget.setPointerCapture(e.pointerId);
-          } catch {
-            // ignore
-          }
-          onRackLiftChange?.(true);
-          setLiftedBall({ ballType: drag.ballType, x: e.clientX, y: e.clientY - 38 });
-        }
-      } else if (Math.hypot(dx, dy) > 6) {
+      if (Math.hypot(dx, dy) > 8) {
         drag.isLifted = true;
         onRackLiftChange?.(true);
-        setLiftedBall({ ballType: drag.ballType, x: e.clientX, y: e.clientY });
+        setLiftedBall({
+          ballType: drag.ballType,
+          x: e.clientX,
+          y: drag.isTouch ? e.clientY - 38 : e.clientY,
+        });
       }
     } else {
       e.preventDefault();
@@ -169,7 +143,6 @@ export default function BallRack({
     }
 
     const wasLifted = drag.isLifted;
-    const wasScrolled = drag.abortedToScroll;
     const { ballType, clientX, clientY, isTouch } = drag;
 
     dragRef.current = null;
@@ -178,7 +151,7 @@ export default function BallRack({
 
     if (wasLifted) {
       onDropFromRack(ballType, clientX, isTouch ? clientY - 38 : clientY);
-    } else if (!wasScrolled) {
+    } else {
       onToggleBall(ballType);
     }
   };
@@ -221,7 +194,7 @@ export default function BallRack({
             : 'px-2 sm:px-4 pb-[max(0.5rem,env(safe-area-inset-bottom))] pt-1'
         } ${liftedBall ? 'opacity-15 pointer-events-none' : 'opacity-100'}`}
       >
-        <div className="mx-auto max-w-3xl relative">
+        <div className="mx-auto max-w-md md:max-w-xl relative">
           {isDraggingTableBall ? (
             <div
               data-testid="remove-drop-zone"
@@ -237,85 +210,63 @@ export default function BallRack({
               </span>
             </div>
           ) : (
-            <div className="relative">
-              {/* 1-tap Quick Rack Popover Chip Strip */}
-              {quickRackOpen && onQuickRack && (
-                <>
-                  <div
-                    aria-hidden="true"
-                    onPointerDown={() => setQuickRackOpen(false)}
-                    className="fixed inset-0 z-30"
-                  />
-                  <div
-                    data-testid="quick-rack-popover"
-                    onPointerDown={(e) => e.stopPropagation()}
-                    className="absolute bottom-full left-0 mb-1.5 z-40 flex items-center gap-1 p-1 rounded-2xl bg-zinc-950/95 border border-emerald-400/40 backdrop-blur-xl shadow-2xl"
-                  >
-                    {QUICK_RACK_ITEMS.map((item) => (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              className="rounded-2xl bg-zinc-950/90 border border-white/15 backdrop-blur-xl shadow-2xl overflow-hidden"
+            >
+              {/* Inline Tray Bar: Random Dice + 1-Tap Quick Rack Chips + Compact Close */}
+              {(onRandomize || onQuickRack || onClose) && (
+                <div className="flex items-center justify-between gap-1.5 px-2 py-1.5 border-b border-white/10 bg-zinc-900/55">
+                  <div className="flex items-center gap-1 min-w-0 flex-wrap">
+                    {onRandomize && (
                       <button
-                        key={item.id}
                         type="button"
-                        data-testid={`quick-rack-${item.id}`}
+                        data-testid="randomize-layout-button"
+                        aria-label="Randomize ball layout"
+                        title="Randomize: throw the balls to new random spots"
                         onClick={() => {
-                          onQuickRack(item.id);
-                          setQuickRackOpen(false);
+                          setDiceRolls((n) => n + 1);
+                          onRandomize();
                         }}
-                        className="h-7 px-2.5 rounded-xl bg-zinc-900 hover:bg-emerald-500 hover:text-zinc-950 border border-white/10 text-[11px] font-bold text-zinc-100 whitespace-nowrap transition-colors"
+                        className="h-7 px-2 rounded-xl bg-sky-500/18 hover:bg-sky-500/28 border border-sky-400/30 text-sky-200 flex items-center gap-1 text-[10.5px] font-bold flex-shrink-0 transition-colors"
                       >
-                        {item.label}
+                        <Dices
+                          className="w-3.5 h-3.5 transition-transform duration-300 ease-out"
+                          style={{ transform: `rotate(${diceRolls * 180}deg)` }}
+                        />
+                        <span className="hidden sm:inline">Random</span>
                       </button>
-                    ))}
+                    )}
+                    {onQuickRack &&
+                      QUICK_RACK_ITEMS.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          data-testid={`quick-rack-${item.id}`}
+                          onClick={() => onQuickRack(item.id)}
+                          className="h-7 px-2 rounded-xl bg-zinc-900 hover:bg-emerald-500 hover:text-zinc-950 border border-white/10 text-[10.5px] font-bold text-zinc-200 whitespace-nowrap transition-colors"
+                        >
+                          {item.label}
+                        </button>
+                      ))}
                   </div>
-                </>
+
+                  {onClose && (
+                    <button
+                      type="button"
+                      data-testid="rack-close-button"
+                      aria-label="Close ball tray"
+                      onClick={onClose}
+                      className="w-7 h-7 rounded-xl bg-white/5 hover:bg-white/12 text-zinc-400 hover:text-white flex items-center justify-center flex-shrink-0 transition-colors"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
               )}
 
-              <div className="relative rounded-2xl bg-zinc-950/82 border border-white/15 backdrop-blur-xl shadow-2xl overflow-hidden flex items-stretch">
-                {onRandomize && (
-                  <button
-                    type="button"
-                    data-testid="randomize-layout-button"
-                    aria-label="Randomize ball layout"
-                    title="Randomize: throw the balls to new random spots"
-                    onClick={() => {
-                      setDiceRolls((n) => n + 1);
-                      setQuickRackOpen(false);
-                      onRandomize();
-                    }}
-                    className="flex-shrink-0 w-11 flex items-center justify-center border-r border-white/10 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 active:bg-sky-500/35 transition-colors"
-                  >
-                    <Dices
-                      className="w-5 h-5 transition-transform duration-300 ease-out"
-                      style={{ transform: `rotate(${diceRolls * 180}deg)` }}
-                    />
-                  </button>
-                )}
-                {onQuickRack && (
-                  <button
-                    type="button"
-                    data-testid="quick-rack-toggle"
-                    aria-expanded={quickRackOpen}
-                    aria-label="Quick rack presets"
-                    title="1-tap 8-Ball, 9-Ball, 10-Ball, or Snooker rack"
-                    onClick={() => setQuickRackOpen((v) => !v)}
-                    className={`flex-shrink-0 px-2.5 flex items-center justify-center gap-0.5 border-r border-white/10 text-[11px] font-bold transition-colors whitespace-nowrap ${
-                      quickRackOpen
-                        ? 'bg-emerald-500 text-zinc-950'
-                        : 'bg-emerald-500/12 text-emerald-200 hover:bg-emerald-500/22'
-                    }`}
-                  >
-                    <span>Rack</span>
-                    <ChevronDown
-                      className={`w-3.5 h-3.5 transition-transform duration-150 ${
-                        quickRackOpen ? 'rotate-180' : ''
-                      }`}
-                    />
-                  </button>
-                )}
-                <div className="relative flex-1 min-w-0">
-              <div className="pointer-events-none absolute inset-y-0 left-0 w-4 bg-gradient-to-r from-zinc-900/95 to-transparent z-10 md:hidden" />
-              <div className="pointer-events-none absolute inset-y-0 right-0 w-4 bg-gradient-to-l from-zinc-900/95 to-transparent z-10 md:hidden" />
-
-              <div className="flex items-center md:justify-center gap-0.5 sm:gap-1 px-2 py-1 overflow-x-auto no-scrollbar">
+              {/* Zero-Scroll All-Balls Grid (8x2 for Pool: Cue+1..7 / 8..15; 8x1 for Snooker) */}
+              <div className="grid grid-cols-8 gap-1 px-2 py-1.5 justify-items-center">
                 {rackBalls.map((ballType) => {
                   const isMultiRed = ballType === 'red';
                   const redsRemaining = MAX_SNOOKER_REDS - redCountOnTable;
@@ -336,22 +287,22 @@ export default function BallRack({
                       title={
                         isOnTable
                           ? `${label} is on table — tap to return to rack`
-                          : `Tap or drag up to place ${label}`
+                          : `Tap or drag onto felt to place ${label}`
                       }
                       onPointerDown={(e) => handlePointerDown(e, ballType)}
                       onPointerMove={handlePointerMove}
                       onPointerUp={handlePointerUp}
                       onPointerCancel={handlePointerCancel}
-                      className={`relative flex-shrink-0 w-10 h-10 sm:w-11 sm:h-11 rounded-xl flex items-center justify-center transition-all duration-150 select-none ${
+                      className={`relative w-full max-w-[44px] h-10 sm:h-11 rounded-xl flex items-center justify-center transition-all duration-150 select-none ${
                         isOnTable
                           ? 'opacity-35 hover:opacity-75 hover:bg-white/5'
                           : 'opacity-100 hover:bg-white/10 hover:-translate-y-0.5 active:scale-95'
                       }`}
-                      style={{ touchAction: 'pan-x' }}
+                      style={{ touchAction: 'none' }}
                     >
                       <svg
-                        width="34"
-                        height="34"
+                        width="32"
+                        height="32"
                         viewBox="-17 -17 34 34"
                         className="pointer-events-none"
                       >
@@ -377,8 +328,6 @@ export default function BallRack({
                     </button>
                   );
                 })}
-              </div>
-              </div>
               </div>
             </div>
           )}

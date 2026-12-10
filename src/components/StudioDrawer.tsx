@@ -52,6 +52,9 @@ interface StudioDrawerProps {
   ballCount: number;
   annotationCount: number;
   frameCount: number;
+  previewBalls?: readonly PlacedBall[];
+  hasUnsavedWork?: boolean;
+  defaultSaveTitle?: string;
   tableSizeId: TableSizeId;
   tableBrandId: TableBrandId;
   clothColorId: ClothColorId;
@@ -138,6 +141,9 @@ export default function StudioDrawer({
   ballCount,
   annotationCount,
   frameCount,
+  previewBalls = [],
+  hasUnsavedWork = true,
+  defaultSaveTitle = '',
   tableSizeId,
   tableBrandId,
   clothColorId,
@@ -165,6 +171,7 @@ export default function StudioDrawer({
 }: StudioDrawerProps) {
   const [tab, setTab] = useState<DrawerTab>(initialTab);
   const [diffFilter, setDiffFilter] = useState<'all' | DrillDifficulty>('all');
+  const [catFilter, setCatFilter] = useState<'all' | Drill['category']>('all');
   const [saveName, setSaveName] = useState('');
 
   useEffect(() => {
@@ -173,14 +180,31 @@ export default function StudioDrawer({
 
   if (!open) return null;
 
-  const filteredDrills =
-    diffFilter === 'all'
-      ? BUILT_IN_DRILLS
-      : BUILT_IN_DRILLS.filter((d) => d.difficulty === diffFilter);
+  const DRILL_CATEGORIES: ReadonlyArray<'all' | Drill['category']> = [
+    'all',
+    'Stroke',
+    'Cue Ball Control',
+    'Cut Shots',
+    'Banks',
+    'Patterns',
+    'Safety',
+    'Specialty',
+  ];
+
+  const filteredDrills = BUILT_IN_DRILLS.filter(
+    (d) =>
+      (diffFilter === 'all' || d.difficulty === diffFilter) &&
+      (catFilter === 'all' || d.category === catFilter)
+  );
+
+  const fallbackSaveTitle =
+    defaultSaveTitle && defaultSaveTitle !== 'Untitled Shot'
+      ? defaultSaveTitle
+      : `Shot Layout (${previewBalls.length} balls)`;
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = saveName.trim();
+    const trimmed = saveName.trim() || fallbackSaveTitle;
     if (!trimmed) return;
     onSaveDiagram(trimmed);
     setSaveName('');
@@ -253,22 +277,49 @@ export default function StudioDrawer({
           {/* DRILLS TAB */}
           {tab === 'drills' && (
             <>
-              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                {(['all', 'beginner', 'intermediate', 'advanced'] as const).map((diff) => (
-                  <button
-                    key={diff}
-                    type="button"
-                    onClick={() => setDiffFilter(diff)}
-                    className={`px-3 py-1 rounded-full text-xs font-medium capitalize border transition-colors ${
-                      diffFilter === diff
-                        ? 'bg-white text-zinc-950 border-white'
-                        : 'bg-zinc-900 text-zinc-400 border-white/10 hover:text-white'
-                    }`}
-                  >
-                    {diff}
-                  </button>
-                ))}
+              <div className="space-y-1.5">
+                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                  {(['all', 'beginner', 'intermediate', 'advanced'] as const).map((diff) => (
+                    <button
+                      key={diff}
+                      type="button"
+                      onClick={() => setDiffFilter(diff)}
+                      className={`px-3 py-1 rounded-full text-xs font-medium capitalize border transition-colors whitespace-nowrap ${
+                        diffFilter === diff
+                          ? 'bg-white text-zinc-950 border-white'
+                          : 'bg-zinc-900 text-zinc-400 border-white/10 hover:text-white'
+                      }`}
+                    >
+                      {diff}
+                    </button>
+                  ))}
+                </div>
+
+                {/* Category filter pills */}
+                <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
+                  {DRILL_CATEGORIES.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      data-testid={`drill-cat-${cat.toLowerCase().replace(/\s+/g, '-')}`}
+                      onClick={() => setCatFilter(cat)}
+                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium border transition-colors whitespace-nowrap ${
+                        catFilter === cat
+                          ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/50 font-semibold'
+                          : 'bg-zinc-900/70 text-zinc-400 border-white/10 hover:text-zinc-200'
+                      }`}
+                    >
+                      {cat === 'all' ? `All (${BUILT_IN_DRILLS.length})` : cat}
+                    </button>
+                  ))}
+                </div>
               </div>
+
+              {filteredDrills.length === 0 && (
+                <div className="rounded-2xl border border-dashed border-white/10 p-6 text-center text-xs text-zinc-400">
+                  No drills match that difficulty &amp; category filter.
+                </div>
+              )}
 
               <div className="space-y-2.5">
                 {filteredDrills.map((drill) => {
@@ -439,9 +490,27 @@ export default function StudioDrawer({
                 </button>
               </div>
 
-              <form onSubmit={handleSave} className="space-y-2">
+              <form onSubmit={handleSave} className="space-y-2.5">
+                <div className="flex items-center gap-3 p-2.5 rounded-2xl bg-zinc-900/75 border border-white/10">
+                  <MiniTablePreview
+                    balls={previewBalls}
+                    clothColorId={clothColorId}
+                    ballStyleId={ballStyleId}
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold text-white">
+                      {hasUnsavedWork ? 'Ready to save current table' : 'No balls or markups yet'}
+                    </div>
+                    <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
+                      {previewBalls.length} {previewBalls.length === 1 ? 'ball' : 'balls'} · {annotationCount}{' '}
+                      {annotationCount === 1 ? 'markup' : 'markups'} · {frameCount}{' '}
+                      {frameCount === 1 ? 'frame' : 'frames'}
+                    </div>
+                  </div>
+                </div>
+
                 <label htmlFor="tangent-save-name" className="block text-xs font-medium text-zinc-400">
-                  Save current shot diagram ({frameCount} {frameCount === 1 ? 'frame' : 'frames'})
+                  Save layout name (leave blank for &ldquo;{fallbackSaveTitle}&rdquo;)
                 </label>
                 <div className="flex gap-2">
                   <input
@@ -449,12 +518,12 @@ export default function StudioDrawer({
                     type="text"
                     value={saveName}
                     onChange={(e) => setSaveName(e.target.value)}
-                    placeholder="e.g. League 8-Ball Safety..."
+                    placeholder={fallbackSaveTitle}
                     className="flex-1 px-3 py-2 rounded-xl bg-zinc-900 border border-white/10 focus:border-emerald-500 focus:outline-none text-sm text-white placeholder:text-zinc-500"
                   />
                   <button
                     type="submit"
-                    disabled={!saveName.trim()}
+                    disabled={!hasUnsavedWork && !saveName.trim()}
                     className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 text-sm font-semibold transition-colors"
                   >
                     Save

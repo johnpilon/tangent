@@ -488,6 +488,20 @@ function renderSingleAnnotation(
           transform={`translate(${pos.x}, ${pos.y}) rotate(${counterRotateDeg})`}
           {...selectProps}
         >
+          {isSelected && (
+            <rect
+              x={-pillW / 2 - 4}
+              y={-pillH / 2 - 4}
+              width={pillW + 8}
+              height={pillH + 8}
+              rx={(pillH + 8) / 2}
+              fill="none"
+              stroke="rgba(56, 189, 248, 0.5)"
+              strokeWidth={2.2}
+              strokeDasharray="5 3"
+              data-export-ignore="true"
+            />
+          )}
           <rect
             x={-pillW / 2}
             y={-pillH / 2}

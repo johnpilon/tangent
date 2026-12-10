@@ -198,7 +198,14 @@ export interface DrillStep {
 export interface Drill {
   id: string;
   name: string;
-  category: 'Stroke' | 'Cue Ball Control' | 'Cut Shots' | 'Banks' | 'Patterns';
+  category:
+    | 'Stroke'
+    | 'Cue Ball Control'
+    | 'Cut Shots'
+    | 'Banks'
+    | 'Patterns'
+    | 'Safety'
+    | 'Specialty';
   difficulty: DrillDifficulty;
   summary: string;
   passCriteria: string;
