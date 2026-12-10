@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   BACK_PRIORITY,
   backStackDepth,
@@ -6,11 +6,26 @@ import {
   unwindBackStackTo,
 } from './back-stack';
 
-/** Minimal stand-in for the browser's session history and its Back button. */
+/**
+ * Stand-in for the browser's session history that behaves like Chrome: a
+ * `history.back()` / `go()` is carried out LATER, but aims at the entry worked
+ * out when it was called. Anything pushed in between is not taken into account.
+ */
 function installFakeBrowser() {
   const entries: unknown[] = [null];
   let index = 0;
+  const pending: number[] = [];
   const listeners: Array<(e: { state: unknown }) => void> = [];
+  const flush = () => {
+    while (pending.length > 0) {
+      index = pending.shift()!;
+      for (const l of [...listeners]) l({ state: entries[index] });
+    }
+  };
+  const go = (delta: number) => {
+    const target = Math.max(0, Math.min(entries.length - 1, index + delta));
+    if (target !== index) pending.push(target);
+  };
   const fake = {
     history: {
       get state() {
@@ -21,11 +36,8 @@ function installFakeBrowser() {
         entries.push(state);
         index++;
       },
-      back() {
-        if (index === 0) return;
-        index--;
-        for (const l of [...listeners]) l({ state: entries[index] });
-      },
+      back: () => go(-1),
+      go,
     },
     addEventListener(type: string, fn: (e: { state: unknown }) => void) {
       if (type === 'popstate') listeners.push(fn);
@@ -33,8 +45,14 @@ function installFakeBrowser() {
   };
   (globalThis as unknown as { window: unknown }).window = fake;
   return {
-    pressBack: () => fake.history.back(),
-    /** How many more Back presses before the browser would leave the app */
+    /** The user presses the phone's Back button */
+    pressBack() {
+      go(-1);
+      flush();
+    },
+    /** Let the browser carry out any history moves the app asked for */
+    flush,
+    /** How many Back presses before the browser would leave the app */
     get stepsToExit() {
       return index;
     },
@@ -45,9 +63,24 @@ describe('Android Back button', () => {
   // The module registers its popstate listener once, on the first window it sees.
   const browser = installFakeBrowser();
 
+  /** Let the app reach a quiet moment and tidy its history */
+  const settle = () => {
+    vi.advanceTimersByTime(400);
+    browser.flush();
+    vi.advanceTimersByTime(400);
+    browser.flush();
+  };
+
   beforeEach(() => {
+    vi.useFakeTimers();
     unwindBackStackTo(0);
+    settle();
     while (browser.stepsToExit > 0) browser.pressBack();
+    settle();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
   });
 
   it('closes the panel that was opened last, then the one under it, and only then leaves', () => {
@@ -64,12 +97,31 @@ describe('Android Back button', () => {
     expect(backStackDepth()).toBe(0);
   });
 
+  it('opening a view in the same instant another panel closes keeps the new view open', () => {
+    // Exactly what the AR buttons do: the wheel closes and the AR view opens in one tap.
+    const closed: string[] = [];
+    const releaseWheel = pushBackLayer(() => closed.push('wheel'));
+    releaseWheel();
+    pushBackLayer(() => closed.push('AR view'), BACK_PRIORITY.fullView);
+    browser.flush();
+    settle();
+
+    expect(closed).toEqual([]); // the AR view was NOT closed behind the user's back
+    expect(backStackDepth()).toBe(1);
+    expect(browser.stepsToExit).toBe(1);
+
+    browser.pressBack();
+    expect(closed).toEqual(['AR view']);
+    expect(browser.stepsToExit).toBe(0);
+  });
+
   it('closing a panel with its own button uses up its Back step', () => {
     const closed: string[] = [];
     pushBackLayer(() => closed.push('drills'));
     const releaseSpin = pushBackLayer(() => closed.push('spin pad'));
 
     releaseSpin(); // tapped away / pressed X
+    settle();
     expect(closed).toEqual([]); // nothing else was closed by that
     expect(browser.stepsToExit).toBe(1);
 
@@ -84,11 +136,27 @@ describe('Android Back button', () => {
     pushBackLayer(() => closed.push('wheel'));
 
     releaseDrawer();
+    settle();
     expect(closed).toEqual([]);
     expect(backStackDepth()).toBe(1);
     browser.pressBack();
     expect(closed).toEqual(['wheel']);
     expect(browser.stepsToExit).toBe(0);
+  });
+
+  it('a panel opened while history is being tidied still gets its Back step', () => {
+    const closed: string[] = [];
+    const releaseA = pushBackLayer(() => closed.push('A'));
+    releaseA();
+    vi.advanceTimersByTime(400); // the app asks the browser to drop the spare entry...
+    pushBackLayer(() => closed.push('B')); // ...and the user opens something before it has
+    browser.flush();
+    settle();
+
+    expect(closed).toEqual([]);
+    expect(browser.stepsToExit).toBe(1);
+    browser.pressBack();
+    expect(closed).toEqual(['B']);
   });
 
   it('a full-screen view closes before the mode underneath it, whichever registered first', () => {

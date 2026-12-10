@@ -363,7 +363,12 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     }
   }, []);
 
+  // Bumped on every close, so a camera that finishes starting after the view was closed is
+  // switched straight off again instead of being left running with nothing on screen.
+  const closeCountRef = useRef(0);
+
   const closeAll = useCallback(() => {
+    closeCountRef.current++;
     stopCameraStream();
     if (xrSessionRef.current) {
       xrSessionRef.current.stop();
@@ -451,6 +456,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         return;
       }
 
+      const closesAtStart = closeCountRef.current;
       try {
         // Full-HD stream: the live view tracks on a small copy, snapshots read the full frame
         const stream = await navigator.mediaDevices.getUserMedia({
@@ -461,6 +467,10 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
           },
           audio: false,
         });
+        if (closeCountRef.current !== closesAtStart) {
+          for (const t of stream.getTracks()) t.stop();
+          return;
+        }
         streamRef.current = stream;
         const { capabilities, settings } = readCameraCapabilities(stream.getVideoTracks()[0]);
         setCamCaps(capabilities);
@@ -470,6 +480,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         setAutoLight(true);
         setEngine('camera');
       } catch {
+        if (closeCountRef.current !== closesAtStart) return;
         setStatusBanner('Camera unavailable — showing the practice simulator');
         startSimFallback(targets);
       }
