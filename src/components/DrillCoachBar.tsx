@@ -82,9 +82,9 @@ export default function DrillCoachBar({
   const shotMode = step.cueTip.shotMode ?? 'standard';
   const modeSuffix =
     shotMode === 'jump'
-      ? ` · ⚡ Jump ${elevDeg}°`
+      ? ` · Jump ${elevDeg}°`
       : shotMode === 'masse'
-        ? ` · 🌀 Massé ${elevDeg}°`
+        ? ` · Massé ${elevDeg}°`
         : elevDeg > 12
           ? ` · ${describeCueElevation(elevDeg)}`
           : '';
@@ -102,7 +102,7 @@ export default function DrillCoachBar({
       )}
 
       <div
-        className={`fixed top-[calc(max(0.4rem,env(safe-area-inset-top))+42px)] inset-x-0 px-2 sm:px-4 pointer-events-none flex flex-col items-center gap-1.5 transition-opacity duration-150 ${
+        className={`fixed top-[max(0.4rem,env(safe-area-inset-top))] md:top-[calc(max(0.4rem,env(safe-area-inset-top))+42px)] inset-x-0 px-2 sm:px-4 pointer-events-none flex flex-col items-center gap-1.5 transition-opacity duration-150 ${
           expanded ? 'z-50 opacity-100' : faded ? 'z-30 opacity-15' : 'z-30 opacity-100'
         }`}
       >
@@ -164,7 +164,7 @@ export default function DrillCoachBar({
               onClick={onRecordMade}
               title="Log a Made shot"
               aria-label="Log made shot"
-              className="w-7 h-7 rounded-full bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/40 text-emerald-200 flex items-center justify-center transition-colors"
+              className="w-7 h-7 rounded-full bg-felt-500/20 hover:bg-felt-500/35 border border-felt-400/40 text-felt-200 flex items-center justify-center transition-colors"
             >
               <Check className="w-3.5 h-3.5 stroke-[2.5]" />
             </button>
@@ -183,7 +183,7 @@ export default function DrillCoachBar({
               <span className="px-1.5 text-[10.5px] font-semibold text-zinc-200 tabular-nums whitespace-nowrap">
                 {progress.made}/{total}
                 {progress.streak >= 2 && (
-                  <span className="text-amber-300 ml-0.5">🔥{progress.streak}</span>
+                  <span className="text-amber-300 ml-1">×{progress.streak} run</span>
                 )}
               </span>
             )}
@@ -222,7 +222,7 @@ export default function DrillCoachBar({
             onPointerDown={(e) => e.stopPropagation()}
             className={`pointer-events-auto max-w-[min(560px,calc(100vw-16px))] px-3 py-1.5 rounded-2xl border backdrop-blur-xl shadow-2xl flex items-center justify-between gap-2 text-xs ${
               scanGrade.passed
-                ? 'bg-emerald-950/90 border-emerald-400/45 text-emerald-100'
+                ? 'bg-felt-950/90 border-felt-400/45 text-felt-100'
                 : 'bg-amber-950/90 border-amber-400/45 text-amber-100'
             }`}
           >
@@ -320,7 +320,7 @@ export default function DrillCoachBar({
                             }`}
                           >
                             ✓{stat.made}
-                            {stat.streak >= 2 ? ` 🔥${stat.streak}` : ''}
+                            {stat.streak >= 2 ? ` ×${stat.streak}` : ''}
                           </span>
                         )}
                       </button>

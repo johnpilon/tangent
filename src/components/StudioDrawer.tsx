@@ -1,18 +1,5 @@
-import { useEffect, useState } from 'react';
-import {
-  Bookmark,
-  Check,
-  Download,
-  Grid3X3,
-  LayoutGrid,
-  Link2,
-  Palette,
-  Shuffle,
-  Sparkles,
-  Target,
-  Trash2,
-  X,
-} from 'lucide-react';
+import { useEffect, useState, type ReactNode } from 'react';
+import { Check, Download, Link2, Save, Shuffle, Trash2, X } from 'lucide-react';
 import type {
   BallStyleId,
   ClothColorId,
@@ -81,28 +68,40 @@ interface StudioDrawerProps {
   onToggleDiamondGrid: () => void;
 }
 
-const DIFF_STYLE: Record<DrillDifficulty, { label: string; cls: string }> = {
-  beginner: { label: 'Beginner', cls: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30' },
-  intermediate: { label: 'Intermediate', cls: 'bg-amber-500/15 text-amber-300 border-amber-500/30' },
-  advanced: { label: 'Advanced', cls: 'bg-rose-500/15 text-rose-300 border-rose-500/30' },
+const DIFF_LEVEL: Record<DrillDifficulty, { label: string; pips: number }> = {
+  beginner: { label: 'Beginner', pips: 1 },
+  intermediate: { label: 'Intermediate', pips: 2 },
+  advanced: { label: 'Advanced', pips: 3 },
 };
 
-function MiniTablePreview({
+const DRILL_CATEGORIES: ReadonlyArray<Drill['category']> = [
+  'Stroke',
+  'Cue Ball Control',
+  'Cut Shots',
+  'Banks',
+  'Patterns',
+  'Safety',
+  'Specialty',
+];
+
+export function MiniTablePreview({
   balls,
   clothColorId,
   ballStyleId,
+  className = 'w-20 h-[44px] flex-shrink-0',
 }: {
   balls: readonly PlacedBall[];
   clothColorId: ClothColorId;
   ballStyleId: BallStyleId;
+  className?: string;
 }) {
   const feltFill = CLOTH_COLORS[clothColorId].previewFelt;
   return (
     <svg
       viewBox={`0 0 ${TABLE_ARTWORK.width} ${TABLE_ARTWORK.height}`}
-      className="w-20 h-[44px] flex-shrink-0 rounded-md overflow-hidden border border-amber-900/60 bg-[#521a09]"
+      className={`${className} block rounded-[5px] overflow-hidden bg-[#4a1808]`}
     >
-      <rect x="0" y="0" width={TABLE_ARTWORK.width} height={TABLE_ARTWORK.height} fill="#5c1d09" />
+      <rect x="0" y="0" width={TABLE_ARTWORK.width} height={TABLE_ARTWORK.height} fill="#54200d" />
       <rect
         x={TABLE_ARTWORK.felt.left - 18}
         y={TABLE_ARTWORK.felt.top - 18}
@@ -120,7 +119,7 @@ function MiniTablePreview({
         fill={feltFill}
       />
       {TABLE_ARTWORK.pockets.map((p) => (
-        <circle key={p.id} cx={p.x} cy={p.y} r={p.radius * 1.15} fill="#090b0f" />
+        <circle key={p.id} cx={p.x} cy={p.y} r={p.radius * 1.15} fill="#0e0d0b" />
       ))}
       {balls.map((b) => {
         const px = feltToTablePx({ u: b.u, v: b.v });
@@ -133,6 +132,95 @@ function MiniTablePreview({
     </svg>
   );
 }
+
+/** Difficulty as one to three chalk marks rather than a coloured badge */
+export function LevelPips({ level }: { level: DrillDifficulty }) {
+  const { pips, label } = DIFF_LEVEL[level];
+  return (
+    <span className="inline-flex items-center gap-[3px]" role="img" aria-label={label} title={label}>
+      {[1, 2, 3].map((n) => (
+        <span
+          key={n}
+          className={`w-[5px] h-[9px] rounded-[1px] ${n <= pips ? 'bg-emerald-300' : 'bg-zinc-700'}`}
+        />
+      ))}
+    </span>
+  );
+}
+
+function SectionLabel({ children, aside }: { children: ReactNode; aside?: ReactNode }) {
+  return (
+    <div className="flex items-baseline justify-between gap-3 border-b border-zinc-800 pb-1.5">
+      <h3 className="uppercase text-[13px] tracking-[0.09em] text-zinc-300 flex-shrink-0">{children}</h3>
+      {aside && <span className="text-[11px] text-zinc-500 tabular-nums truncate">{aside}</span>}
+    </div>
+  );
+}
+
+/** Joined button row: one choice out of a few, all of them visible at once */
+function Segmented<T extends string>({
+  options,
+  value,
+  onChange,
+  testIdPrefix,
+}: {
+  options: ReadonlyArray<{ id: T; label: string; sub?: string }>;
+  value: T;
+  onChange: (id: T) => void;
+  testIdPrefix?: string;
+}) {
+  return (
+    <div
+      className="grid rounded-lg border border-zinc-700 overflow-hidden bg-zinc-900"
+      style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
+    >
+      {options.map((opt, i) => {
+        const active = opt.id === value;
+        return (
+          <button
+            key={opt.id}
+            type="button"
+            data-testid={testIdPrefix ? `${testIdPrefix}-${opt.id}` : undefined}
+            aria-pressed={active}
+            onClick={() => onChange(opt.id)}
+            className={`min-h-[42px] px-1.5 py-1.5 text-center transition-colors ${
+              i > 0 ? 'border-l border-zinc-700' : ''
+            } ${active ? 'bg-emerald-300 text-zinc-950' : 'text-zinc-300 hover:bg-zinc-800'}`}
+          >
+            <span className="block text-[13px] font-semibold leading-tight">{opt.label}</span>
+            {opt.sub && (
+              <span
+                className={`block text-[10.5px] leading-tight mt-0.5 ${
+                  active ? 'text-zinc-800' : 'text-zinc-500'
+                }`}
+              >
+                {opt.sub}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+const CARD = 'rounded-xl border bg-zinc-900 text-left transition-colors active:bg-zinc-800';
+const OUTLINE_BUTTON =
+  'flex items-center justify-center gap-2 rounded-lg border border-zinc-600 text-zinc-100 text-[13px] font-semibold hover:bg-zinc-800';
+
+const RACK_TITLES: Record<string, string> = {
+  '8-Ball': '8-Ball Triangle Rack',
+  '9-Ball': '9-Ball Diamond Rack',
+  '10-Ball': '10-Ball Triangle Rack',
+  Snooker: 'Full Snooker Setup (12ft)',
+};
+
+const TABS: ReadonlyArray<{ id: DrawerTab; label: string }> = [
+  { id: 'drills', label: 'Drills' },
+  { id: 'racks', label: 'Racks' },
+  { id: 'saved', label: 'Saved' },
+  { id: 'table', label: 'Table' },
+];
 
 export default function StudioDrawer({
   open,
@@ -171,7 +259,6 @@ export default function StudioDrawer({
 }: StudioDrawerProps) {
   const [tab, setTab] = useState<DrawerTab>(initialTab);
   const [diffFilter, setDiffFilter] = useState<'all' | DrillDifficulty>('all');
-  const [catFilter, setCatFilter] = useState<'all' | Drill['category']>('all');
   const [saveName, setSaveName] = useState('');
 
   useEffect(() => {
@@ -180,22 +267,12 @@ export default function StudioDrawer({
 
   if (!open) return null;
 
-  const DRILL_CATEGORIES: ReadonlyArray<'all' | Drill['category']> = [
-    'all',
-    'Stroke',
-    'Cue Ball Control',
-    'Cut Shots',
-    'Banks',
-    'Patterns',
-    'Safety',
-    'Specialty',
-  ];
-
-  const filteredDrills = BUILT_IN_DRILLS.filter(
-    (d) =>
-      (diffFilter === 'all' || d.difficulty === diffFilter) &&
-      (catFilter === 'all' || d.category === catFilter)
-  );
+  const drillGroups = DRILL_CATEGORIES.map((category) => ({
+    category,
+    drills: BUILT_IN_DRILLS.filter(
+      (d) => d.category === category && (diffFilter === 'all' || d.difficulty === diffFilter)
+    ),
+  })).filter((g) => g.drills.length > 0);
 
   const fallbackSaveTitle =
     defaultSaveTitle && defaultSaveTitle !== 'Untitled Shot'
@@ -210,562 +287,505 @@ export default function StudioDrawer({
     setSaveName('');
   };
 
+  const isSnooker = tableSizeId === '12ft-snooker';
+  const poolSize = (fallback: TableSizeId) => (isSnooker ? fallback : tableSizeId);
+  const forcedSize = (fallback: TableSizeId) => (isSnooker ? fallback : undefined);
+  const racks: Array<{ name: string; desc: string; balls: PlacedBall[]; forceSize?: TableSizeId }> = [
+    {
+      name: '8-Ball',
+      desc: 'Full triangle on the foot spot',
+      balls: generateEightBallRack(poolSize('8ft')),
+      forceSize: forcedSize('8ft'),
+    },
+    {
+      name: '9-Ball',
+      desc: 'Diamond, 1 on the spot, 9 in the middle',
+      balls: generateNineBallRack(poolSize('9ft')),
+      forceSize: forcedSize('9ft'),
+    },
+    {
+      name: '10-Ball',
+      desc: 'Triangle, 10 in the middle of row three',
+      balls: generateTenBallRack(poolSize('9ft')),
+      forceSize: forcedSize('9ft'),
+    },
+    {
+      name: 'Snooker',
+      desc: '15 reds and six colours on their spots',
+      balls: generateSnookerRack(),
+      forceSize: '12ft-snooker',
+    },
+  ];
+
+  const tableSummary = `${ballCount} ${ballCount === 1 ? 'ball' : 'balls'} · ${annotationCount} ${
+    annotationCount === 1 ? 'markup' : 'markups'
+  } · ${frameCount} ${frameCount === 1 ? 'shot' : 'shots'}`;
+
   return (
     <div
-      className="fixed inset-0 z-50 flex items-end md:items-stretch md:justify-end bg-black/65 backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-end md:items-stretch md:justify-end bg-black/70"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
       <div
         role="dialog"
-        aria-label="Tangent Studio Library"
-        className="w-full md:w-[410px] max-h-[86dvh] md:max-h-full bg-zinc-950 border-t md:border-t-0 md:border-l border-white/10 rounded-t-3xl md:rounded-none shadow-2xl flex flex-col overflow-hidden"
+        aria-label="Tangent Library"
+        className="w-full md:w-[430px] max-h-[88dvh] md:max-h-full bg-zinc-950 border-t md:border-t-0 md:border-l border-zinc-700 rounded-t-2xl md:rounded-none shadow-2xl flex flex-col overflow-hidden"
       >
-        <div className="md:hidden flex justify-center pt-2.5 pb-1">
-          <div className="w-10 h-1 rounded-full bg-zinc-700" />
+        <div className="md:hidden flex justify-center pt-2">
+          <div className="w-9 h-[3px] rounded-full bg-zinc-700" />
         </div>
 
-        <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/10">
-          <div>
-            <h2 className="text-base font-semibold text-white tracking-tight">Tangent Library</h2>
-            <p className="text-xs text-zinc-400">
-              {ballCount} {ballCount === 1 ? 'ball' : 'balls'} · {annotationCount}{' '}
-              {annotationCount === 1 ? 'markup' : 'markups'} · {frameCount}{' '}
-              {frameCount === 1 ? 'frame' : 'frames'}
-            </p>
+        <div className="flex items-end justify-between gap-3 px-4 pt-2.5 md:pt-4">
+          <div className="min-w-0">
+            <h2 className="font-display text-[26px] leading-none font-semibold text-emerald-100">
+              Library
+            </h2>
+            <p className="text-[12px] text-zinc-500 mt-1 truncate">On the table: {tableSummary}</p>
           </div>
           <button
             type="button"
             onClick={onClose}
-            aria-label="Close drawer"
-            className="w-8 h-8 rounded-full bg-white/5 hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white"
+            aria-label="Close library"
+            className="w-9 h-9 -mr-1 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800"
           >
-            <X className="w-4 h-4" />
+            <X className="w-5 h-5" />
           </button>
         </div>
 
-        {/* Tabs */}
-        <div className="px-4 pt-3 pb-2">
-          <div className="grid grid-cols-4 gap-1 p-1 rounded-xl bg-zinc-900 border border-white/5">
-            {(
-              [
-                { id: 'drills', label: 'Drills', icon: Target },
-                { id: 'racks', label: 'Racks', icon: LayoutGrid },
-                { id: 'saved', label: `Saved`, icon: Bookmark },
-                { id: 'table', label: 'Table', icon: Palette },
-              ] as const
-            ).map(({ id, label, icon: Icon }) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setTab(id)}
-                className={`flex items-center justify-center gap-1 py-2 px-1.5 rounded-lg text-xs font-medium transition-all ${
-                  tab === id
-                    ? 'bg-emerald-500 text-zinc-950 font-semibold shadow-sm'
-                    : 'text-zinc-400 hover:text-zinc-200 hover:bg-white/5'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{label}</span>
-              </button>
-            ))}
-          </div>
+        {/* Tabs: plain words on a rule, the current one underlined in ivory */}
+        <div role="tablist" className="flex gap-5 px-4 mt-2.5 border-b border-zinc-800">
+          {TABS.map(({ id, label }) => (
+            <button
+              key={id}
+              type="button"
+              role="tab"
+              aria-selected={tab === id}
+              data-testid={`library-tab-${id}`}
+              onClick={() => setTab(id)}
+              className={`relative -mb-px pt-1.5 pb-2 uppercase text-[15px] tracking-[0.08em] border-b-2 transition-colors ${
+                tab === id
+                  ? 'text-emerald-100 border-emerald-300'
+                  : 'text-zinc-500 border-transparent hover:text-zinc-300'
+              }`}
+            >
+              {label}
+              {id === 'saved' && savedDiagrams.length > 0 && (
+                <span className="ml-1 text-[11px] tabular-nums text-zinc-500">
+                  {savedDiagrams.length}
+                </span>
+              )}
+            </button>
+          ))}
         </div>
 
-        <div className="flex-1 overflow-y-auto px-4 py-3 space-y-3 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
-          {/* DRILLS TAB */}
+        <div className="flex-1 overflow-y-auto px-4 pt-3.5 pb-[max(1.25rem,env(safe-area-inset-bottom))]">
+          {/* DRILLS */}
           {tab === 'drills' && (
-            <>
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-                  {(['all', 'beginner', 'intermediate', 'advanced'] as const).map((diff) => (
-                    <button
-                      key={diff}
-                      type="button"
-                      onClick={() => setDiffFilter(diff)}
-                      className={`px-3 py-1 rounded-full text-xs font-medium capitalize border transition-colors whitespace-nowrap ${
-                        diffFilter === diff
-                          ? 'bg-white text-zinc-950 border-white'
-                          : 'bg-zinc-900 text-zinc-400 border-white/10 hover:text-white'
-                      }`}
-                    >
-                      {diff}
-                    </button>
-                  ))}
-                </div>
+            <div className="space-y-5">
+              <Segmented
+                testIdPrefix="drill-level"
+                value={diffFilter}
+                onChange={setDiffFilter}
+                options={[
+                  { id: 'all', label: 'All levels' },
+                  { id: 'beginner', label: 'Beginner' },
+                  { id: 'intermediate', label: 'Intermed.' },
+                  { id: 'advanced', label: 'Advanced' },
+                ]}
+              />
 
-                {/* Category filter pills */}
-                <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pb-0.5">
-                  {DRILL_CATEGORIES.map((cat) => (
-                    <button
-                      key={cat}
-                      type="button"
-                      data-testid={`drill-cat-${cat.toLowerCase().replace(/\s+/g, '-')}`}
-                      onClick={() => setCatFilter(cat)}
-                      className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium border transition-colors whitespace-nowrap ${
-                        catFilter === cat
-                          ? 'bg-emerald-500/25 text-emerald-200 border-emerald-400/50 font-semibold'
-                          : 'bg-zinc-900/70 text-zinc-400 border-white/10 hover:text-zinc-200'
-                      }`}
-                    >
-                      {cat === 'all' ? `All (${BUILT_IN_DRILLS.length})` : cat}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {filteredDrills.length === 0 && (
-                <div className="rounded-2xl border border-dashed border-white/10 p-6 text-center text-xs text-zinc-400">
-                  No drills match that difficulty &amp; category filter.
-                </div>
+              {drillGroups.length === 0 && (
+                <p className="py-8 text-center text-sm text-zinc-500">No drills at that level.</p>
               )}
 
-              <div className="space-y-2.5">
-                {filteredDrills.map((drill) => {
-                  const active = activeDrillId === drill.id;
-                  const style = DIFF_STYLE[drill.difficulty];
-                  const prog = drillProgress[drill.id];
-                  const total = prog ? prog.made + prog.missed : 0;
-
-                  return (
-                    <button
-                      key={drill.id}
-                      type="button"
-                      onClick={() => {
-                        onSelectDrill(drill);
-                        onClose();
-                      }}
-                      className={`w-full p-3 rounded-2xl border flex items-center gap-3 text-left transition-all ${
-                        active
-                          ? 'bg-emerald-950/40 border-emerald-500/50'
-                          : 'bg-zinc-900/70 border-white/10 hover:border-white/25'
-                      }`}
-                    >
-                      <MiniTablePreview
-                        balls={drill.steps[0].balls}
-                        clothColorId={clothColorId}
-                        ballStyleId={ballStyleId}
-                      />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span className="text-sm font-semibold text-white truncate">
-                            {drill.name}
-                          </span>
-                          {active && <Check className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />}
-                        </div>
-                        <p className="text-xs text-zinc-400 line-clamp-2 mt-0.5 leading-snug">
-                          {drill.summary}
-                        </p>
-                        <div className="flex items-center gap-1.5 mt-1.5 flex-wrap">
-                          <span className={`text-[10px] font-medium px-2 py-0.5 rounded-full border ${style.cls}`}>
-                            {style.label}
-                          </span>
-                          <span className="text-[10px] px-2 py-0.5 rounded-full bg-white/5 text-zinc-400">
-                            {drill.category}
-                          </span>
-                          <span className="text-[10px] text-zinc-500">
-                            {drill.steps.length} {drill.steps.length === 1 ? 'step' : 'steps'}
-                          </span>
-                          {total > 0 && (
-                            <span className="text-[10px] text-emerald-300 font-medium">
-                              · {Math.round((prog.made / total) * 100)}% ({prog.made}/{total})
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            </>
-          )}
-
-          {/* RACKS TAB */}
-          {tab === 'racks' && (
-            <div className="space-y-2.5">
-              {[
-                {
-                  name: '8-Ball Triangle Rack',
-                  desc: 'Regulation 15-ball tight triangle on the foot spot',
-                  balls: generateEightBallRack(tableSizeId === '12ft-snooker' ? '8ft' : tableSizeId),
-                  forceSize: tableSizeId === '12ft-snooker' ? ('8ft' as TableSizeId) : undefined,
-                },
-                {
-                  name: '9-Ball Diamond Rack',
-                  desc: '1-ball at apex, 9-ball centered on the foot spot',
-                  balls: generateNineBallRack(tableSizeId === '12ft-snooker' ? '9ft' : tableSizeId),
-                  forceSize: tableSizeId === '12ft-snooker' ? ('9ft' as TableSizeId) : undefined,
-                },
-                {
-                  name: '10-Ball Triangle Rack',
-                  desc: '1-ball at apex, 10-ball centered in row 3',
-                  balls: generateTenBallRack(tableSizeId === '12ft-snooker' ? '9ft' : tableSizeId),
-                  forceSize: tableSizeId === '12ft-snooker' ? ('9ft' as TableSizeId) : undefined,
-                },
-                {
-                  name: 'Full Snooker Setup (12ft)',
-                  desc: '15 reds + Yellow, Green, Brown, Blue, Pink & Black on championship spots',
-                  balls: generateSnookerRack(),
-                  forceSize: '12ft-snooker' as TableSizeId,
-                },
-              ].map((preset) => (
-                <button
-                  key={preset.name}
-                  type="button"
-                  onClick={() => {
-                    onApplyRack(preset.name, preset.balls, preset.forceSize);
-                    onClose();
-                  }}
-                  className="w-full p-3 rounded-2xl bg-zinc-900/70 hover:bg-zinc-900 border border-white/10 hover:border-emerald-500/40 flex items-center gap-3 text-left transition-all"
+              {drillGroups.map(({ category, drills }) => (
+                <section
+                  key={category}
+                  data-testid={`drill-cat-${category.toLowerCase().replace(/\s+/g, '-')}`}
+                  className="space-y-2.5"
                 >
-                  <MiniTablePreview
-                    balls={preset.balls}
-                    clothColorId={clothColorId}
-                    ballStyleId={ballStyleId}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-sm font-semibold text-white">{preset.name}</div>
-                    <p className="text-xs text-zinc-400 mt-0.5">{preset.desc}</p>
-                    <span className="inline-block text-[11px] text-zinc-500 mt-1">
-                      {preset.balls.length} balls
-                    </span>
+                  <SectionLabel aside={`${drills.length}`}>{category}</SectionLabel>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {drills.map((drill) => {
+                      const active = activeDrillId === drill.id;
+                      const prog = drillProgress[drill.id];
+                      const total = prog ? prog.made + prog.missed : 0;
+                      const pct = total > 0 ? Math.round((prog.made / total) * 100) : 0;
+                      return (
+                        <button
+                          key={drill.id}
+                          type="button"
+                          data-testid={`drill-card-${drill.id}`}
+                          onClick={() => {
+                            onSelectDrill(drill);
+                            onClose();
+                          }}
+                          className={`${CARD} p-1.5 flex flex-col ${
+                            active ? 'border-emerald-300' : 'border-zinc-800 hover:border-zinc-600'
+                          }`}
+                        >
+                          <div className="relative">
+                            <MiniTablePreview
+                              balls={drill.steps[0].balls}
+                              clothColorId={clothColorId}
+                              ballStyleId={ballStyleId}
+                              className="w-full h-auto"
+                            />
+                            {active && (
+                              <span className="absolute left-1 top-1 px-1.5 py-px rounded-[3px] bg-emerald-200 text-zinc-950 uppercase text-[10px] tracking-wider">
+                                On table
+                              </span>
+                            )}
+                          </div>
+                          <div className="px-1 pt-2 pb-1 flex-1 w-full flex flex-col">
+                            <div className="font-display text-[17px] leading-[1.1] font-semibold text-zinc-50">
+                              {drill.name}
+                            </div>
+                            <p className="text-[11.5px] leading-snug text-zinc-400 mt-1 line-clamp-2">
+                              {drill.summary}
+                            </p>
+                            <div className="mt-auto pt-2 flex items-center gap-2 text-[11px] text-zinc-500">
+                              <LevelPips level={drill.difficulty} />
+                              <span>
+                                {drill.steps.length} {drill.steps.length === 1 ? 'shot' : 'shots'}
+                              </span>
+                              {total > 0 && (
+                                <span className="ml-auto tabular-nums text-zinc-300">
+                                  {prog.made}/{total}
+                                </span>
+                              )}
+                            </div>
+                            {total > 0 && (
+                              <div className="mt-1.5 h-[3px] rounded-full bg-zinc-800 overflow-hidden">
+                                <div className="h-full bg-felt-400" style={{ width: `${pct}%` }} />
+                              </div>
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
                   </div>
-                </button>
+                </section>
               ))}
-
-              <div className="grid grid-cols-2 gap-2.5 pt-1">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onRandomLayout();
-                    onClose();
-                  }}
-                  className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition-colors"
-                >
-                  <Shuffle className="w-4 h-4" />
-                  Random Spread
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onClearAll();
-                    onClose();
-                  }}
-                  className="flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-rose-600/90 text-zinc-200 hover:text-white text-xs font-semibold border border-white/10 transition-colors"
-                >
-                  <Trash2 className="w-4 h-4" />
-                  Empty Table
-                </button>
-              </div>
             </div>
           )}
 
-          {/* SAVED & SHARE TAB */}
-          {tab === 'saved' && (
-            <div className="space-y-4">
-              {/* Quick Export / Share Actions */}
-              <div className="grid grid-cols-2 gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    onExportPng();
-                    onClose();
-                  }}
-                  className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition-colors"
-                >
-                  <Download className="w-4 h-4" />
-                  Export PNG
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onCopyShareLink();
-                    onClose();
-                  }}
-                  className="flex items-center justify-center gap-1.5 py-2.5 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-zinc-100 text-xs font-semibold border border-white/10 transition-colors"
-                >
-                  <Link2 className="w-4 h-4" />
-                  Copy Share Link
-                </button>
-              </div>
+          {/* RACKS */}
+          {tab === 'racks' && (
+            <div className="space-y-5">
+              <section className="space-y-2.5">
+                <SectionLabel>Rack them up</SectionLabel>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {racks.map((preset) => (
+                    <button
+                      key={preset.name}
+                      type="button"
+                      onClick={() => {
+                        onApplyRack(RACK_TITLES[preset.name], preset.balls, preset.forceSize);
+                        onClose();
+                      }}
+                      className={`${CARD} p-1.5 border-zinc-800 hover:border-zinc-600`}
+                    >
+                      <MiniTablePreview
+                        balls={preset.balls}
+                        clothColorId={clothColorId}
+                        ballStyleId={ballStyleId}
+                        className="w-full h-auto"
+                      />
+                      <div className="px-1 pt-2 pb-1">
+                        <div className="font-display text-[17px] leading-[1.1] font-semibold text-zinc-50">
+                          {preset.name}
+                        </div>
+                        <p className="text-[11.5px] leading-snug text-zinc-400 mt-1">{preset.desc}</p>
+                      </div>
+                    </button>
+                  ))}
+                </div>
+              </section>
 
-              <form onSubmit={handleSave} className="space-y-2.5">
-                <div className="flex items-center gap-3 p-2.5 rounded-2xl bg-zinc-900/75 border border-white/10">
+              <section className="space-y-2.5">
+                <SectionLabel>Or start loose</SectionLabel>
+                <div className="grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onRandomLayout();
+                      onClose();
+                    }}
+                    className={`${OUTLINE_BUTTON} h-11`}
+                  >
+                    <Shuffle className="w-4 h-4" />
+                    Scatter the balls
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearAll();
+                      onClose();
+                    }}
+                    className="h-11 flex items-center justify-center gap-2 rounded-lg border border-zinc-700 text-zinc-300 text-[13px] font-semibold hover:border-rose-500 hover:text-rose-300"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    Clear the table
+                  </button>
+                </div>
+              </section>
+            </div>
+          )}
+
+          {/* SAVED */}
+          {tab === 'saved' && (
+            <div className="space-y-5">
+              <section className="space-y-2.5">
+                <SectionLabel aside={tableSummary}>This table</SectionLabel>
+                <form onSubmit={handleSave} className="flex gap-3">
                   <MiniTablePreview
                     balls={previewBalls}
                     clothColorId={clothColorId}
                     ballStyleId={ballStyleId}
+                    className="w-[108px] h-[60px] flex-shrink-0"
                   />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-xs font-semibold text-white">
-                      {hasUnsavedWork ? 'Ready to save current table' : 'No balls or markups yet'}
-                    </div>
-                    <div className="text-[11px] text-zinc-400 mt-0.5 truncate">
-                      {previewBalls.length} {previewBalls.length === 1 ? 'ball' : 'balls'} · {annotationCount}{' '}
-                      {annotationCount === 1 ? 'markup' : 'markups'} · {frameCount}{' '}
-                      {frameCount === 1 ? 'frame' : 'frames'}
-                    </div>
+                  <div className="min-w-0 flex-1 flex flex-col gap-2">
+                    <input
+                      id="tangent-save-name"
+                      type="text"
+                      aria-label="Name for this layout"
+                      value={saveName}
+                      onChange={(e) => setSaveName(e.target.value)}
+                      placeholder={fallbackSaveTitle}
+                      className="w-full h-9 px-2.5 rounded-lg bg-zinc-900 border border-zinc-700 focus:border-emerald-300 focus:outline-none text-sm text-white placeholder:text-zinc-500"
+                    />
+                    <button
+                      type="submit"
+                      data-testid="library-save-button"
+                      disabled={!hasUnsavedWork && !saveName.trim()}
+                      className="h-9 rounded-lg bg-emerald-300 hover:bg-emerald-200 disabled:opacity-40 text-zinc-950 text-[13px] font-semibold flex items-center justify-center gap-1.5"
+                    >
+                      <Save className="w-4 h-4" />
+                      {hasUnsavedWork ? 'Save layout' : 'Nothing to save yet'}
+                    </button>
                   </div>
-                </div>
-
-                <label htmlFor="tangent-save-name" className="block text-xs font-medium text-zinc-400">
-                  Save layout name (leave blank for &ldquo;{fallbackSaveTitle}&rdquo;)
-                </label>
-                <div className="flex gap-2">
-                  <input
-                    id="tangent-save-name"
-                    type="text"
-                    value={saveName}
-                    onChange={(e) => setSaveName(e.target.value)}
-                    placeholder={fallbackSaveTitle}
-                    className="flex-1 px-3 py-2 rounded-xl bg-zinc-900 border border-white/10 focus:border-emerald-500 focus:outline-none text-sm text-white placeholder:text-zinc-500"
-                  />
+                </form>
+                <div className="grid grid-cols-2 gap-2.5">
                   <button
-                    type="submit"
-                    disabled={!hasUnsavedWork && !saveName.trim()}
-                    className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 text-sm font-semibold transition-colors"
+                    type="button"
+                    onClick={() => {
+                      onExportPng();
+                      onClose();
+                    }}
+                    className={`${OUTLINE_BUTTON} h-10`}
                   >
-                    Save
+                    <Download className="w-4 h-4" />
+                    Export image
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onCopyShareLink();
+                      onClose();
+                    }}
+                    className={`${OUTLINE_BUTTON} h-10`}
+                  >
+                    <Link2 className="w-4 h-4" />
+                    Copy share link
                   </button>
                 </div>
-              </form>
+              </section>
 
-              {savedDiagrams.length === 0 ? (
-                <div className="rounded-2xl border border-dashed border-white/10 p-7 text-center">
-                  <Sparkles className="w-6 h-6 text-zinc-600 mx-auto mb-2" />
-                  <p className="text-sm font-medium text-zinc-300">No saved diagrams yet</p>
-                  <p className="text-xs text-zinc-500 mt-1">
-                    Drag balls onto the table, sketch lines or zones, and save shots to revisit anytime.
+              <section className="space-y-2.5">
+                <SectionLabel aside={savedDiagrams.length ? `${savedDiagrams.length}` : undefined}>
+                  Saved layouts
+                </SectionLabel>
+                {savedDiagrams.length === 0 ? (
+                  <p className="py-6 text-center text-[13px] leading-relaxed text-zinc-500">
+                    Nothing saved yet. Set up a shot and save it here to come back to it.
                   </p>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {savedDiagrams.map((item) => (
-                    <div
-                      key={item.id}
-                      className="p-2.5 rounded-2xl bg-zinc-900/70 border border-white/10 hover:border-white/20 flex items-center gap-3"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onLoadDiagram(item);
-                          onClose();
-                        }}
-                        className="flex items-center gap-3 flex-1 text-left min-w-0"
-                      >
-                        <MiniTablePreview
-                          balls={item.frames[0]?.balls ?? []}
-                          clothColorId={item.clothColorId}
-                          ballStyleId={item.ballStyleId}
-                        />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-sm font-semibold text-white truncate">{item.name}</div>
-                          <div className="text-xs text-zinc-400 mt-0.5">
-                            {item.frames[0]?.balls.length ?? 0} balls · {item.frames.length}{' '}
-                            {item.frames.length === 1 ? 'shot' : 'shots'}
+                ) : (
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {savedDiagrams.map((item) => (
+                      <div key={item.id} className={`${CARD} relative p-1.5 border-zinc-800`}>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onLoadDiagram(item);
+                            onClose();
+                          }}
+                          className="block w-full text-left"
+                        >
+                          <MiniTablePreview
+                            balls={item.frames[0]?.balls ?? []}
+                            clothColorId={item.clothColorId}
+                            ballStyleId={item.ballStyleId}
+                            className="w-full h-auto"
+                          />
+                          <div className="px-1 pt-2 pb-1 pr-8">
+                            <div className="font-display text-[17px] leading-[1.1] font-semibold text-zinc-50 truncate">
+                              {item.name}
+                            </div>
+                            <div className="text-[11.5px] text-zinc-400 mt-1">
+                              {item.frames[0]?.balls.length ?? 0} balls · {item.frames.length}{' '}
+                              {item.frames.length === 1 ? 'shot' : 'shots'}
+                            </div>
                           </div>
-                        </div>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDeleteDiagram(item.id)}
-                        aria-label={`Delete ${item.name}`}
-                        className="w-8 h-8 rounded-lg hover:bg-rose-500/20 text-zinc-500 hover:text-rose-400 flex items-center justify-center"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onDeleteDiagram(item.id)}
+                          aria-label={`Delete ${item.name}`}
+                          className="absolute right-1 bottom-1 w-8 h-8 rounded-lg text-zinc-500 hover:text-rose-300 hover:bg-zinc-800 flex items-center justify-center"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
             </div>
           )}
 
-          {/* TABLE CUSTOMIZATION TAB */}
+          {/* TABLE */}
           {tab === 'table' && (
             <div className="space-y-5">
-              {/* Table Brand / Rail Style & Pocket Tightness */}
-              <div className="space-y-2">
-                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                  Table Style & Pocket Tightness
+              <section className="space-y-2.5">
+                <SectionLabel>Size</SectionLabel>
+                <Segmented
+                  testIdPrefix="drawer-table-size"
+                  value={tableSizeId}
+                  onChange={onChangeTableSize}
+                  options={(['7ft', '8ft', '9ft', '12ft-snooker'] as TableSizeId[]).map((id) => ({
+                    id,
+                    label: TABLE_SIZES[id].shortLabel,
+                    sub: TABLE_SIZES[id].subLabel,
+                  }))}
+                />
+                <p className="text-[12px] leading-snug text-zinc-500">
+                  {TABLE_SIZES[tableSizeId].description}
+                </p>
+              </section>
+
+              <section className="space-y-2.5">
+                <SectionLabel>Cloth speed</SectionLabel>
+                <Segmented
+                  testIdPrefix="drawer-cloth-speed"
+                  value={clothSpeedId}
+                  onChange={onChangeClothSpeed}
+                  options={Object.values(CLOTH_SPEEDS).map((preset) => ({
+                    id: preset.id,
+                    label: preset.shortLabel,
+                  }))}
+                />
+                <p className="text-[12px] leading-snug text-zinc-500">
+                  {CLOTH_SPEEDS[clothSpeedId].tagline}
+                </p>
+              </section>
+
+              <section className="space-y-2.5">
+                <SectionLabel aside={CLOTH_COLORS[clothColorId].label}>Cloth colour</SectionLabel>
+                <div className="flex flex-wrap gap-2.5">
+                  {Object.values(CLOTH_COLORS).map((c) => {
+                    const active = clothColorId === c.id;
+                    return (
+                      <button
+                        key={c.id}
+                        type="button"
+                        aria-label={c.label}
+                        aria-pressed={active}
+                        title={c.label}
+                        onClick={() => onChangeClothColor(c.id)}
+                        className={`w-11 h-11 rounded-lg border-2 flex items-center justify-center transition-transform active:scale-95 ${
+                          active ? 'border-emerald-200' : 'border-zinc-800'
+                        }`}
+                        style={{ backgroundColor: c.swatch }}
+                      >
+                        {active && <Check className="w-4 h-4 text-white drop-shadow" />}
+                      </button>
+                    );
+                  })}
                 </div>
-                <div className="space-y-1.5">
+              </section>
+
+              <section className="space-y-2.5">
+                <SectionLabel>Rails and pockets</SectionLabel>
+                <div className="rounded-lg border border-zinc-700 overflow-hidden divide-y divide-zinc-800">
                   {Object.values(TABLE_BRANDS).map((brand) => {
                     const active = tableBrandId === brand.id;
                     return (
                       <button
                         key={brand.id}
                         type="button"
+                        aria-pressed={active}
                         onClick={() => onChangeTableBrand(brand.id)}
-                        className={`w-full p-2.5 rounded-xl border flex items-center gap-2.5 text-left transition-all ${
-                          active
-                            ? 'bg-emerald-950/40 border-emerald-400/60 text-white'
-                            : 'bg-zinc-900/70 border-white/10 hover:border-white/25'
+                        className={`w-full px-3 py-2.5 flex items-center gap-3 text-left ${
+                          active ? 'bg-zinc-800' : 'bg-zinc-900 hover:bg-zinc-800/70'
                         }`}
                       >
                         <span
-                          className="w-6 h-6 rounded-lg border border-white/25 flex-shrink-0"
+                          className="w-5 h-5 rounded-[4px] border border-black/40 flex-shrink-0"
                           style={{ backgroundColor: brand.swatch }}
                         />
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-white">{brand.label}</div>
-                          <div className="text-[11px] text-zinc-400 truncate">{brand.tagline}</div>
-                        </div>
-                        {active && <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Cloth Color */}
-              <div className="space-y-2">
-                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                  Cloth Color
-                </div>
-                <div className="grid grid-cols-2 gap-2">
-                  {(Object.values(CLOTH_COLORS)).map((c) => {
-                    const active = clothColorId === c.id;
-                    return (
-                      <button
-                        key={c.id}
-                        type="button"
-                        onClick={() => onChangeClothColor(c.id)}
-                        className={`flex items-center gap-2.5 p-2.5 rounded-xl border text-left transition-all ${
-                          active
-                            ? 'bg-emerald-950/40 border-emerald-400/60 text-white'
-                            : 'bg-zinc-900/70 border-white/10 text-zinc-300 hover:border-white/25'
-                        }`}
-                      >
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-[13px] font-semibold text-zinc-100">
+                            {brand.label}
+                          </span>
+                          <span className="block text-[11.5px] text-zinc-500 truncate">
+                            {brand.tagline}
+                          </span>
+                        </span>
                         <span
-                          className="w-6 h-6 rounded-full border border-white/25 flex-shrink-0 shadow-inner"
-                          style={{ backgroundColor: c.swatch }}
+                          className={`w-4 h-4 rounded-full border-2 flex-shrink-0 ${
+                            active ? 'border-emerald-200 bg-emerald-300' : 'border-zinc-600'
+                          }`}
                         />
-                        <span className="text-xs font-medium truncate">{c.label}</span>
                       </button>
                     );
                   })}
                 </div>
-              </div>
+              </section>
 
-              {/* Cloth Speed */}
-              <div className="space-y-2">
-                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                  Cloth Speed &amp; Felt Physics
-                </div>
-                <div className="space-y-1.5">
-                  {Object.values(CLOTH_SPEEDS).map((preset) => {
-                    const active = clothSpeedId === preset.id;
-                    return (
-                      <button
-                        key={preset.id}
-                        type="button"
-                        data-testid={`drawer-cloth-speed-${preset.id}`}
-                        onClick={() => onChangeClothSpeed(preset.id)}
-                        className={`w-full p-2.5 rounded-xl border flex items-center justify-between gap-2.5 text-left transition-all ${
-                          active
-                            ? 'bg-emerald-950/40 border-emerald-400/60 text-white'
-                            : 'bg-zinc-900/70 border-white/10 hover:border-white/25'
-                        }`}
-                      >
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs font-semibold text-white">{preset.label}</div>
-                          <div className="text-[11px] text-zinc-400 leading-snug">
-                            {preset.tagline}
-                          </div>
-                        </div>
-                        {active && <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Table Size */}
-              <div className="space-y-2">
-                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                  Table Size & Game (Physical Scale)
-                </div>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {(['7ft', '8ft', '9ft', '12ft-snooker'] as TableSizeId[]).map((sizeId) => {
-                    const spec = TABLE_SIZES[sizeId];
-                    const active = tableSizeId === sizeId;
-                    return (
-                      <button
-                        key={sizeId}
-                        type="button"
-                        onClick={() => onChangeTableSize(sizeId)}
-                        className={`p-2 rounded-xl border text-center transition-all ${
-                          active
-                            ? 'bg-emerald-500 text-zinc-950 border-emerald-400 font-semibold'
-                            : 'bg-zinc-900/70 border-white/10 text-zinc-300 hover:border-white/25'
-                        }`}
-                      >
-                        <div className="text-xs font-bold">{spec.shortLabel}</div>
-                        <div className={`text-[10px] mt-0.5 ${active ? 'text-zinc-900' : 'text-zinc-500'}`}>
-                          {spec.subLabel}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-                <p className="text-[11px] text-zinc-500">
-                  {TABLE_SIZES[tableSizeId].description}
+              <section className="space-y-2.5">
+                <SectionLabel>Ball set</SectionLabel>
+                <Segmented
+                  testIdPrefix="drawer-ball-style"
+                  value={ballStyleId}
+                  onChange={onChangeBallStyle}
+                  options={Object.values(BALL_STYLES).map((st) => ({ id: st.id, label: st.label }))}
+                />
+                <p className="text-[12px] leading-snug text-zinc-500">
+                  {BALL_STYLES[ballStyleId].description}
                 </p>
-              </div>
+              </section>
 
-              {/* Ball Style */}
-              <div className="space-y-2">
-                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                  Ball Set Style
-                </div>
-                <div className="space-y-1.5">
-                  {(Object.values(BALL_STYLES)).map((st) => {
-                    const active = ballStyleId === st.id;
-                    return (
-                      <button
-                        key={st.id}
-                        type="button"
-                        onClick={() => onChangeBallStyle(st.id)}
-                        className={`w-full p-2.5 rounded-xl border flex items-center justify-between text-left transition-all ${
-                          active
-                            ? 'bg-emerald-950/40 border-emerald-400/60'
-                            : 'bg-zinc-900/70 border-white/10 hover:border-white/25'
-                        }`}
-                      >
-                        <div>
-                          <div className="text-xs font-semibold text-white">{st.label}</div>
-                          <div className="text-[11px] text-zinc-400">{st.description}</div>
-                        </div>
-                        {active && <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              {/* Diamond Grid Toggle */}
-              <button
-                type="button"
-                onClick={onToggleDiamondGrid}
-                className={`w-full p-3 rounded-xl border flex items-center justify-between transition-colors ${
-                  showDiamondGrid
-                    ? 'bg-sky-950/40 border-sky-400/50 text-sky-100'
-                    : 'bg-zinc-900/70 border-white/10 text-zinc-300 hover:border-white/25'
-                }`}
-              >
-                <div className="flex items-center gap-2.5">
-                  <Grid3X3 className="w-4 h-4 text-sky-400" />
-                  <div className="text-left">
-                    <div className="text-xs font-semibold">8×4 Diamond Reference Grid</div>
-                    <div className="text-[11px] text-zinc-400">
-                      Align shots & drills precisely to rail diamonds
-                    </div>
-                  </div>
-                </div>
-                <span className="text-xs font-bold">{showDiamondGrid ? 'ON' : 'OFF'}</span>
-              </button>
+              <section className="space-y-2.5">
+                <SectionLabel>Guides</SectionLabel>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={showDiamondGrid}
+                  onClick={onToggleDiamondGrid}
+                  className="w-full flex items-center justify-between gap-3 py-1 text-left"
+                >
+                  <span>
+                    <span className="block text-[13px] font-semibold text-zinc-100">Diamond grid</span>
+                    <span className="block text-[11.5px] text-zinc-500">
+                      Lines from sight to sight, for lining up kicks and banks
+                    </span>
+                  </span>
+                  <span
+                    className={`relative w-11 h-6 rounded-full flex-shrink-0 transition-colors ${
+                      showDiamondGrid ? 'bg-emerald-300' : 'bg-zinc-700'
+                    }`}
+                  >
+                    <span
+                      className={`absolute top-0.5 w-5 h-5 rounded-full bg-zinc-950 transition-all ${
+                        showDiamondGrid ? 'left-[22px]' : 'left-0.5'
+                      }`}
+                    />
+                  </span>
+                </button>
+              </section>
             </div>
           )}
         </div>

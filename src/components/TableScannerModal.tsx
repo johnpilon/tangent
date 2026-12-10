@@ -10,12 +10,11 @@ import {
   Image as ImageIcon,
   Plus,
   RotateCw,
-  Sparkles,
+  ScanLine,
   Trash2,
-  Wand2,
   X,
-  Zap,
 } from 'lucide-react';
+import CueIcon from '@/components/CueIcon';
 import type {
   BallStyleId,
   BallType,
@@ -338,7 +337,7 @@ export default function TableScannerModal({
     const zoom = 2.6;
     const cropSize = size / zoom;
 
-    lCtx.fillStyle = '#090b0f';
+    lCtx.fillStyle = '#0e0d0b';
     lCtx.fillRect(0, 0, size, size);
     lCtx.drawImage(
       sourceCanvasRef.current,
@@ -712,8 +711,8 @@ export default function TableScannerModal({
                 onClick={handleTryDemoPhoto}
                 className="w-full py-3 px-4 rounded-2xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 flex items-center justify-center gap-2 text-xs sm:text-sm font-semibold text-sky-200 transition-colors"
               >
-                <Sparkles className="w-4 h-4 text-sky-300" />
-                <span>Try Sample Skewed Table Photo (Instant Demo)</span>
+                <ImageIcon className="w-4 h-4 text-sky-300" />
+                <span>Try it with a sample photo</span>
               </button>
 
               <div className="rounded-xl bg-zinc-900/70 border border-white/10 p-3 text-[11px] text-zinc-400 leading-relaxed">
@@ -856,7 +855,7 @@ export default function TableScannerModal({
                             cx="0"
                             cy="0"
                             r={handleR}
-                            fill={isActive ? '#34d399' : 'rgba(9, 11, 15, 0.85)'}
+                            fill={isActive ? '#34d399' : 'rgba(14, 13, 11, 0.85)'}
                             stroke="#34d399"
                             strokeWidth={3}
                           />
@@ -867,7 +866,7 @@ export default function TableScannerModal({
                             dominantBaseline="central"
                             fontSize={handleR * 0.72}
                             fontWeight="800"
-                            fill={isActive ? '#090b0f' : '#34d399'}
+                            fill={isActive ? '#0e0d0b' : '#34d399'}
                           >
                             {CORNER_LABELS[idx]}
                           </text>
@@ -918,7 +917,7 @@ export default function TableScannerModal({
                   onClick={handleWarpAndDetect}
                   className="h-10 px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-sm font-bold flex items-center gap-1.5 shadow-lg transition-colors"
                 >
-                  <Wand2 className="w-4 h-4" />
+                  <ScanLine className="w-4 h-4" />
                   <span>{isProcessing ? 'Warping...' : 'Flatten & Detect Balls'}</span>
                 </button>
               </div>
@@ -1156,7 +1155,7 @@ export default function TableScannerModal({
                       onClick={() => handleConfirmImport(true)}
                       className="h-10 px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-sm font-extrabold flex items-center gap-1.5 shadow-lg shadow-emerald-950/50 transition-all"
                     >
-                      <Zap className="w-4 h-4 stroke-[2.5]" />
+                      <CueIcon className="w-4 h-4 stroke-[2.5]" />
                       <span>Map & Shoot</span>
                     </button>
                   </div>

@@ -17,7 +17,7 @@
     height: 100%;
     overflow: hidden;
     overscroll-behavior: none;
-    background-color: #090b0f;
+    background-color: #0e0d0b;
   }
 
   body {
@@ -28,7 +28,7 @@
     width: 100%;
     overflow: hidden;
     overscroll-behavior: none;
-    background-color: #090b0f;
+    background-color: #0e0d0b;
     -webkit-tap-highlight-color: transparent;
   }
 
@@ -36,6 +36,17 @@
     height: 100%;
     width: 100%;
     overflow: hidden;
+  }
+
+  /* Small capital labels are set in the condensed face, like a scoreboard: that is the
+     app's one typographic signature, so it is applied wherever text is uppercased. */
+  .uppercase {
+    font-family: 'Barlow Condensed', Barlow, 'Segoe UI', Roboto, sans-serif;
+    font-weight: 600;
+  }
+
+  ::selection {
+    background-color: rgba(220, 207, 169, 0.35);
   }
 }
 

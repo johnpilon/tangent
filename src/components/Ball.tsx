@@ -181,7 +181,7 @@ export default function Ball({
               fontSize={fontSize}
               fontWeight="800"
               letterSpacing={isDoubleDigit ? '-0.055em' : '0'}
-              fontFamily="'Inter', -apple-system, BlinkMacSystemFont, sans-serif"
+              fontFamily="Barlow, -apple-system, BlinkMacSystemFont, sans-serif"
               fill="#111113"
               style={{
                 pointerEvents: 'none',

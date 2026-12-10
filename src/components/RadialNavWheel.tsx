@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  Bookmark,
+  Save,
   Camera,
   ChevronLeft,
   CopyPlus,
@@ -12,10 +12,10 @@ import {
   Palette,
   RotateCw,
   ScanEye,
-  Sparkles,
+  Menu,
   Target,
   Trash2,
-  Wand2,
+  ScanLine,
   X,
 } from 'lucide-react';
 
@@ -163,7 +163,7 @@ export default function RadialNavWheel({
       id: 'save',
       label: 'Save',
       subLabel: 'Share Link',
-      icon: Bookmark,
+      icon: Save,
       accentBg: 'bg-emerald-500/25',
       accentBorder: 'border-emerald-400/55',
       accentText: 'text-emerald-200',
@@ -201,7 +201,7 @@ export default function RadialNavWheel({
     {
       intent: 'simulate',
       label: 'Map & Shoot',
-      icon: Wand2,
+      icon: ScanLine,
       offset: compact ? { x: -8, y: -142 } : { x: -9, y: -178 },
       ringClass: 'border-fuchsia-400/75 text-fuchsia-200',
       iconBg: 'bg-fuchsia-500/25 text-fuchsia-300',
@@ -468,7 +468,7 @@ export default function RadialNavWheel({
                 className="h-7 px-2 rounded-xl text-[11px] font-semibold bg-emerald-500/18 text-emerald-200 hover:bg-emerald-500/28 border border-emerald-400/35 flex items-center gap-1 whitespace-nowrap flex-shrink-0"
               >
                 <CopyPlus className="w-3.5 h-3.5 text-emerald-300" />
-                <span>+ Shot</span>
+                <span>Add shot</span>
               </button>
             )}
             <button
@@ -633,7 +633,7 @@ export default function RadialNavWheel({
           } ${
             open
               ? 'bg-zinc-100 text-zinc-950 border-white rotate-90 scale-95'
-              : 'bg-gradient-to-br from-emerald-400 via-emerald-500 to-teal-600 text-zinc-950 border-emerald-300/70 hover:brightness-110 shadow-[0_0_22px_rgba(16,185,129,0.45)]'
+              : 'bg-emerald-300 text-zinc-950 border-emerald-100/80 hover:bg-emerald-200 shadow-[0_6px_18px_rgba(0,0,0,0.55)]'
           }`}
         >
           {hint === 'show' && !open && (
@@ -643,7 +643,7 @@ export default function RadialNavWheel({
               className="tg-orb-ripple pointer-events-none absolute -inset-0.5 rounded-2xl border-2 border-emerald-200"
             />
           )}
-          {open ? <X className="w-5 h-5 stroke-[2.5]" /> : <Sparkles className="w-5 h-5 stroke-[2.2]" />}
+          {open ? <X className="w-5 h-5 stroke-[2.5]" /> : <Menu className="w-5 h-5 stroke-[2.4]" />}
         </button>
       </div>
     </>

@@ -17,6 +17,7 @@ import {
   Flashlight,
   Footprints,
   Image as ImageIcon,
+  ChevronDown,
   Layers,
   Move,
   Play,
@@ -28,9 +29,9 @@ import {
   Target,
   Trash2,
   X,
-  Zap,
   ZoomIn,
 } from 'lucide-react';
+import CueIcon from '@/components/CueIcon';
 import type {
   Annotation,
   BallType,
@@ -41,6 +42,8 @@ import type {
 } from '@/types/tangent';
 import { BALL_META, getBallLabel, TABLE_SIZES } from '@/lib/table-spec';
 import { BUILT_IN_DRILLS } from '@/lib/drills';
+import ShotStepper from './ShotStepper';
+import { LevelPips, MiniTablePreview } from './StudioDrawer';
 import {
   detectTableCornersAuto,
   type ImagePoint,
@@ -121,7 +124,7 @@ interface ArSpotterModalProps {
   activeDrill: Drill | null;
   activeDrillStepIndex?: number;
   onImportSnapshot: (payload: ArSnapshotImport) => void;
-  onSelectDrillFromAr?: (drill: Drill) => void;
+  onSelectDrillFromAr?: (drill: Drill, stepIndex?: number) => void;
   onSyncVirtualBalls?: (balls: PlacedBall[]) => void;
   onOpenPhotoScanner?: () => void;
 }
@@ -133,6 +136,14 @@ interface PendingSnapshot {
 }
 
 type TableStatus = 'searching' | 'clipped' | 'locked';
+
+/** Drills in the order the Library lists them, bucketed by category for the in-camera picker */
+const AR_DRILL_GROUPS: Array<{ category: Drill['category']; drills: Drill[] }> = [];
+for (const d of BUILT_IN_DRILLS) {
+  const group = AR_DRILL_GROUPS.find((g) => g.category === d.category);
+  if (group) group.drills.push(d);
+  else AR_DRILL_GROUPS.push({ category: d.category, drills: [d] });
+}
 
 const FIX_POOL_TYPES: BallType[] = [
   'cue', '1', '2', '3', '4', '5', '6', '7',
@@ -261,6 +272,9 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   const [showGuides, setShowGuides] = useState(true);
   const [placingBallType, setPlacingBallType] = useState<BallType | null>(null);
   const [drillPickerOpen, setDrillPickerOpen] = useState(false);
+  /** Which shot of the loaded drill is being set up, and which drill the picker has unfolded */
+  const [arDrillStep, setArDrillStep] = useState(0);
+  const [expandedDrillId, setExpandedDrillId] = useState<string | null>(null);
   const [pendingSnapshot, setPendingSnapshot] = useState<PendingSnapshot | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
@@ -617,7 +631,10 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         initialDrill = drillToUse;
         initialTargets = step.balls.map((b) => ({ ...b }));
         initialAnns = [...step.guideAnnotations];
-        onSelectDrillFromAr?.(drillToUse);
+        const stepIdx = Math.max(0, drillToUse.steps.indexOf(step));
+        setArDrillStep(stepIdx);
+        setExpandedDrillId(drillToUse.id);
+        onSelectDrillFromAr?.(drillToUse, stepIdx);
       } else if (nextIntent === 'capture' || nextIntent === 'simulate') {
         // Capture / Map & Shoot start with a clean table view (no target rings)
         initialTargets = [];
@@ -672,10 +689,13 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   // ---------- Unified Actions Once Table Is Mapped ----------
 
   const handleLoadDrillInAr = useCallback(
-    (drill: Drill) => {
-      const step = drill.steps[0];
+    (drill: Drill, stepIdx = 0) => {
+      const safeIdx = Math.max(0, Math.min(drill.steps.length - 1, stepIdx));
+      const step = drill.steps[safeIdx];
       const nextBalls = step.balls.map((b) => ({ ...b }));
       setArDrill(drill);
+      setArDrillStep(safeIdx);
+      setExpandedDrillId(drill.id);
       setArTargets(nextBalls);
       arTargetsRef.current = nextBalls;
       setArAnnotations([...step.guideAnnotations]);
@@ -689,8 +709,12 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         setSimBalls(freshSim);
         simBallsRef.current = freshSim;
       }
-      onSelectDrillFromAr?.(drill);
-      flashStatus(`Drill: ${drill.name}`);
+      onSelectDrillFromAr?.(drill, safeIdx);
+      flashStatus(
+        drill.steps.length > 1
+          ? `${drill.name}: shot ${safeIdx + 1} of ${drill.steps.length}`
+          : drill.name
+      );
     },
     [engine, flashStatus, onSelectDrillFromAr, tableSizeId]
   );
@@ -2157,26 +2181,130 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         </div>
       )}
 
-      {/* Compact Pop-Over 2: Instant Drill Selector */}
+      {/* Loaded drill: step through its shots without opening the list */}
+      {arDrill && arDrill.steps.length > 1 && !drillPickerOpen && !pendingSnapshot && (
+        <div data-testid="ar-drill-stepper" className="flex items-center justify-center gap-2">
+          <ShotStepper
+            index={arDrillStep}
+            count={arDrill.steps.length}
+            onPrev={() => handleLoadDrillInAr(arDrill, arDrillStep - 1)}
+            onNext={() => handleLoadDrillInAr(arDrill, arDrillStep + 1)}
+            onOpenList={() => setDrillPickerOpen(true)}
+          />
+          <span className="min-w-0 truncate px-2.5 h-10 inline-flex items-center rounded-xl bg-zinc-950/90 border border-zinc-600 text-[12.5px] font-semibold text-zinc-100">
+            <span className="truncate">{arDrill.steps[arDrillStep]?.label.replace(/^\d+\s*·\s*/, '')}</span>
+          </span>
+        </div>
+      )}
+
+      {/* Drill and shot picker: every drill at a glance, its shots listed under it */}
       {drillPickerOpen && (
-        <div className="px-2 py-1.5 rounded-2xl bg-zinc-950/90 border border-amber-400/40 backdrop-blur-xl shadow-2xl flex items-center gap-1.5 overflow-x-auto no-scrollbar">
-          {BUILT_IN_DRILLS.map((d) => {
-            const active = arDrill?.id === d.id;
-            return (
-              <button
-                key={d.id}
-                type="button"
-                onClick={() => handleLoadDrillInAr(d)}
-                className={`flex-shrink-0 h-8 px-3 rounded-xl text-xs font-bold border whitespace-nowrap ${
-                  active
-                    ? 'bg-amber-400 text-zinc-950 border-amber-200'
-                    : 'bg-zinc-900 text-zinc-200 border-white/10 hover:bg-zinc-800'
-                }`}
-              >
-                {d.name}
-              </button>
-            );
-          })}
+        <div
+          data-testid="ar-drill-sheet"
+          className="max-h-[58dvh] rounded-xl bg-zinc-950/95 border border-zinc-600 shadow-2xl flex flex-col overflow-hidden"
+        >
+          <div className="flex items-center justify-between gap-3 pl-3 pr-1.5 pt-2 pb-1.5 border-b border-zinc-800">
+            <h3 className="font-display text-[20px] leading-none font-semibold text-emerald-100">
+              Pick a shot to set up
+            </h3>
+            <button
+              type="button"
+              aria-label="Close the drill list"
+              onClick={() => setDrillPickerOpen(false)}
+              className="w-9 h-9 rounded-lg flex items-center justify-center text-zinc-400 hover:text-white hover:bg-zinc-800"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+          <div className="overflow-y-auto overscroll-contain px-2.5 py-2.5 space-y-3.5">
+            {AR_DRILL_GROUPS.map(({ category, drills }) => (
+              <section key={category} className="space-y-1.5">
+                <h4 className="uppercase text-[12px] tracking-[0.09em] text-zinc-400 px-0.5">
+                  {category}
+                </h4>
+                {drills.map((d) => {
+                  const active = arDrill?.id === d.id;
+                  const expanded = expandedDrillId === d.id && d.steps.length > 1;
+                  const shownStep = active ? arDrillStep : 0;
+                  return (
+                    <div
+                      key={d.id}
+                      className={`rounded-lg border bg-zinc-900 ${
+                        active ? 'border-emerald-300' : 'border-zinc-800'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        data-testid={`ar-drill-${d.id}`}
+                        aria-expanded={d.steps.length > 1 ? expanded : undefined}
+                        onClick={() => {
+                          if (d.steps.length > 1 && !expanded) setExpandedDrillId(d.id);
+                          else handleLoadDrillInAr(d, 0);
+                        }}
+                        className="w-full flex items-center gap-3 p-1.5 text-left"
+                      >
+                        <MiniTablePreview
+                          balls={d.steps[shownStep].balls}
+                          clothColorId={clothColorId}
+                          ballStyleId="classic"
+                          className="w-[86px] h-[48px] flex-shrink-0"
+                        />
+                        <span className="min-w-0 flex-1">
+                          <span className="block font-display text-[17px] leading-[1.1] font-semibold text-zinc-50 truncate">
+                            {d.name}
+                          </span>
+                          <span className="mt-1 flex items-center gap-2 text-[11.5px] text-zinc-500">
+                            <LevelPips level={d.difficulty} />
+                            <span>
+                              {d.steps.length} {d.steps.length === 1 ? 'shot' : 'shots'}
+                            </span>
+                          </span>
+                        </span>
+                        {d.steps.length > 1 && (
+                          <ChevronDown
+                            className={`w-4 h-4 mr-1 flex-shrink-0 text-zinc-500 transition-transform ${
+                              expanded ? 'rotate-180' : ''
+                            }`}
+                          />
+                        )}
+                      </button>
+                      {expanded && (
+                        <div className="px-1.5 pb-1.5 space-y-1">
+                          {d.steps.map((st, i) => {
+                            const current = active && arDrillStep === i;
+                            return (
+                              <button
+                                key={st.label}
+                                type="button"
+                                data-testid={`ar-drill-${d.id}-step-${i}`}
+                                onClick={() => handleLoadDrillInAr(d, i)}
+                                className={`w-full h-10 px-2 rounded-lg flex items-center gap-2.5 text-left ${
+                                  current
+                                    ? 'bg-emerald-300 text-zinc-950'
+                                    : 'bg-zinc-800 text-zinc-100 active:bg-zinc-700'
+                                }`}
+                              >
+                                <span
+                                  className={`w-6 h-6 rounded-full flex-shrink-0 flex items-center justify-center font-display text-[14px] font-semibold ${
+                                    current ? 'bg-zinc-950 text-emerald-200' : 'bg-zinc-950 text-zinc-200'
+                                  }`}
+                                >
+                                  {i + 1}
+                                </span>
+                                <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">
+                                  {st.label.replace(/^\d+\s*·\s*/, '')}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </section>
+            ))}
+          </div>
         </div>
       )}
 
@@ -2232,7 +2360,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
             onClick={() => handleCommitSnapshot('simulate')}
             className="flex-1 h-11 rounded-xl bg-fuchsia-500 hover:bg-fuchsia-400 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-lg"
           >
-            <Zap className="w-4 h-4 fill-current" />
+            <CueIcon className="w-4 h-4" />
             <span>Shoot It</span>
           </button>
           {arDrill && (
@@ -2382,7 +2510,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
           }`}
         >
           <PlusCircle className="w-4 h-4" />
-          <span>+ Ball</span>
+          <span>Ball</span>
         </button>
 
         <button

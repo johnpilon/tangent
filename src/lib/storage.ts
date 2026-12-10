@@ -21,7 +21,22 @@ export interface UserPrefs {
   ballStyleId: BallStyleId;
   showDiamondGrid: boolean;
   snapEnabled: boolean;
+  /** How much of the predicted / replayed ball paths is drawn on the cloth */
+  pathMode: PathMode;
 }
+
+/**
+ * full: predicted paths while aiming and trails during the replay
+ * aim:  only the aim line and the ghost ball; the shot itself plays with no lines
+ * off:  nothing but the cue: call the shot yourself
+ */
+export type PathMode = 'full' | 'aim' | 'off';
+export const PATH_MODE_ORDER: readonly PathMode[] = ['full', 'aim', 'off'];
+export const PATH_MODE_LABELS: Record<PathMode, string> = {
+  full: 'All paths',
+  aim: 'Aim line only',
+  off: 'No guides',
+};
 
 export const DEFAULT_PREFS: UserPrefs = {
   tableSizeId: '8ft',
@@ -31,6 +46,7 @@ export const DEFAULT_PREFS: UserPrefs = {
   ballStyleId: 'classic',
   showDiamondGrid: false,
   snapEnabled: true,
+  pathMode: 'full',
 };
 
 /**

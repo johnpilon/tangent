@@ -138,7 +138,7 @@ function renderSingleAnnotation(
               cy={pt.y}
               r={sw * 1.45}
               fill={ann.color}
-              stroke="#090b0f"
+              stroke="#0e0d0b"
               strokeWidth={1.6}
             />
           ))}
@@ -207,6 +207,10 @@ function renderSingleAnnotation(
       const lblFont = 13 * visualScale;
       const lblH = 26 * visualScale;
       const lblW = ann.label ? ann.label.length * (9.2 * visualScale) + 26 * visualScale : 0;
+      // The pill is turned upright on a portrait table, so there it is its width that has to
+      // clear the ring (it used to run back across the zone and under the ball sitting in it)
+      const lblTurned = Math.abs(Math.round(counterRotateDeg / 90)) % 2 === 1;
+      const lblClear = (lblTurned ? lblW : lblH) / 2 + 5 * visualScale;
 
       return (
         <g key={ann.id} opacity={opacity} {...selectProps}>
@@ -222,14 +226,14 @@ function renderSingleAnnotation(
           />
           <circle cx={center.x} cy={center.y} r={3.8 * strokeBoost} fill={stroke} opacity={0.85} />
           {ann.label && (
-            <g transform={`translate(${center.x}, ${center.y + ry + 18 * visualScale}) rotate(${counterRotateDeg})`}>
+            <g transform={`translate(${center.x}, ${center.y + ry + lblClear}) rotate(${counterRotateDeg})`}>
               <rect
                 x={-lblW / 2}
                 y={-lblH / 2}
                 width={lblW}
                 height={lblH}
                 rx={lblH / 2}
-                fill="rgba(9, 11, 15, 0.9)"
+                fill="rgba(14, 13, 11, 0.9)"
                 stroke={stroke}
                 strokeWidth={1.6}
               />
@@ -242,7 +246,7 @@ function renderSingleAnnotation(
                 fontWeight="800"
                 letterSpacing="0.06em"
                 fill={stroke}
-                fontFamily="Inter, -apple-system, sans-serif"
+                fontFamily="Barlow, -apple-system, sans-serif"
               >
                 {ann.label}
               </text>
@@ -352,7 +356,7 @@ function renderSingleAnnotation(
                 width={badgeW}
                 height={badgeH}
                 rx={badgeH / 2}
-                fill="rgba(9, 11, 15, 0.92)"
+                fill="rgba(14, 13, 11, 0.92)"
                 stroke={g.isBackCut ? '#fb7185' : '#38bdf8'}
                 strokeWidth={1.6}
               />
@@ -364,7 +368,7 @@ function renderSingleAnnotation(
                 fontSize={badgeFont}
                 fontWeight="800"
                 fill={g.isBackCut ? '#fda4af' : '#e0f2fe'}
-                fontFamily="Inter, -apple-system, sans-serif"
+                fontFamily="Barlow, -apple-system, sans-serif"
               >
                 {g.isBackCut ? 'BACK CUT' : `${g.cutAngleDeg}°`}
               </text>
@@ -447,7 +451,7 @@ function renderSingleAnnotation(
             width={pillW}
             height={pillH}
             rx={pillH / 2}
-            fill="rgba(9, 11, 15, 0.9)"
+            fill="rgba(14, 13, 11, 0.9)"
             stroke={isSelected ? '#38bdf8' : ann.color}
             strokeWidth={isSelected ? 2.8 : 1.8}
           />
@@ -459,7 +463,7 @@ function renderSingleAnnotation(
             fontSize={txtFont}
             fontWeight="700"
             fill={ann.color}
-            fontFamily="Inter, -apple-system, sans-serif"
+            fontFamily="Barlow, -apple-system, sans-serif"
           >
             {ann.text}
           </text>
@@ -524,6 +528,8 @@ interface AnnotationHandlesProps {
   annotation: Annotation;
   tableSizeId: TableSizeId;
   visualScale?: number;
+  /** Balls on the table: a handle on top of one is drawn as a collar around it */
+  balls?: readonly FeltPoint[];
   /** Handle currently under the finger (drawn larger, the rest dim) */
   activeNode?: AnnotationNode | null;
   /** Where a dragged handle is about to snap (ball centre / pocket) */
@@ -539,18 +545,21 @@ interface AnnotationHandlesProps {
 /**
  * Drag handles for the selected markup item. Rendered above the balls so the tail of an
  * arrow that starts on a ball can still be grabbed.
- *  - tail: hollow ring   - head (arrow end): solid dot   - bend / size / mid: small accent dots
+ *  Every handle is an open ring (tail dashed white, head and mid blue, bend / size brass), so
+ *  nothing underneath is covered.
  */
 export function AnnotationHandles({
   annotation,
   tableSizeId,
   visualScale = 1,
+  balls = [],
   activeNode = null,
   snapPx,
   snapKind,
   onStartDragNode,
 }: AnnotationHandlesProps) {
   if (annotation.locked) return null;
+  const ballR = getBallRadiusPx(tableSizeId);
   const handles = getAnnotationNodeHandles(annotation, tableSizeId);
   if (handles.length === 0) return null;
   const strokeBoost = 1 + (visualScale - 1) * 0.55;
@@ -622,42 +631,45 @@ export function AnnotationHandles({
       {handles.map((h) => {
         const isActive = activeNode === h.node;
         const isEnd = h.role === 'tail' || h.role === 'head';
-        const baseR = (isEnd ? 14 : h.role === 'bend' ? 14 : 11.5) * visualScale;
-        const r = isActive ? baseR * 1.3 : baseR;
+        // A handle sitting on a ball becomes a collar around it, so the ball and its number
+        // stay readable and the contact point is never hidden.
+        const onBall = balls.some((ball) => {
+          const bp = feltToTablePx(ball);
+          return Math.hypot(bp.x - h.px.x, bp.y - h.px.y) < ballR * 0.9;
+        });
+        const baseR = onBall
+          ? ballR + 5 * visualScale
+          : (isEnd ? 13 : h.role === 'bend' ? 12 : 10.5) * visualScale;
+        const r = isActive ? baseR * (onBall ? 1.12 : 1.3) : baseR;
         const accent = h.role === 'bend' || h.role === 'size' ? '#fbbf24' : '#38bdf8';
-        const solid = h.role !== 'tail';
+        const ringW = (h.role === 'head' ? 4.2 : 3.2) * strokeBoost;
         return (
           <g
             key={String(h.node)}
             data-testid={`annotation-handle-${String(h.node)}`}
+            data-on-ball={onBall ? 'true' : undefined}
             opacity={dragging && !isActive ? 0.45 : 1}
           >
-            {/* Soft halo so the handle reads on any cloth colour */}
+            {/* Open rings only: a dark casing for contrast on any cloth, then the colour */}
             <circle
               cx={h.px.x}
               cy={h.px.y}
-              r={r + 7 * visualScale}
-              fill={isActive ? 'rgba(56,189,248,0.28)' : 'rgba(9,11,15,0.34)'}
+              r={r}
+              fill={isActive ? 'rgba(56,189,248,0.16)' : 'none'}
+              stroke="rgba(14,13,11,0.7)"
+              strokeWidth={ringW + 3 * strokeBoost}
               style={{ pointerEvents: 'none' }}
             />
             <circle
               cx={h.px.x}
               cy={h.px.y}
               r={r}
-              fill={solid ? accent : '#f8fafc'}
-              stroke={solid ? '#f8fafc' : accent}
-              strokeWidth={(solid ? 2.4 : 3.6) * strokeBoost}
+              fill="none"
+              stroke={h.role === 'tail' ? '#f8fafc' : accent}
+              strokeWidth={ringW}
+              strokeDasharray={h.role === 'tail' ? `${5 * strokeBoost} ${3.5 * strokeBoost}` : undefined}
               style={{ pointerEvents: 'none' }}
             />
-            {solid && (
-              <circle
-                cx={h.px.x}
-                cy={h.px.y}
-                r={r * 0.3}
-                fill="#f8fafc"
-                style={{ pointerEvents: 'none' }}
-              />
-            )}
             {/* Generous invisible touch target for thumbs */}
             <circle
               cx={h.px.x}
@@ -720,7 +732,7 @@ export function MultiPointCuePreview({
             cy={p.y}
             r={6.5}
             fill={color}
-            stroke="#090b0f"
+            stroke="#0e0d0b"
             strokeWidth={2}
           />
         );

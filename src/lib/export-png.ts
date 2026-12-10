@@ -18,6 +18,8 @@ export interface ExportDiagramOptions {
   railsSrc: string;
   clothColorId: ClothColorId;
   tableBrandId: TableBrandId;
+  /** Optional pocket-shape overlay (bar-box / snooker), drawn above the rails with the cloth tint */
+  pocketOverlaySrc?: string | null;
   title: string;
   frameLabel?: string;
   cueTip?: CueTipState;
@@ -29,6 +31,7 @@ export async function exportDiagramToPng({
   railsSrc,
   clothColorId,
   tableBrandId,
+  pocketOverlaySrc,
   title,
   frameLabel,
   cueTip,
@@ -48,7 +51,7 @@ export async function exportDiagramToPng({
   // Rich dark pool-hall backdrop
   const bg = ctx.createRadialGradient(width / 2, height * 0.48, 120, width / 2, height / 2, width * 0.65);
   bg.addColorStop(0, '#12221b');
-  bg.addColorStop(1, '#090b0f');
+  bg.addColorStop(1, '#0e0d0b');
   ctx.fillStyle = bg;
   ctx.fillRect(0, 0, width, height);
 
@@ -75,6 +78,15 @@ export async function exportDiagramToPng({
   ctx.filter = brandPreset.railCssFilter === 'none' ? 'none' : brandPreset.railCssFilter;
   ctx.drawImage(railsImg, padX, padTop, TABLE_ARTWORK.width, TABLE_ARTWORK.height);
   ctx.restore();
+
+  // Layer 2.5: table-specific pocket shape, tinted with the cloth
+  if (pocketOverlaySrc) {
+    const pocketImg = await loadImage(pocketOverlaySrc);
+    ctx.save();
+    ctx.filter = clothPreset.cssFilter === 'none' ? 'none' : clothPreset.cssFilter;
+    ctx.drawImage(pocketImg, padX, padTop, TABLE_ARTWORK.width, TABLE_ARTWORK.height);
+    ctx.restore();
+  }
 
   // Layer 3: Live SVG overlay (grid + annotations + balls)
   const clone = svgElement.cloneNode(true) as SVGSVGElement;
@@ -103,12 +115,12 @@ export async function exportDiagramToPng({
 
   // Top Header Text
   ctx.fillStyle = '#f8fafc';
-  ctx.font = '700 26px Inter, -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.font = '700 26px Barlow, -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.textBaseline = 'middle';
   ctx.fillText(frameLabel ? `${title}  ·  ${frameLabel}` : title, padX + 8, 30);
 
   ctx.fillStyle = '#34d399';
-  ctx.font = '700 20px Inter, -apple-system, BlinkMacSystemFont, sans-serif';
+  ctx.font = '700 20px Barlow, -apple-system, BlinkMacSystemFont, sans-serif';
   ctx.textAlign = 'right';
   ctx.fillText('TANGENT', width - padX - 8, 30);
 
@@ -143,7 +155,7 @@ export async function exportDiagramToPng({
     ctx.fill();
 
     ctx.fillStyle = '#cbd5e1';
-    ctx.font = '600 18px Inter, -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.font = '600 18px Barlow, -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.fillText(
       `Tip: ${describeCueTip(cueTip.tipX, cueTip.tipY)}   ·   Speed: ${SPEED_LABELS[cueTip.speed]} (${cueTip.speed}/5)`,
       padX + 54,
@@ -151,7 +163,7 @@ export async function exportDiagramToPng({
     );
   } else {
     ctx.fillStyle = '#64748b';
-    ctx.font = '500 17px Inter, -apple-system, BlinkMacSystemFont, sans-serif';
+    ctx.font = '500 17px Barlow, -apple-system, BlinkMacSystemFont, sans-serif';
     ctx.fillText('Pool Shot Diagram  ·  Created with Tangent', padX + 8, footerY);
   }
 

@@ -38,6 +38,7 @@ import {
   tablePxToFelt,
 } from '@/lib/table-spec';
 import { resolveDraggedBallPx } from '@/lib/ball-placement';
+import { usePocketOverlay } from '@/lib/pocket-art';
 import { getSpeedColor, hitTestAnnotation, snapTablePoint } from '@/lib/geometry';
 import type { DrillScanGrade } from '@/lib/table-scanner';
 import Ball from './Ball';
@@ -84,6 +85,10 @@ interface TableCanvasProps {
   aimTargetFelt: FeltPoint | null;
   cueTip: CueTipState;
   liveSimPreview: ShotSimulationResult | null;
+  /** A ball being carried in from the tray: drawn at the exact spot it will land on */
+  dropGhost?: { ballType: PlacedBall['ballType']; u: number; v: number } | null;
+  /** How much of the predicted and replayed ball paths to draw (default: everything) */
+  pathMode?: 'full' | 'aim' | 'off';
   replaySimulation: ShotSimulationResult | null;
   replayTime: number;
   /** Camera scan real-to-virtual crossfade props */
@@ -114,7 +119,16 @@ interface BallDragState {
   lastPx: TablePoint;
   /** Lifted by a long press in a draw / shoot mode: the stage (not the ball) follows the finger */
   viaStage?: boolean;
+  /** Touch drags carry the ball above the fingertip so it is never hidden under the thumb */
+  isTouch?: boolean;
+  startClient?: { x: number; y: number };
+  maxTravel?: number;
 }
+
+/** How far above the fingertip (CSS px) a touch-dragged ball rides once it is under way */
+const TOUCH_CARRY_PX = 46;
+/** Finger travel over which the ball eases up from under the thumb */
+const TOUCH_CARRY_RAMP_PX = 30;
 
 /** Press-and-hold on a ball or markup item, waiting to see if it becomes a "lift and drag" */
 interface HoldState {
@@ -122,6 +136,7 @@ interface HoldState {
   timer: ReturnType<typeof setTimeout>;
   startClient: { x: number; y: number };
   lastClient: { x: number; y: number };
+  isTouch: boolean;
   target: { kind: 'ball'; ballId: string } | { kind: 'annotation'; id: string };
   /** Shoot mode: where the aim was before this press nudged it */
   prevAim: FeltPoint | null;
@@ -155,6 +170,23 @@ const HOLD_MS_DRAW = 420;
 const HOLD_MS_SHOOT = 560;
 /** Finger travel (CSS px) that turns a press into a drag instead of a hold */
 const HOLD_SLOP_CSS = 9;
+
+/** Clamp aim target near the playable cloth (allowing pocket centers just past the cushion nose) */
+/** Finger speeds (CSS px per ms) between which cue steering goes from geared-down to 1:1 */
+const STEER_FINE_SPEED = 0.07;
+const STEER_FAST_SPEED = 0.55;
+/** Share of the finger's swing the stick follows while creeping */
+const STEER_FINE_GAIN = 0.22;
+/** A finger that moved no further than this in its last moments was resting, not aiming */
+const LIFT_SETTLE_MS = 110;
+const LIFT_WOBBLE_PX = 10;
+
+function clampAimFelt(pt: FeltPoint): FeltPoint {
+  return {
+    u: Math.max(-0.025, Math.min(1.025, pt.u)),
+    v: Math.max(-0.025, Math.min(1.025, pt.v)),
+  };
+}
 
 interface DrawGestureState {
   pointerId: number;
@@ -244,6 +276,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     aimTargetFelt,
     cueTip,
     liveSimPreview,
+    dropGhost = null,
+    pathMode = 'full',
     replaySimulation,
     replayTime,
     scanOverlayUrl,
@@ -271,6 +305,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const tableRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const feltClipId = `tangent-felt-clip-${useId()}`;
+  // Bar-box and snooker pockets are painted over the stock artwork (null for 8ft / 9ft)
+  const pocketOverlayUrl = usePocketOverlay(brunswickClothPng, brunswickRailsPng, tableSizeId);
 
   const [stageSize, setStageSize] = useState({ width: 1200, height: 640 });
   const [zoom, setZoom] = useState(1);
@@ -292,6 +328,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   panRef.current = pan;
 
   const ballDragRef = useRef<BallDragState | null>(null);
+  /** Invisible rect over the cloth: its client box tells a drag where the near cushion is */
+  const feltBoxRef = useRef<SVGRectElement>(null);
   const drawGestureRef = useRef<DrawGestureState | null>(null);
   const aimDraggingRef = useRef<number | null>(null);
   /** What the cue stick looks like right now, for telling a grab of the stick from a touch on the cloth */
@@ -313,7 +351,14 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     aimLen: number;
     startClient: { x: number; y: number };
     moved: boolean;
+    /** Geared steering: where the stick points now, and the last finger sample */
+    stickAngle: number;
+    lastFingerAngle: number;
+    lastClient: { x: number; y: number };
+    lastT: number;
   } | null>(null);
+  /** Recent aim samples of the drag in progress, for undoing the wobble of a lifting thumb */
+  const aimTrailRef = useRef<Array<{ t: number; x: number; y: number; aim: FeltPoint }>>([]);
   const nodeDragRef = useRef<NodeDragState | null>(null);
   const annDragRef = useRef<AnnotationDragState | null>(null);
   const holdRef = useRef<HoldState | null>(null);
@@ -497,6 +542,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         pointerId: e.pointerId,
         grabOffsetPx: { x: ballPx.x - pointerPx.x, y: ballPx.y - pointerPx.y },
         lastPx: ballPx,
+        isTouch: e.pointerType === 'touch',
+        startClient: { x: e.clientX, y: e.clientY },
+        maxTravel: 0,
       };
       setDraggedBallId(ball.id);
       onInteractingChange?.(true);
@@ -509,11 +557,26 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const applyBallDragMove = useCallback(
     (drag: BallDragState, clientX: number, clientY: number) => {
       onBallDragMoveClient(clientX, clientY);
+      // Under a thumb the ball cannot be seen, so a touch drag carries it just above the
+      // fingertip: what you see is exactly where it lands. The carry eases in as the drag
+      // starts and eases back out toward the near end of the table, so the ball can still be
+      // set against that cushion (and dropped on the "remove" tray below it).
+      let carry = 0;
+      if (drag.isTouch && drag.startClient) {
+        drag.maxTravel = Math.max(
+          drag.maxTravel ?? 0,
+          Math.hypot(clientX - drag.startClient.x, clientY - drag.startClient.y)
+        );
+        const ramp = Math.min(1, drag.maxTravel / TOUCH_CARRY_RAMP_PX);
+        const feltBox = feltBoxRef.current?.getBoundingClientRect();
+        const room = feltBox ? (feltBox.bottom - clientY) / (TOUCH_CARRY_PX * 2) : 1;
+        carry = TOUCH_CARRY_PX * ramp * Math.max(0, Math.min(1, room));
+      }
       const stageRect = stageRef.current?.getBoundingClientRect();
       if (stageRect) {
-        setDragStagePos({ x: clientX - stageRect.left, y: clientY - stageRect.top });
+        setDragStagePos({ x: clientX - stageRect.left, y: clientY - carry - stageRect.top });
       }
-      const pointerPx = clientToTablePx(clientX, clientY);
+      const pointerPx = clientToTablePx(clientX, clientY - carry);
       const desiredPx: TablePoint = {
         x: pointerPx.x + drag.grabOffsetPx.x,
         y: pointerPx.y + drag.grabOffsetPx.y,
@@ -623,6 +686,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         grabOffsetPx: { x: ballPx.x - pointerPx.x, y: ballPx.y - pointerPx.y },
         lastPx: ballPx,
         viaStage: true,
+        isTouch: hold.isTouch,
+        startClient: { x: clientX, y: clientY },
+        maxTravel: 0,
       };
       setDraggedBallId(liftBall.id);
       onSelectAnnotation(null);
@@ -673,6 +739,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         timer: setTimeout(() => fireHoldRef.current(), holdMs),
         startClient: { x: e.clientX, y: e.clientY },
         lastClient: { x: e.clientX, y: e.clientY },
+        isTouch: e.pointerType === 'touch',
         target,
         prevAim: aimTargetFelt ?? null,
       };
@@ -925,13 +992,26 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               aimLen,
               startClient: { x: e.clientX, y: e.clientY },
               moved: false,
+              stickAngle: Math.atan2(uy, ux),
+              lastFingerAngle: Math.atan2(-relY, -relX),
+              lastClient: { x: e.clientX, y: e.clientY },
+              lastT: e.timeStamp,
             };
+            // Seed the lift-off filter with the aim as it stands: a thumb that rests on the
+            // stick and rolls off it must leave the shot exactly where it was
+            aimTrailRef.current = [
+              { t: e.timeStamp, x: e.clientX, y: e.clientY, aim: tablePxToFelt(grab.tPx) },
+            ];
             return;
           }
         }
         // Rest a finger on a ball or markup item to pick it up without leaving Shoot mode
         armHold(e, rawPx, HOLD_MS_SHOOT);
-        onAimChange(tablePxToFelt(rawPx));
+        {
+          const aim = clampAimFelt(tablePxToFelt(rawPx));
+          aimTrailRef.current = [{ t: e.timeStamp, x: e.clientX, y: e.clientY, aim }];
+          onAimChange(aim);
+        }
         return;
       }
 
@@ -1058,6 +1138,17 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     ]
   );
 
+  /** Publish a new aim point and remember it for the lift-off filter */
+  const recordAim = useCallback(
+    (e: React.PointerEvent, aim: FeltPoint) => {
+      const trail = aimTrailRef.current;
+      trail.push({ t: e.timeStamp, x: e.clientX, y: e.clientY, aim });
+      while (trail.length > 2 && trail[1].t < e.timeStamp - 400) trail.shift();
+      onAimChange(aim);
+    },
+    [onAimChange]
+  );
+
   const handleStagePointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
       if (e.pointerType === 'touch' && activeTouchPointers.current.has(e.pointerId)) {
@@ -1162,12 +1253,34 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           ) {
             return; // not a drag yet
           }
-          steer.moved = true;
           const relX = rawPx.x - grab.cPx.x;
           const relY = rawPx.y - grab.cPx.y;
+          if (!steer.moved) {
+            // The drag starts here, from where the finger now is: the few pixels it took to
+            // tell a drag from a tap must not arrive as a sudden kick of the stick
+            steer.moved = true;
+            steer.lastFingerAngle = Math.atan2(-relY, -relX);
+            steer.lastClient = { x: e.clientX, y: e.clientY };
+            steer.lastT = e.timeStamp;
+            return;
+          }
           // Right on top of the cue ball there is no direction to read
           if (Math.hypot(relX, relY) < grab.ballRadiusPx * 1.2) return;
-          const angle = Math.atan2(-relY, -relX) + steer.angleOffset;
+          // Geared steering: a quick sweep turns the stick with the finger, a slow creep turns
+          // it at a fraction of that, so the last half-degree is easy to find.
+          const fingerAngle = Math.atan2(-relY, -relX);
+          let dA = fingerAngle - steer.lastFingerAngle;
+          if (dA > Math.PI) dA -= Math.PI * 2;
+          else if (dA < -Math.PI) dA += Math.PI * 2;
+          const dt = Math.max(1, e.timeStamp - steer.lastT);
+          const fingerSpeed =
+            Math.hypot(e.clientX - steer.lastClient.x, e.clientY - steer.lastClient.y) / dt;
+          const k = Math.max(0, Math.min(1, (fingerSpeed - STEER_FINE_SPEED) / (STEER_FAST_SPEED - STEER_FINE_SPEED)));
+          steer.stickAngle += dA * (STEER_FINE_GAIN + (1 - STEER_FINE_GAIN) * k);
+          steer.lastFingerAngle = fingerAngle;
+          steer.lastClient = { x: e.clientX, y: e.clientY };
+          steer.lastT = e.timeStamp;
+          const angle = steer.stickAngle;
           const dirX = Math.cos(angle);
           const dirY = Math.sin(angle);
           // Keep the aim point at its distance, but never past the cushions
@@ -1179,12 +1292,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           if (dirY > 1e-6) len = Math.min(len, (hi.y - grab.cPx.y) / dirY);
           else if (dirY < -1e-6) len = Math.min(len, (lo.y - grab.cPx.y) / dirY);
           len = Math.max(grab.ballRadiusPx, len);
-          onAimChange(
-            tablePxToFelt({ x: grab.cPx.x + dirX * len, y: grab.cPx.y + dirY * len })
-          );
+          recordAim(e, tablePxToFelt({ x: grab.cPx.x + dirX * len, y: grab.cPx.y + dirY * len }));
           return;
         }
-        onAimChange(tablePxToFelt(rawPx));
+        recordAim(e, clampAimFelt(tablePxToFelt(rawPx)));
         return;
       }
 
@@ -1255,6 +1366,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       clientToTablePx,
       cueChainPoints.length,
       onAimChange,
+      recordAim,
       onDeleteAnnotation,
       onUpdateAnnotation,
       snapEnabled,
@@ -1323,6 +1435,19 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       if (aimDraggingRef.current === e.pointerId) {
         aimDraggingRef.current = null;
+        // A thumb rolls a few pixels as it leaves the glass. If it was resting just before
+        // the lift, put the aim back where it rested.
+        const trail = aimTrailRef.current;
+        aimTrailRef.current = [];
+        if (trail.length > 1) {
+          const rested = [...trail].reverse().find((sm) => sm.t <= e.timeStamp - LIFT_SETTLE_MS);
+          if (
+            rested &&
+            Math.hypot(e.clientX - rested.x, e.clientY - rested.y) <= LIFT_WOBBLE_PX
+          ) {
+            onAimChange(rested.aim);
+          }
+        }
         // The stick is a handle: touching it without dragging leaves the aim alone
         aimSteerRef.current = null;
         onInteractingChange?.(false);
@@ -1860,6 +1985,21 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             draggable={false}
           />
 
+          {/* Layer 2.5: pocket shape for this table size (wider bar-box mouths, rounded snooker jaws) */}
+          {pocketOverlayUrl && (
+            <img
+              src={pocketOverlayUrl}
+              alt=""
+              aria-hidden="true"
+              data-testid="pocket-overlay"
+              className="block absolute inset-0 w-full h-full pointer-events-none select-none"
+              style={{
+                filter: clothPreset.cssFilter === 'none' ? undefined : clothPreset.cssFilter,
+              }}
+              draggable={false}
+            />
+          )}
+
           {/* Layer 3: Exact Isotropic SVG Stage */}
           <svg
             ref={svgRef}
@@ -1880,6 +2020,15 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 />
               </clipPath>
             </defs>
+            <rect
+              ref={feltBoxRef}
+              x={TABLE_ARTWORK.felt.left}
+              y={TABLE_ARTWORK.felt.top}
+              width={TABLE_ARTWORK.felt.width}
+              height={TABLE_ARTWORK.felt.height}
+              fill="none"
+              data-export-ignore="true"
+            />
 
             {/* Felt Markings: Pool Kitchen/Spots OR Snooker Baulk Line + D + 6 Spots */}
             <g clipPath={`url(#${feltClipId})`} opacity={showDiamondGrid ? 1 : 0.65}>
@@ -1959,7 +2108,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 return (
                   <>
                     {gridXs.map((x, i) => {
-                      const isHeadString = i === 1;
+                      const isHeadString = !tableSpec.isSnooker && i === 1;
                       const isMajor = i === centerXIdx || isHeadString;
                       return (
                         <line
@@ -2018,7 +2167,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             {/* Real-Time Physics Simulation Preview & Replay Ground Trails */}
             {activeSimToRender && (
               <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
-                {activeSimToRender.trails.map((tr) => {
+                {pathMode === 'full' && activeSimToRender.trails.map((tr) => {
                   const isCue = tr.ballType === 'cue';
                   const willPocket = pocketedIdSet.has(tr.ballId);
                   const hasAirborne = tr.points.some((p) => (p.z ?? 0) > 0.0015);
@@ -2088,7 +2237,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 })}
 
                 {/* Landing Target Ring (⊙) while aiming a 3D jump shot */}
-                {!replaySimulation && liveSimPreview?.landingPoints?.[0] && (() => {
+                {pathMode !== 'off' && !replaySimulation && liveSimPreview?.landingPoints?.[0] && (() => {
                   const lpPx = feltToTablePx(liveSimPreview.landingPoints[0]);
                   return (
                     <g opacity={0.95}>
@@ -2180,7 +2329,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                           width={lblW}
                           height={lblH}
                           rx={lblH / 2}
-                          fill="rgba(9, 11, 15, 0.92)"
+                          fill="rgba(14, 13, 11, 0.92)"
                           stroke={color}
                           strokeWidth={1.8}
                         />
@@ -2192,7 +2341,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                           fontSize={13 * visualScale}
                           fontWeight="800"
                           fill={color}
-                          fontFamily="Inter, -apple-system, sans-serif"
+                          fontFamily="Barlow, -apple-system, sans-serif"
                         >
                           {label}
                         </text>
@@ -2205,6 +2354,34 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
             {/* Balls Layer — Pass 1: Grounded Balls (inside felt clipPath) */}
             <g clipPath={`url(#${feltClipId})`}>
+              {dropGhost &&
+                (() => {
+                  const gp = feltToTablePx(dropGhost);
+                  return (
+                    <g
+                      data-export-ignore="true"
+                      data-testid="rack-drop-ghost"
+                      transform={`translate(${gp.x}, ${gp.y})`}
+                      style={{ pointerEvents: 'none' }}
+                    >
+                      <circle r={ballRadiusPx + 7} fill="rgba(0,0,0,0.3)" />
+                      <circle
+                        r={ballRadiusPx + 7}
+                        fill="none"
+                        stroke="#f8fafc"
+                        strokeWidth={2.2}
+                        strokeDasharray="5 4"
+                      />
+                      <Ball
+                        ballType={dropGhost.ballType}
+                        radius={ballRadiusPx}
+                        ballStyle={ballStyleId}
+                        counterRotateDeg={counterRotateDeg}
+                        isDragging
+                      />
+                    </g>
+                  );
+                })()}
               {groundedBalls.map((ball) => {
                 const px = feltToTablePx({ u: ball.u, v: ball.v });
                 const isDragging = draggedBallId === ball.id;
@@ -2265,6 +2442,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 annotation={selectedHandleAnnotation}
                 tableSizeId={tableSizeId}
                 visualScale={visualScale}
+                balls={balls}
                 activeNode={activeNode}
                 snapPx={nodeSnap?.px}
                 snapKind={nodeSnap?.kind}
@@ -2293,6 +2471,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
                 {/* Lifted 3D Parabolic Jump Arcs */}
                 {activeSimToRender &&
+                  pathMode === 'full' &&
                   activeSimToRender.trails.map((tr) => {
                     const hasAirborne = tr.points.some((p) => (p.z ?? 0) > 0.0015);
                     if (!hasAirborne) return null;
@@ -2332,7 +2511,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                   })}
 
                 {/* Aiming Clearance Halos (Emerald CLEAR ✓ / Rose CLIP!), Apex Height Badge & First-Contact Ghost Ball */}
-                {!replaySimulation && liveSimPreview && (
+                {pathMode !== 'off' && !replaySimulation && liveSimPreview && (
                   <>
                     {(liveSimPreview.clearedBallIds ?? []).map((id) => {
                       const b = balls.find((x) => x.id === id);
@@ -2369,7 +2548,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                               fontSize={10.5 * visualScale}
                               fontWeight="800"
                               fill="#a7f3d0"
-                              fontFamily="Inter, -apple-system, sans-serif"
+                              fontFamily="Barlow, -apple-system, sans-serif"
                             >
                               CLEAR ✓
                             </text>
@@ -2414,7 +2593,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                               fontSize={10.5 * visualScale}
                               fontWeight="800"
                               fill="#fecdd3"
-                              fontFamily="Inter, -apple-system, sans-serif"
+                              fontFamily="Barlow, -apple-system, sans-serif"
                             >
                               CLIP!
                             </text>
@@ -2464,7 +2643,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                             fontSize={10.8 * visualScale}
                             fontWeight="800"
                             fill="#e9d5ff"
-                            fontFamily="Inter, -apple-system, sans-serif"
+                            fontFamily="Barlow, -apple-system, sans-serif"
                           >
                             {label}
                           </text>
@@ -2489,7 +2668,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                           cy={firstContactGhost.contactPx.y}
                           r={3.2}
                           fill="#ffffff"
-                          stroke="#090b0f"
+                          stroke="#0e0d0b"
                           strokeWidth={1}
                         />
                         {firstContactGhost.cutDeg !== null && firstContactGhost.cutDeg <= 88 && (
@@ -2502,7 +2681,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                               width={42 * visualScale}
                               height={19 * visualScale}
                               rx={9.5 * visualScale}
-                              fill="rgba(9, 11, 15, 0.88)"
+                              fill="rgba(14, 13, 11, 0.88)"
                               stroke="rgba(255, 255, 255, 0.35)"
                               strokeWidth={1.2}
                             />
@@ -2514,7 +2693,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                               fontSize={10.5 * visualScale}
                               fontWeight="800"
                               fill="#f8fafc"
-                              fontFamily="Inter, -apple-system, sans-serif"
+                              fontFamily="Barlow, -apple-system, sans-serif"
                             >
                               {firstContactGhost.cutDeg}°
                             </text>
@@ -2619,16 +2798,18 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             {cueStickGeom && (
               <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
                 {/* Subtle primary aim sightline tinted by shot power */}
-                <line
-                  x1={cueStickGeom.cPx.x}
-                  y1={cueStickGeom.cPx.y}
-                  x2={cueStickGeom.tPx.x}
-                  y2={cueStickGeom.tPx.y}
-                  stroke={cueStickGeom.speedColor}
-                  strokeOpacity={0.5}
-                  strokeWidth={2.2}
-                  strokeDasharray="5 5"
-                />
+                <g clipPath={`url(#${feltClipId})`}>
+                  <line
+                    x1={cueStickGeom.cPx.x}
+                    y1={cueStickGeom.cPx.y}
+                    x2={cueStickGeom.tPx.x}
+                    y2={cueStickGeom.tPx.y}
+                    stroke={cueStickGeom.speedColor}
+                    strokeOpacity={0.5}
+                    strokeWidth={2.2}
+                    strokeDasharray="5 5"
+                  />
+                </g>
                 {/* Draggable Aim Reticle */}
                 <circle
                   cx={cueStickGeom.tPx.x}
@@ -2847,7 +3028,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                             width={(cueStickGeom.isJumpCue ? 80 : 52) * visualScale}
                             height={22 * visualScale}
                             rx={11 * visualScale}
-                            fill={cueStickGeom.isJumpCue ? 'rgba(28, 16, 48, 0.94)' : 'rgba(9, 11, 15, 0.9)'}
+                            fill={cueStickGeom.isJumpCue ? 'rgba(28, 16, 48, 0.94)' : 'rgba(14, 13, 11, 0.9)'}
                             stroke={cueStickGeom.isJumpCue ? '#a855f7' : '#fbbf24'}
                             strokeWidth={1.5}
                           />
@@ -2859,7 +3040,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                             fontSize={11 * visualScale}
                             fontWeight="800"
                             fill={cueStickGeom.isJumpCue ? '#e9d5ff' : '#fde68a'}
-                            fontFamily="Inter, -apple-system, sans-serif"
+                            fontFamily="Barlow, -apple-system, sans-serif"
                           >
                             {cueStickGeom.isJumpCue
                               ? `JUMP ${Math.round(cueStickGeom.elevDeg)}°`
@@ -2885,9 +3066,13 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         const bPx = feltToTablePx({ u: activeBall.u, v: activeBall.v });
         const loupeSize = 118;
         const halfSpan = 62; // ~2.5x magnification on mobile screens
-        const lx = Math.max(loupeSize / 2 + 10, Math.min(stageSize.width - loupeSize / 2 - 10, dragStagePos.x));
+        const lxRaw = (yAbove: boolean) => (yAbove ? dragStagePos.x : dragStagePos.x + (dragStagePos.x < stageSize.width / 2 ? 1 : -1) * (loupeSize / 2 + 46));
+        const lx = Math.max(loupeSize / 2 + 10, Math.min(stageSize.width - loupeSize / 2 - 10, lxRaw(dragStagePos.y > loupeSize + 44)));
+        // Above the ball when there is room, otherwise beside it: never under the hand
         const above = dragStagePos.y > loupeSize + 44;
-        const ly = above ? dragStagePos.y - 98 : dragStagePos.y + 98;
+        const ly = above
+          ? dragStagePos.y - 98
+          : Math.max(loupeSize / 2 + 10, dragStagePos.y + 6);
 
         const { dx: dX, dy: dY } = feltToDiamondCoords({ u: activeBall.u, v: activeBall.v });
         const nearDiamond =
@@ -2952,6 +3137,18 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     filter: brandPreset.railCssFilter === 'none' ? undefined : brandPreset.railCssFilter,
                   }}
                 />
+                {pocketOverlayUrl && (
+                  <image
+                    href={pocketOverlayUrl}
+                    x="0"
+                    y="0"
+                    width={TABLE_ARTWORK.width}
+                    height={TABLE_ARTWORK.height}
+                    style={{
+                      filter: clothPreset.cssFilter === 'none' ? undefined : clothPreset.cssFilter,
+                    }}
+                  />
+                )}
                 {/* Fine diamond alignment crosslines inside magnifier */}
                 {[1, 2, 3, 4, 5, 6, 7].map((d) => {
                   const gx = TABLE_ARTWORK.felt.left + (d / 8) * TABLE_ARTWORK.felt.width;

@@ -21,8 +21,8 @@ const SHOT_MODE_OPTIONS: ReadonlyArray<{
   label: string;
 }> = [
   { id: 'standard', label: 'Normal' },
-  { id: 'jump', label: '⚡ Jump' },
-  { id: 'masse', label: '🌀 Massé' },
+  { id: 'jump', label: 'Jump' },
+  { id: 'masse', label: 'Massé' },
 ];
 
 const ELEVATION_PRESETS_BY_MODE: Record<

@@ -45,6 +45,12 @@ interface BallRackProps {
   onToggleBall: (ballType: BallType) => void;
   onDropFromRack: (ballType: BallType, clientX: number, clientY: number) => void;
   onRackLiftChange?: (lifting: boolean) => void;
+  /**
+   * While a ball is carried from the tray: where it would land. Returns true when the table is
+   * showing the ball at that spot itself (the floating copy then steps aside).
+   */
+  onRackHover?: (ballType: BallType, clientX: number, clientY: number) => boolean;
+  onRackHoverEnd?: () => void;
   /** Throw the balls to random spots (shows a dice button in the tray bar) */
   onRandomize?: () => void;
   /** 1-tap quick rack presets (8-Ball / 9-Ball / 10-Ball / Snooker) */
@@ -66,6 +72,8 @@ export default function BallRack({
   onToggleBall,
   onDropFromRack,
   onRackLiftChange,
+  onRackHover,
+  onRackHoverEnd,
   onRandomize,
   onQuickRack,
   onClose,
@@ -88,6 +96,8 @@ export default function BallRack({
     ballType: BallType;
     x: number;
     y: number;
+    /** The table is drawing this ball on its landing spot, so the floating copy hides */
+    onTable?: boolean;
   } | null>(null);
 
   const handlePointerDown = (e: React.PointerEvent<HTMLButtonElement>, ballType: BallType) => {
@@ -121,6 +131,7 @@ export default function BallRack({
     drag.clientX = e.clientX;
     drag.clientY = e.clientY;
 
+    const carryY = drag.isTouch ? e.clientY - 38 : e.clientY;
     if (!drag.isLifted) {
       if (Math.hypot(dx, dy) > 8) {
         drag.isLifted = true;
@@ -128,7 +139,8 @@ export default function BallRack({
         setLiftedBall({
           ballType: drag.ballType,
           x: e.clientX,
-          y: drag.isTouch ? e.clientY - 38 : e.clientY,
+          y: carryY,
+          onTable: onRackHover?.(drag.ballType, e.clientX, carryY) ?? false,
         });
       }
     } else {
@@ -136,7 +148,8 @@ export default function BallRack({
       setLiftedBall({
         ballType: drag.ballType,
         x: e.clientX,
-        y: drag.isTouch ? e.clientY - 38 : e.clientY,
+        y: carryY,
+        onTable: onRackHover?.(drag.ballType, e.clientX, carryY) ?? false,
       });
     }
   };
@@ -158,6 +171,7 @@ export default function BallRack({
 
     dragRef.current = null;
     setLiftedBall(null);
+    onRackHoverEnd?.();
     if (wasLifted) onRackLiftChange?.(false);
 
     if (wasLifted) {
@@ -171,12 +185,13 @@ export default function BallRack({
     const wasLifted = dragRef.current?.isLifted;
     dragRef.current = null;
     setLiftedBall(null);
+    onRackHoverEnd?.();
     if (wasLifted) onRackLiftChange?.(false);
   };
 
   return (
     <>
-      {liftedBall && (
+      {liftedBall && !liftedBall.onTable && (
         <div
           className="fixed pointer-events-none z-[80]"
           style={{
@@ -224,7 +239,7 @@ export default function BallRack({
           ) : (
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              className={`relative rounded-2xl bg-zinc-950/90 border border-emerald-400/25 backdrop-blur-xl shadow-[0_18px_44px_rgba(0,0,0,0.6),0_0_26px_rgba(16,185,129,0.16)] overflow-hidden ${
+              className={`relative rounded-2xl bg-zinc-950/90 border border-emerald-400/25 backdrop-blur-xl shadow-[0_18px_44px_rgba(0,0,0,0.6),0_0_26px_rgba(220,207,169,0.16)] overflow-hidden ${
                 closing ? 'tg-rack-out' : playIntro ? 'tg-rack-in' : ''
               }`}
             >
@@ -236,7 +251,7 @@ export default function BallRack({
                     className="tg-glow-fade pointer-events-none absolute inset-0 z-10 rounded-2xl"
                     style={{
                       boxShadow:
-                        'inset 0 0 0 1px rgba(52,211,153,0.6), inset 0 0 26px rgba(16,185,129,0.24)',
+                        'inset 0 0 0 1px rgba(220,207,169,0.6), inset 0 0 26px rgba(220,207,169,0.24)',
                     }}
                   />
                   <span

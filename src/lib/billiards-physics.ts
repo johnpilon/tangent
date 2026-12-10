@@ -150,6 +150,8 @@ const CORNER_FACING_DEG = 38;
 /** Side jaw facings turn 76 deg off the rail line (104 deg pocket facing angle) */
 const SIDE_FACING_DEG = 76;
 const KNUCKLE_R_M = 0.016;
+/** Snooker cushions end in a broad rounded jaw rather than a pool table's near-sharp point */
+const SNOOKER_KNUCKLE_R_M = 0.036;
 const CORNER_DROP_INSET_M = 0.018;
 const SIDE_DROP_DEPTH_M = 0.028;
 
@@ -166,8 +168,15 @@ function buildTableGeometry(tableSizeId: TableSizeId, tableBrandId: TableBrandId
   const H = spec.bedHeightM;
   const R = spec.ballDiameterM / 2;
   // Corner jaw points sit this far from the corner along each rail (mouth = jaw * sqrt 2)
-  const cornerJaw = spec.cornerPocketM * brand.pocketScale * Math.SQRT2;
-  const sideHalf = spec.sidePocketM * brand.pocketScale;
+  const knuckleR = spec.isSnooker ? SNOOKER_KNUCKLE_R_M : KNUCKLE_R_M;
+  // A broader knuckle curls further into the mouth before the facing starts. Stepping the jaw
+  // point back along the rail by dr * tan(turn / 2) puts the facing exactly where a sharp jaw
+  // would have it, so rounding the jaws changes how they rattle, not how wide the pocket is.
+  const roundBack = (turnDeg: number) =>
+    (knuckleR - KNUCKLE_R_M) * Math.tan((turnDeg * Math.PI) / 360);
+  const cornerJaw =
+    spec.cornerPocketM * brand.pocketScale * Math.SQRT2 + roundBack(CORNER_FACING_DEG);
+  const sideHalf = spec.sidePocketM * brand.pocketScale + roundBack(SIDE_FACING_DEG);
   const segs: CushionSeg[] = [];
   const knuckles: CushionKnuckle[] = [];
 
@@ -209,11 +218,11 @@ function buildTableGeometry(tableSizeId: TableSizeId, tableBrandId: TableBrandId
       nfx = -nfx;
       nfy = -nfy;
     }
-    const kcx = jx + ox * KNUCKLE_R_M;
-    const kcy = jy + oy * KNUCKLE_R_M;
-    knuckles.push({ cx: kcx, cy: kcy, r: KNUCKLE_R_M });
-    const tx = kcx + nfx * KNUCKLE_R_M;
-    const ty = kcy + nfy * KNUCKLE_R_M;
+    const kcx = jx + ox * knuckleR;
+    const kcy = jy + oy * knuckleR;
+    knuckles.push({ cx: kcx, cy: kcy, r: knuckleR });
+    const tx = kcx + nfx * knuckleR;
+    const ty = kcy + nfy * knuckleR;
     segs.push({ ax: tx, ay: ty, dx, dy, len: facingLen, nx: nfx, ny: nfy });
   };
 
@@ -289,16 +298,33 @@ function findCushionContact(
   return best;
 }
 
+/** Closing speed (m/s) below which the rubber returns its full, soft-shot restitution */
+const CUSHION_SOFT_SPEED_MPS = 0.9;
+/** Fraction of restitution lost per extra m/s of closing speed: hard hits crush the rubber */
+const CUSHION_HARD_LOSS_PER_MPS = 0.052;
+/** Even a break-speed hit keeps this share of the soft-shot restitution */
+const CUSHION_MIN_RESTITUTION_SHARE = 0.56;
+/** A rail hands back at most this share of the speed the ball arrived with, whatever the spin */
+const CUSHION_MAX_SPEED_RETURN = 0.93;
+/** ...and less of it per extra m/s of closing speed, down to the floor below */
+const CUSHION_RETURN_LOSS_PER_MPS = 0.05;
+const CUSHION_MIN_SPEED_RETURN = 0.62;
+/** Share of sidespin left after a rail it slipped against (the rest goes into the rubber) */
+const CUSHION_SPIN_SCRUB = 0.8;
+
 /**
  * Rubber cushion rebound along an arbitrary inward normal (n points from the cushion onto the
- * bed). Returns the closing speed into the cushion (0 if the ball was already leaving).
+ * bed). `softRestitution` is the lively bounce of a gentle shot; the harder the ball arrives, the
+ * deeper it buries into the rubber and the less of that comes back, which is what stops a
+ * break-speed ball from lapping the table. Returns the closing speed into the cushion (0 if the
+ * ball was already leaving).
  */
 function applyCushionImpulse(
   b: PhysBall,
   nx: number,
   ny: number,
   R: number,
-  restitution: number,
+  softRestitution: number,
   muCushion: number
 ): number {
   // Tangent pointing to the RIGHT of the ball's heading into the rail (screen Y-down):
@@ -308,34 +334,58 @@ function applyCushionImpulse(
   const vn = b.vx * nx + b.vy * ny; // Negative (approaching rail)
   if (vn >= 0) return 0;
 
+  const closing = -vn;
+  const restitution =
+    softRestitution *
+    Math.max(
+      CUSHION_MIN_RESTITUTION_SHARE,
+      1 - CUSHION_HARD_LOSS_PER_MPS * Math.max(0, closing - CUSHION_SOFT_SPEED_MPS)
+    );
+
   const vt = b.vx * tx + b.vy * ty;
-  const jn = -(1 + restitution) * vn;
+  const jn = (1 + restitution) * closing;
 
   // Cushion rubber grip converts Right English (+wz) into +vt rebound kick!
   const vContactT = vt - R * b.wz;
   const maxJt = muCushion * jn;
   const desiredJt = -(2 / 7) * vContactT; // Exact rigid-sphere tangential impulse factor 2/7
-  const jt = Math.max(-maxJt, Math.min(maxJt, desiredJt));
+  let jt = Math.max(-maxJt, Math.min(maxJt, desiredJt));
 
-  const nextVn = -restitution * vn;
-  const nextVt = vt + jt;
+  const nextVn = restitution * closing;
+  // Running English keeps a ball lively around the table, but the rubber is a lossy spring:
+  // the ball never leaves a rail faster than it arrived, however much spin it carried in.
+  const speedInSq = vn * vn + vt * vt;
+  const maxReturn = Math.max(
+    CUSHION_MIN_SPEED_RETURN,
+    CUSHION_MAX_SPEED_RETURN - CUSHION_RETURN_LOSS_PER_MPS * Math.max(0, closing - CUSHION_SOFT_SPEED_MPS)
+  );
+  const maxOutSq = speedInSq * maxReturn * maxReturn;
+  let nextVt = vt + jt;
+  if (nextVn * nextVn + nextVt * nextVt > maxOutSq) {
+    const capVt = Math.sqrt(Math.max(0, maxOutSq - nextVn * nextVn));
+    nextVt = Math.max(-capVt, Math.min(capVt, nextVt));
+    jt = nextVt - vt;
+  }
   b.vx = nextVn * nx + nextVt * tx;
   b.vy = nextVn * ny + nextVt * ty;
 
   // The same rub that kicks the ball along the rail is paid for out of its sidespin
   // (and a ball arriving with no spin picks some up): the contact point ends up gripping,
   // never slipping faster than it came in, so a rail can only ever take energy away.
-  b.wz -= (2.5 * jt) / R;
+  // Spin the rubber could not turn into speed is scrubbed off as heat on the way through.
+  const wzAfterGrip = b.wz - (2.5 * jt) / R;
+  const scrub = Math.abs(desiredJt) > maxJt ? CUSHION_SPIN_SCRUB : 1;
+  b.wz = wzAfterGrip * scrub;
 
   // Roll after the rebound: the nose sits above the ball's equator, so the cushion both keeps
   // some of the old roll and drives the ball back into fresh roll away from the rail. Draw spin
   // (rolling away from the rail already) is kept, never inverted.
   const un = b.ux * nx + b.uy * ny;
   const ut = b.ux * tx + b.uy * ty;
-  const nextUn = un * 0.65 + 0.55 * (1 + restitution) * -vn;
+  const nextUn = un * 0.65 + 0.55 * (1 + restitution) * closing;
   b.ux = nextUn * nx + ut * 0.85 * tx;
   b.uy = nextUn * ny + ut * 0.85 * ty;
-  return -vn;
+  return closing;
 }
 
 /** Smallest closing speed at slate touchdown worth a landing ripple (m/s) */
@@ -344,6 +394,8 @@ const LANDING_MIN_VZ = 0.1;
 const SLATE_BOUNCE_MIN_VZ = 0.2;
 /** Jump-cue launch needs at least this much cue elevation (deg) */
 export const JUMP_MIN_ELEVATION_DEG = 15;
+/** Cue elevation (deg) above which a non-jump stroke starts losing power */
+const MASSE_DERATE_FROM_DEG = 12;
 
 /**
  * Deterministic 3D-spin billiards shot simulator.
@@ -418,12 +470,17 @@ export function simulateShot({
   if (aimLen < 1e-5) return emptyResult();
 
   const baseAngle = Math.atan2(aimDy, aimDx);
-  const vStroke = speedMpsOverride ?? speedFineToMps(cueTip.speedFine ?? cueTip.speed);
   const elevDeg = Math.max(0, Math.min(80, cueTip.elevationDeg ?? 5));
+  const isJumpStroke = cueTip.shotMode === 'jump' && elevDeg >= JUMP_MIN_ELEVATION_DEG;
+  // A jacked-up masse stroke is short and stabbed down at the cloth: nobody delivers break
+  // power from there, so the stroke loses up to half its speed as the cue stands up.
+  const elevatedShare = isJumpStroke ? 0 : Math.max(0, (elevDeg - MASSE_DERATE_FROM_DEG) / (80 - MASSE_DERATE_FROM_DEG));
+  const vStroke =
+    (speedMpsOverride ?? speedFineToMps(cueTip.speedFine ?? cueTip.speed)) * (1 - 0.5 * elevatedShare);
   const elevRad = (elevDeg * Math.PI) / 180;
   const cosElev = Math.cos(elevRad);
   const sinElev = Math.sin(elevRad);
-  const isJump = cueTip.shotMode === 'jump' && elevDeg >= JUMP_MIN_ELEVATION_DEG;
+  const isJump = isJumpStroke;
 
   // Horizontal launch speed diminishes at steep cue elevation (energy driven downward into slate)
   const v0 = isJump ? vStroke * Math.max(0.22, cosElev * 0.93) : vStroke * Math.max(0.2, cosElev);

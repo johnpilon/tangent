@@ -14,8 +14,8 @@ import {
   Type,
   Waypoints,
   X,
-  Zap,
 } from 'lucide-react';
+import CueIcon from '@/components/CueIcon';
 import type { StrokeStyle, ToolMode } from '@/types/tangent';
 import { CURVE_BEND_PRESETS, type CurveBendPreset } from './DrawToolbar';
 
@@ -398,7 +398,7 @@ export default function ToolRadialDisc({
   const TriggerIcon = activeToolMeta
     ? activeToolMeta.icon
     : toolMode === 'shoot'
-      ? Zap
+      ? CueIcon
       : MousePointer2;
 
   const activeBendLabel =
@@ -791,7 +791,7 @@ export default function ToolRadialDisc({
                   ? 'bg-zinc-900/95 text-white hover:brightness-110'
                   : toolMode === 'shoot'
                     ? 'bg-amber-400/20 text-amber-300 border-amber-400/65 hover:bg-amber-400/30 shadow-[0_0_16px_rgba(251,191,36,0.28)]'
-                    : 'bg-zinc-950/88 text-emerald-300 border-emerald-400/55 hover:bg-zinc-900 shadow-[0_0_16px_rgba(16,185,129,0.25)]'
+                    : 'bg-zinc-950/88 text-emerald-300 border-emerald-400/55 hover:bg-zinc-900 shadow-[0_0_16px_rgba(220,207,169,0.25)]'
           }`}
         >
           {hint === 'show' && !open && (

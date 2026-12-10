@@ -57,7 +57,7 @@ import {
   type BallSpotTrackMemory,
 } from './ar-spotter';
 import { multiplyMat4ColMajor } from './webxr-ar';
-import type { PlacedBall, TableSizeId } from '@/types/tangent';
+import type { CueTipState, PlacedBall, TableSizeId } from '@/types/tangent';
 
 describe('table-spec coordinates', () => {
   it('round-trips felt <-> table pixels accurately', () => {
@@ -432,8 +432,100 @@ describe('3D-spin billiards physics engine', () => {
     expect(railHits).toBeGreaterThan(300);
     // Hit dead centre, every rail costs speed
     expect(worstCentre).toBeLessThanOrEqual(1.0);
-    // Running english may carry a ball off a rail a little quicker, but not by much
-    expect(worstSpin).toBeLessThan(1.5);
+    // ...and running english keeps a ball lively without the rubber adding real speed (the few
+    // percent of slack is the ball's own roll catching up in the frames after the rebound)
+    expect(worstSpin).toBeLessThan(1.1);
+  });
+
+  /** Lone cue ball fired from the table centre: distinct cushion hits and metres travelled */
+  const loneBallRun = (
+    size: '7ft' | '9ft',
+    cloth: 'fast' | 'medium' | 'slow',
+    angle: number,
+    cueTip: CueTipState
+  ) => {
+    const spec = TABLE_SIZES[size];
+    const res = simulateShot({
+      balls: [{ id: 'cue', ballType: 'cue', u: 0.5, v: 0.5 }],
+      aimTargetFelt: { u: 0.5 + Math.cos(angle) * 0.2, v: 0.5 + Math.sin(angle) * 0.4 },
+      cueTip,
+      tableSizeId: size,
+      tableBrandId: 'brunswick',
+      clothSpeedId: cloth,
+      maxSeconds: 40,
+    });
+    const dropT = res.pocketed.length ? res.pocketed[0].t : Infinity;
+    let rails = 0;
+    let last = -1;
+    for (const e of res.soundEvents ?? []) {
+      if (e.kind !== 'cushion' || e.t > dropT) continue;
+      if (e.t - last > 0.04) rails++;
+      last = e.t;
+    }
+    let metres = 0;
+    const f = res.frames;
+    for (let k = 1; k < f.length; k++) {
+      metres += Math.hypot(
+        (f[k].balls[0].u - f[k - 1].balls[0].u) * spec.bedWidthM,
+        (f[k].balls[0].v - f[k - 1].balls[0].v) * spec.bedHeightM
+      );
+    }
+    return { rails, metres, lengths: metres / spec.bedWidthM, settled: res.settled };
+  };
+
+  it('a break-speed ball up and down a 9ft table dies after about five lengths', () => {
+    const tip: CueTipState = { tipX: 0, tipY: 0, speed: 5, enabled: true };
+    const fast = loneBallRun('9ft', 'fast', 0.004, tip);
+    const medium = loneBallRun('9ft', 'medium', 0.004, tip);
+    const slow = loneBallRun('9ft', 'slow', 0.004, tip);
+    expect(fast.lengths).toBeGreaterThan(4.6);
+    expect(fast.lengths).toBeLessThan(6.4);
+    expect(medium.lengths).toBeLessThan(fast.lengths);
+    expect(slow.lengths).toBeLessThan(medium.lengths);
+    expect(slow.lengths).toBeGreaterThan(3);
+    expect(slow.lengths).toBeLessThan(4.5);
+    // The first cushion of a smash eats far more than a soft one does
+    const lag = loneBallRun('9ft', 'fast', 0.004, { tipX: 0, tipY: 0, speed: 2, enabled: true });
+    expect(lag.lengths).toBeGreaterThan(1.2);
+  });
+
+  it('nothing laps a slow bar table, whatever the angle or the English', () => {
+    let worstRails = 0;
+    let worstMetres = 0;
+    let totalRails = 0;
+    let shots = 0;
+    for (let i = 0; i < 48; i++) {
+      const angle = (i / 48) * Math.PI * 2 + 0.013;
+      for (const tipX of [-0.6, 0, 0.6]) {
+        const run = loneBallRun('7ft', 'slow', angle, { tipX, tipY: 0, speed: 5, enabled: true });
+        expect(run.settled).toBe(true);
+        worstRails = Math.max(worstRails, run.rails);
+        worstMetres = Math.max(worstMetres, run.metres);
+        totalRails += run.rails;
+        shots++;
+      }
+    }
+    // Full power with running English reaches eight cushions only by rattling a corner
+    expect(worstRails).toBeLessThanOrEqual(8);
+    expect(totalRails / shots).toBeLessThan(5.6);
+    expect(worstMetres).toBeLessThan(9);
+  });
+
+  it('a jacked-up masse cannot be struck at break power', () => {
+    let worstRails = 0;
+    for (let i = 0; i < 24; i++) {
+      const angle = (i / 24) * Math.PI * 2 + 0.013;
+      const run = loneBallRun('7ft', 'slow', angle, {
+        tipX: 0.5,
+        tipY: 0,
+        speed: 5,
+        enabled: true,
+        shotMode: 'masse',
+        elevationDeg: 58,
+      });
+      worstRails = Math.max(worstRails, run.rails);
+    }
+    expect(worstRails).toBeLessThanOrEqual(6);
   });
 
   it('randomize scatters exactly the balls it is given, apart and on the cloth', () => {
@@ -1182,6 +1274,55 @@ describe('metric aiming, pockets and spin transfer', () => {
         tableBrandId: 'brunswick',
       });
       expect(`${cut}: ${res.pocketed.find((p) => p.id === 'o')?.pocketId}`).toBe(`${cut}: top-right`);
+    }
+  });
+
+  it('a bar box takes a wider ball than an 8ft or 9ft, and snooker jaws are the tightest', () => {
+    // Roll a lone ball from the middle of the table at a corner pocket, aimed a little further
+    // off its centre each time, and count how many of those lines still drop.
+    const accepted = (size: TableSizeId) => {
+      const t = TABLE_SIZES[size];
+      const pocket = TABLE_ARTWORK.pockets[2].aimFelt; // top-right
+      const lineX = (pocket.u - 0.5) * t.bedWidthM;
+      const lineY = (pocket.v - 0.5) * t.bedHeightM;
+      const len = Math.hypot(lineX, lineY);
+      let drops = 0;
+      for (let offMm = -70; offMm <= 70; offMm += 2) {
+        const off = offMm / 1000;
+        const res = simulateShot({
+          balls: [{ id: 'cue', ballType: 'cue', u: 0.5, v: 0.5 }],
+          aimTargetFelt: {
+            u: pocket.u + ((-lineY / len) * off) / t.bedWidthM,
+            v: pocket.v + ((lineX / len) * off) / t.bedHeightM,
+          },
+          cueTip: { tipX: 0, tipY: 0, speed: 2, enabled: true },
+          tableSizeId: size,
+          tableBrandId: 'brunswick',
+        });
+        if (res.pocketed.some((b) => b.pocketId === 'top-right')) drops++;
+      }
+      return drops;
+    };
+    const bar = accepted('7ft');
+    const eight = accepted('8ft');
+    const nine = accepted('9ft');
+    const snooker = accepted('12ft-snooker');
+    expect(bar).toBeGreaterThan(eight);
+    expect(eight).toBeGreaterThanOrEqual(nine);
+    expect(nine).toBeGreaterThan(snooker);
+    expect(snooker).toBeGreaterThan(0);
+  });
+
+  it('a snooker ball aimed at the heart of any pocket drops', () => {
+    for (const pocket of TABLE_ARTWORK.pockets) {
+      const res = simulateShot({
+        balls: [{ id: 'cue', ballType: 'cue', u: 0.5, v: pocket.aimFelt.v < 0.5 ? 0.62 : 0.38 }],
+        aimTargetFelt: pocket.aimFelt,
+        cueTip: { tipX: 0, tipY: 0, speed: 3, enabled: true },
+        tableSizeId: '12ft-snooker',
+        tableBrandId: 'brunswick',
+      });
+      expect(`${pocket.id}: ${res.pocketed.length}`).toBe(`${pocket.id}: 1`);
     }
   });
 

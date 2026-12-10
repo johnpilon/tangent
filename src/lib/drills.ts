@@ -1510,7 +1510,7 @@ export const BUILT_IN_DRILLS: Drill[] = [
             locked: true,
           },
         ],
-        cueTip: { tipX: -0.4, tipY: 0.35, speed: 4, enabled: true },
+        cueTip: { tipX: 0, tipY: 0, speed: 4, speedFine: 4.5, enabled: true },
         goodOutcome: 'Cue ball rebounds off top → head → bottom rail cleanly into the head-string zone.',
         commonMistake: 'Overcutting the 2-ball sends the cue ball straight into the top-right pocket.',
       },

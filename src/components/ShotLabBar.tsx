@@ -2,13 +2,15 @@ import {
   Check,
   ChevronUp,
   CopyPlus,
+  EyeOff,
   Pause,
   Play,
   Plus,
   RotateCcw,
+  Route,
   ScanEye,
-  Zap,
 } from 'lucide-react';
+import CueIcon from '@/components/CueIcon';
 import type {
   BallStyleId,
   ClothSpeedId,
@@ -19,6 +21,8 @@ import type {
 } from '@/types/tangent';
 import { describeCueElevation, describeCueTip, getSpeedColor } from '@/lib/geometry';
 import Ball from './Ball';
+import AimDial from './AimDial';
+import { PATH_MODE_LABELS, type PathMode } from '@/lib/storage';
 import SpeedSlider from './SpeedSlider';
 
 interface ShotLabBarProps {
@@ -34,6 +38,11 @@ interface ShotLabBarProps {
   playbackRate: 0.25 | 0.5 | 1;
   onChangeSpeed: (speed: CueSpeed, speedFine: number) => void;
   onCycleClothSpeed?: () => void;
+  /** How much of the ball paths is drawn, and the tap that cycles it */
+  pathMode?: PathMode;
+  onCyclePathMode?: () => void;
+  /** Fine-aim dial: turn the aim line by a fraction of a degree */
+  onNudgeAim?: (deg: number) => void;
   onChangeShotMode?: (mode: ShotCueMode) => void;
   onPlaceCueBall?: () => void;
   onProjectToAr?: () => void;
@@ -70,6 +79,9 @@ export default function ShotLabBar({
   hasCueBall,
   clothSpeedId,
   hasObstacleAhead = false,
+  pathMode = 'full',
+  onCyclePathMode,
+  onNudgeAim,
   simulation,
   currentTime,
   isPlaying,
@@ -249,24 +261,61 @@ export default function ShotLabBar({
 
     // Tucked away: one slim pill, the whole table stays in view
     if (collapsed) {
+      const progressPct = Math.max(0, Math.min(100, (currentTime / duration) * 100));
+      if (isPlaying) {
+        return (
+          <div
+            data-testid="shot-replay-pill"
+            data-popover="shot"
+            className="flex-shrink-0 z-30 px-2 sm:px-4 flex justify-center"
+          >
+            <div className="h-9 px-1.5 rounded-full bg-zinc-950/68 border border-sky-400/30 backdrop-blur-md shadow-xl flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onTogglePlay}
+                aria-label="Pause replay"
+                className="w-7 h-7 rounded-full bg-emerald-500/90 hover:bg-emerald-400 text-zinc-950 flex items-center justify-center flex-shrink-0"
+              >
+                <Pause className="w-3.5 h-3.5 fill-current" />
+              </button>
+              <div className="w-20 sm:w-28 h-1.5 rounded-full bg-white/15 overflow-hidden flex-shrink-0">
+                <div
+                  className="h-full bg-emerald-400 transition-[width] duration-75"
+                  style={{ width: `${progressPct}%` }}
+                />
+              </div>
+              <span className="tabular-nums text-[10.5px] font-semibold text-zinc-200">
+                {currentTime.toFixed(1)}s
+              </span>
+              <button
+                type="button"
+                data-testid="shot-replay-expand"
+                onClick={onExpand}
+                aria-label="Show shot menu"
+                title="Expand replay controls"
+                className="w-7 h-7 rounded-full hover:bg-white/10 flex items-center justify-center text-sky-300 flex-shrink-0"
+              >
+                <ChevronUp className="w-4 h-4" />
+              </button>
+            </div>
+          </div>
+        );
+      }
+
       return (
         <div
           data-testid="shot-replay-pill"
           data-popover="shot"
           className="flex-shrink-0 z-30 px-2 sm:px-4 flex justify-center"
         >
-          <div className="h-10 p-1 rounded-full bg-zinc-900/95 border border-sky-400/35 backdrop-blur-md shadow-2xl flex items-center gap-1">
+          <div className="h-10 px-1.5 rounded-full bg-zinc-950/86 border border-sky-400/35 backdrop-blur-md shadow-2xl flex items-center gap-1">
             <button
               type="button"
               onClick={onTogglePlay}
-              aria-label={isPlaying ? 'Pause replay' : 'Play replay'}
+              aria-label="Play replay"
               className="w-8 h-8 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 flex items-center justify-center flex-shrink-0"
             >
-              {isPlaying ? (
-                <Pause className="w-3.5 h-3.5 fill-current" />
-              ) : (
-                <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
-              )}
+              <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
             </button>
             <button
               type="button"
@@ -275,9 +324,28 @@ export default function ShotLabBar({
               aria-label="Show shot menu"
               className="h-8 pl-1.5 pr-2 rounded-full hover:bg-white/10 flex items-center gap-1.5 text-[11px] font-semibold text-zinc-200"
             >
-              <span className="tabular-nums text-zinc-400">{currentTime.toFixed(1)}s</span>
               {outcomeBadges}
-              <ChevronUp className="w-4 h-4 text-sky-300 flex-shrink-0" />
+              <ChevronUp className="w-3.5 h-3.5 text-sky-300 flex-shrink-0" />
+            </button>
+            <button
+              type="button"
+              data-testid="shot-pill-reaim"
+              onClick={onReAim}
+              aria-label="Re-Aim"
+              title="Re-Aim"
+              className="w-8 h-8 rounded-full bg-zinc-800/90 hover:bg-zinc-700 border border-white/10 text-zinc-200 flex items-center justify-center flex-shrink-0"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              data-testid="shot-pill-keep"
+              onClick={onKeepResult}
+              aria-label="Keep result"
+              title="Keep ball positions"
+              className="w-8 h-8 rounded-full bg-sky-500/25 hover:bg-sky-500/35 border border-sky-400/45 text-sky-200 flex items-center justify-center flex-shrink-0"
+            >
+              <Check className="w-3.5 h-3.5" />
             </button>
           </div>
         </div>
@@ -290,7 +358,7 @@ export default function ShotLabBar({
         data-popover="shot"
         className="flex-shrink-0 z-30 px-2 sm:px-4"
       >
-        <div className="mx-auto max-w-3xl min-h-[111px] rounded-2xl bg-zinc-900/95 border border-sky-400/35 backdrop-blur-md shadow-2xl px-2 sm:px-3 py-2 flex flex-col justify-center gap-2.5">
+        <div className="mx-auto max-w-3xl min-h-[96px] rounded-2xl bg-zinc-950/86 border border-sky-400/35 backdrop-blur-xl shadow-2xl px-2 sm:px-3 py-1.5 flex flex-col justify-center gap-2">
           {/* Row 1: Play/Pause + Timeline Scrubber (times + outcome underneath) + Slow-Mo Rate */}
           <div className="flex items-center gap-2">
             <button
@@ -401,11 +469,11 @@ export default function ShotLabBar({
   };
 
   const shotModeLabel = suggestJumpOver
-    ? '⚡ Jump Over?'
+    ? 'Jump over?'
     : shotMode === 'jump'
-      ? '⚡ Jump'
+      ? 'Jump'
       : shotMode === 'masse'
-        ? '🌀 Massé'
+        ? 'Massé'
         : 'Normal';
 
   if (inline) {
@@ -507,11 +575,11 @@ export default function ShotLabBar({
             disabled={!hasCueBall}
             style={{
               backgroundColor: speedColor,
-              color: darkTextOnPower ? '#090b0f' : '#ffffff',
+              color: darkTextOnPower ? '#0e0d0b' : '#ffffff',
             }}
             className="h-9 px-3.5 rounded-xl hover:brightness-110 disabled:opacity-40 text-xs font-extrabold flex items-center gap-1.5 flex-shrink-0 active:scale-95"
           >
-            <Zap className="w-4 h-4 fill-current" />
+            <CueIcon className="w-4 h-4" />
             <span>SHOOT</span>
           </button>
         )}
@@ -519,26 +587,41 @@ export default function ShotLabBar({
     );
   }
 
+  const fullTipLabel = describeCueTip(cueTip.tipX, cueTip.tipY);
+  const compactTipLabel = fullTipLabel
+    .replace('Center / Stun', 'Center')
+    .replace('Right English', 'Right')
+    .replace('Left English', 'Left');
+  const fullElevLabel = describeCueElevation(elevDeg, shotMode);
+  const compactElevLabel =
+    shotMode === 'jump'
+      ? `${elevDeg}° Jump`
+      : shotMode === 'masse'
+        ? `${elevDeg}° Massé`
+        : isElevated
+          ? `${elevDeg}° Swerve`
+          : `${elevDeg}° · Spin`;
+
   return (
     <div data-testid="shot-aim-bar" data-popover="shot" className="flex-shrink-0 z-30 px-2 sm:px-4">
-      <div className="mx-auto max-w-3xl min-h-[111px] rounded-2xl bg-zinc-900/95 border border-white/15 backdrop-blur-md shadow-2xl px-2 sm:px-3 py-2 space-y-1.5">
+      <div className="mx-auto max-w-3xl min-h-[96px] rounded-2xl bg-zinc-950/82 border border-white/15 backdrop-blur-xl shadow-2xl px-2 sm:px-3 py-1.5 space-y-1">
         {/* Top Compact Chips Row: Shot Mode + Cloth Speed (keeps slider spacious on narrow phones!) */}
         {(onChangeShotMode || (clothSpeedId && onCycleClothSpeed)) && (
-          <div className="flex items-center justify-between gap-1.5">
+          <div className="flex items-center justify-between gap-1.5 pt-0.5">
             {onChangeShotMode ? (
               <button
                 type="button"
                 data-testid="shot-mode-cycle-button"
                 onClick={handleShotModeTap}
                 title="Tap to switch Normal / Jump / Massé"
-                className={`h-6 px-2.5 rounded-full border text-[10.5px] font-bold flex items-center gap-1 whitespace-nowrap transition-all ${
+                className={`h-8 px-2.5 flex-shrink-0 rounded-lg border text-[12px] font-semibold flex items-center gap-1 whitespace-nowrap transition-colors ${
                   suggestJumpOver
-                    ? 'bg-violet-500/30 border-violet-300 text-violet-100 animate-pulse shadow-[0_0_12px_rgba(168,85,247,0.45)]'
+                    ? 'bg-amber-400/25 border-amber-300 text-amber-100 animate-pulse'
                     : shotMode === 'jump'
-                      ? 'bg-violet-500 text-white border-violet-300'
+                      ? 'bg-sky-300 text-zinc-950 border-sky-200'
                       : shotMode === 'masse'
                         ? 'bg-amber-400 text-zinc-950 border-amber-200'
-                        : 'bg-zinc-950/80 hover:bg-zinc-800 border-white/12 text-zinc-300'
+                        : 'bg-zinc-900 border-zinc-600 text-zinc-200'
                 }`}
               >
                 <span>{shotModeLabel}</span>
@@ -550,16 +633,40 @@ export default function ShotLabBar({
               <span />
             )}
 
+            {onNudgeAim && hasCueBall ? <AimDial onNudge={onNudgeAim} /> : <span className="flex-1" />}
+
+            {onCyclePathMode && (
+              <button
+                type="button"
+                data-testid="shot-path-mode-button"
+                onClick={onCyclePathMode}
+                aria-label={`Ball paths: ${PATH_MODE_LABELS[pathMode]}. Tap to change`}
+                title="Ball paths: all, aim line only, or none"
+                className={`h-8 px-2 flex-shrink-0 rounded-lg border text-[12px] font-semibold flex items-center gap-1 whitespace-nowrap transition-colors ${
+                  pathMode === 'full'
+                    ? 'bg-zinc-900 border-zinc-600 text-zinc-200'
+                    : 'bg-zinc-900 border-zinc-700 text-zinc-400'
+                }`}
+              >
+                {pathMode === 'off' ? (
+                  <EyeOff className="w-3.5 h-3.5" />
+                ) : (
+                  <Route className="w-3.5 h-3.5" />
+                )}
+                <span>{pathMode === 'full' ? 'Paths' : pathMode === 'aim' ? 'Aim only' : 'No lines'}</span>
+              </button>
+            )}
+
             {clothSpeedId && onCycleClothSpeed && (
               <button
                 type="button"
                 data-testid="shot-cloth-speed-button"
                 onClick={onCycleClothSpeed}
                 title="Cycle cloth speed (Fast / Medium / Slow)"
-                className="h-6 px-2.5 rounded-full bg-zinc-950/80 hover:bg-zinc-800 border border-white/12 text-[10.5px] font-semibold text-zinc-300 flex items-center gap-1 whitespace-nowrap transition-colors"
+                className="h-8 px-2 flex-shrink-0 rounded-lg bg-zinc-900 border border-zinc-600 text-[12px] font-semibold text-zinc-200 flex items-center gap-1 whitespace-nowrap transition-colors"
               >
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-                <span>{CLOTH_SHORT_LABELS[clothSpeedId]} Cloth</span>
+                <span>{CLOTH_SHORT_LABELS[clothSpeedId]}</span>
+                <span className="text-zinc-500">cloth</span>
               </button>
             )}
           </div>
@@ -572,7 +679,7 @@ export default function ShotLabBar({
             type="button"
             data-testid="shot-spin-trigger"
             onClick={onOpenSpinPad}
-            title="Adjust English, Follow/Draw, Jump & Cue Elevation"
+            title={`${fullTipLabel} · ${fullElevLabel} — Adjust English, Follow/Draw, Jump & Cue Elevation`}
             className={`flex items-center gap-1.5 sm:gap-2 px-2 py-1.5 rounded-xl border transition-colors min-w-0 flex-shrink ${
               shotMode === 'jump'
                 ? 'bg-violet-500/18 hover:bg-violet-500/28 border-violet-400/50'
@@ -614,8 +721,9 @@ export default function ShotLabBar({
               />
             </svg>
             <div className="text-left leading-tight min-w-0">
-              <div className="text-[10.5px] sm:text-[11px] font-semibold text-white whitespace-nowrap max-w-[78px] sm:max-w-[115px] truncate">
-                {describeCueTip(cueTip.tipX, cueTip.tipY)}
+              <div className="text-[10.5px] sm:text-[11px] font-semibold text-white whitespace-nowrap max-w-[98px] sm:max-w-[125px] truncate">
+                <span className="sm:hidden">{compactTipLabel}</span>
+                <span className="hidden sm:inline">{fullTipLabel}</span>
               </div>
               <div
                 className={`text-[9.5px] sm:text-[10px] font-semibold whitespace-nowrap truncate ${
@@ -626,11 +734,8 @@ export default function ShotLabBar({
                       : 'text-emerald-300'
                 }`}
               >
-                {shotMode === 'jump'
-                  ? `${elevDeg}° Jump`
-                  : isElevated
-                    ? describeCueElevation(elevDeg)
-                    : `${elevDeg}° · Spin`}
+                <span className="sm:hidden">{compactElevLabel}</span>
+                <span className="hidden sm:inline">{fullElevLabel}</span>
               </div>
             </div>
           </button>
@@ -659,7 +764,7 @@ export default function ShotLabBar({
               disabled={!hasCueBall}
               style={{
                 backgroundColor: speedColor,
-                color: darkTextOnPower ? '#090b0f' : '#ffffff',
+                color: darkTextOnPower ? '#0e0d0b' : '#ffffff',
                 boxShadow:
                   shotMode === 'jump'
                     ? `0 0 0 2px rgba(168,85,247,0.7), 0 6px 20px ${speedColor}44`
@@ -667,7 +772,7 @@ export default function ShotLabBar({
               }}
               className="h-11 px-3.5 sm:px-5 rounded-xl hover:brightness-110 disabled:opacity-40 text-xs sm:text-sm font-extrabold flex items-center gap-1.5 flex-shrink-0 transition-all active:scale-95"
             >
-              <Zap className="w-4 h-4 fill-current" />
+              <CueIcon className="w-4 h-4" />
               <span>SHOOT</span>
             </button>
           )}
