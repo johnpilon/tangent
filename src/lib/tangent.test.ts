@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { isNewerBuildId } from './app-shell';
 import {
   diamond,
   feltToTablePx,
@@ -1618,5 +1619,16 @@ describe('built-in drills on the physics engine', () => {
     expect(res2.clearedBallIds).toContain('jm2-7');
     expect(res2.clippedBallIds).not.toContain('jm2-7');
     expect(res2.jumpedOffTable).toBe(false);
+  });
+});
+
+describe('App update checker build comparison', () => {
+  it('flags a newer build only when current and remote build IDs are non-empty and differ', () => {
+    expect(isNewerBuildId('abc1234-1', 'def5678-2')).toBe(true);
+    expect(isNewerBuildId('abc1234-1', 'abc1234-1')).toBe(false);
+    expect(isNewerBuildId('abc1234-1', '  abc1234-1  ')).toBe(false);
+    expect(isNewerBuildId('abc1234-1', '')).toBe(false);
+    expect(isNewerBuildId('abc1234-1', null)).toBe(false);
+    expect(isNewerBuildId(undefined, 'def5678-2')).toBe(false);
   });
 });

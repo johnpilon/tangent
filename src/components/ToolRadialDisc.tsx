@@ -5,8 +5,8 @@ import {
   CircleDot,
   Crosshair,
   Eraser,
+  Hand,
   Magnet,
-  MousePointer2,
   MoveUpRight,
   Pencil,
   Spline,
@@ -399,7 +399,7 @@ export default function ToolRadialDisc({
     ? activeToolMeta.icon
     : toolMode === 'shoot'
       ? CueIcon
-      : MousePointer2;
+      : Hand;
 
   const activeBendLabel =
     CURVE_BEND_PRESETS.find((p) => p.id === curveBendPreset)?.label ?? 'Gentle';
@@ -522,7 +522,7 @@ export default function ToolRadialDisc({
               aria-label="Exit draw mode to Move"
               className="h-5 px-1.5 rounded-full bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/40 text-emerald-200 text-[9.5px] font-bold flex items-center gap-0.5"
             >
-              <MousePointer2 className="w-2.5 h-2.5" />
+              <Hand className="w-2.5 h-2.5" />
               <span>Move</span>
             </button>
           </div>
@@ -699,7 +699,7 @@ export default function ToolRadialDisc({
                 : 'bg-zinc-900/94 border-emerald-400/55 text-emerald-200'
           }`}
         >
-          <MousePointer2 className="w-3.5 h-3.5 flex-shrink-0" />
+          <Hand className="w-3.5 h-3.5 flex-shrink-0" />
           <span className="text-[10.5px] font-bold leading-none">Move</span>
         </button>
 

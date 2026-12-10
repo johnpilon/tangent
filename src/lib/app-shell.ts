@@ -230,8 +230,154 @@ export function registerOfflineWorker(): void {
   if (typeof window === 'undefined' || !('serviceWorker' in navigator)) return;
   if (!import.meta.env.PROD) return;
   window.addEventListener('load', () => {
-    navigator.serviceWorker.register('./sw.js').catch(() => {
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {
       /* offline support is optional */
     });
   });
+}
+
+/** True when a fetched version.json payload represents a different (newer) production build */
+export function isNewerBuildId(
+  currentBuildId: string | undefined,
+  remoteBuildId: unknown
+): boolean {
+  if (!currentBuildId || typeof remoteBuildId !== 'string') return false;
+  const remote = remoteBuildId.trim();
+  return remote.length > 0 && remote !== currentBuildId;
+}
+
+const UPDATE_CHECK_MIN_GAP_MS = 30_000;
+const UPDATE_POLL_INTERVAL_MS = 5 * 60_000;
+
+/**
+ * Automatically checks for new deployed builds (via uncached ./version.json + Service Worker
+ * registration checks) immediately on launch, whenever the app returns to the foreground, and
+ * periodically while open. Calling applyUpdate() wipes all stale caches and reloads cleanly so
+ * users never need to force-refresh or clear cache manually.
+ */
+export function useAppUpdateChecker(): {
+  updateAvailable: boolean;
+  isUpdating: boolean;
+  applyUpdate: () => Promise<void>;
+  dismissUpdate: () => void;
+} {
+  const [availableBuildId, setAvailableBuildId] = useState<string | null>(null);
+  const [dismissedBuildId, setDismissedBuildId] = useState<string | null>(null);
+  const [isUpdating, setIsUpdating] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || !import.meta.env.PROD) return;
+    // Clean up cache-busting query param left by an update reload so the address bar stays tidy
+    try {
+      const url = new URL(window.location.href);
+      if (url.searchParams.has('u')) {
+        url.searchParams.delete('u');
+        window.history.replaceState(window.history.state, '', url.toString());
+      }
+    } catch {
+      // ignore
+    }
+    const currentBuildId = typeof __APP_BUILD_ID__ === 'string' ? __APP_BUILD_ID__ : '';
+    if (!currentBuildId) return;
+
+    let alive = true;
+    let lastCheckedAt = 0;
+
+    const checkForUpdate = async (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastCheckedAt < UPDATE_CHECK_MIN_GAP_MS) return;
+      lastCheckedAt = now;
+
+      // 1. Check fresh uncached ./version.json straight from the host (bypasses SW & HTTP cache)
+      try {
+        const res = await fetch(`./version.json?t=${now}`, { cache: 'no-store' });
+        if (res.ok) {
+          const data = (await res.json()) as { buildId?: unknown };
+          if (alive && isNewerBuildId(currentBuildId, data?.buildId)) {
+            setAvailableBuildId(String(data.buildId).trim());
+            return;
+          }
+        }
+      } catch {
+        // Offline or unreachable — stay silent so offline pool hall play is never interrupted
+      }
+
+      // 2. Also nudge the Service Worker to check for a newer sw.js
+      if ('serviceWorker' in navigator) {
+        try {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (!reg) return;
+          if (reg.waiting && alive) {
+            setAvailableBuildId((prev) => prev ?? 'sw-waiting');
+            return;
+          }
+          await reg.update().catch(() => undefined);
+          if (reg.waiting && alive) {
+            setAvailableBuildId((prev) => prev ?? 'sw-waiting');
+          }
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    void checkForUpdate(true);
+
+    const onWake = () => {
+      if (document.visibilityState === 'hidden') return;
+      void checkForUpdate(false);
+    };
+    const onOnline = () => void checkForUpdate(true);
+
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('focus', onWake);
+    window.addEventListener('online', onOnline);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState !== 'hidden') void checkForUpdate(false);
+    }, UPDATE_POLL_INTERVAL_MS);
+
+    return () => {
+      alive = false;
+      document.removeEventListener('visibilitychange', onWake);
+      window.removeEventListener('focus', onWake);
+      window.removeEventListener('online', onOnline);
+      window.clearInterval(interval);
+    };
+  }, []);
+
+  const applyUpdate = useCallback(async () => {
+    setIsUpdating(true);
+    try {
+      // Wipe all local CacheStorage buckets so old HTML/JS/CSS cannot resurface
+      if (typeof caches !== 'undefined') {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+      }
+      if ('serviceWorker' in navigator) {
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (reg) {
+          reg.waiting?.postMessage({ type: 'CLEAR_AND_UPDATE' });
+          reg.active?.postMessage({ type: 'CLEAR_AND_UPDATE' });
+          await reg.update().catch(() => undefined);
+        }
+      }
+    } catch {
+      // Proceed straight to reload even if cache API is restricted
+    }
+    // Reload with cache-busting query param while preserving any #d=... shared diagram hash
+    const url = new URL(window.location.href);
+    url.searchParams.set('u', Date.now().toString(36));
+    window.location.replace(url.toString());
+  }, []);
+
+  const dismissUpdate = useCallback(() => {
+    setDismissedBuildId(availableBuildId);
+  }, [availableBuildId]);
+
+  return {
+    updateAvailable: availableBuildId !== null && availableBuildId !== dismissedBuildId,
+    isUpdating,
+    applyUpdate,
+    dismissUpdate,
+  };
 }

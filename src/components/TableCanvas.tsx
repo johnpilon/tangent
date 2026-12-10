@@ -82,6 +82,8 @@ interface TableCanvasProps {
   curveBendFactor?: number;
   selectedAnnotationId: string | null;
   isOverRemoveZone: boolean;
+  /** When true (e.g. Ball Tray is open), allow instant 1-touch ball dragging even in Shoot mode */
+  allowDirectBallDrag?: boolean;
   /** Shot Lab physics props */
   aimTargetFelt: FeltPoint | null;
   cueTip: CueTipState;
@@ -289,6 +291,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     curveBendFactor = 0.24,
     selectedAnnotationId,
     isOverRemoveZone,
+    allowDirectBallDrag = false,
     aimTargetFelt,
     cueTip,
     liveSimPreview,
@@ -537,8 +540,11 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         return;
       }
 
-      // Allow dragging any ball in Move mode, AND dragging the cue ball directly in Shoot mode (Ball in Hand!)
-      const canDragBall = toolMode === 'move' || (toolMode === 'shoot' && ball.ballType === 'cue');
+      // Allow dragging any ball in Hand/Move mode or while Ball Tray is open, plus cue ball in Shoot mode
+      const canDragBall =
+        toolMode === 'move' ||
+        allowDirectBallDrag ||
+        (toolMode === 'shoot' && ball.ballType === 'cue');
       if (!canDragBall) return;
 
       e.preventDefault();
@@ -571,7 +577,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       onInteractingChange?.(true);
       onBallDragStart();
     },
-    [clientToTablePx, onBallDragStart, onBallRemove, onInteractingChange, onSelectAnnotation, replaySimulation, toolMode]
+    [allowDirectBallDrag, clientToTablePx, onBallDragStart, onBallRemove, onInteractingChange, onSelectAnnotation, replaySimulation, toolMode]
   );
 
   /** Shared by the ball's own drag (Move mode) and a long-press lift handled by the stage */
@@ -958,8 +964,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       const rawPx = clientToTablePx(e.clientX, e.clientY);
 
       // Shoot Mode: continuous silky-smooth aiming anywhere on the table!
+      // (While the Ball Tray is open, tapping empty cloth closes the tray instead of moving the aim.)
       if (toolMode === 'shoot') {
-        if (replaySimulation) return;
+        if (replaySimulation || allowDirectBallDrag) return;
         aimDraggingRef.current = e.pointerId;
         onInteractingChange?.(true);
         try {
@@ -1145,6 +1152,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       onInteractingChange?.(true);
     },
     [
+      allowDirectBallDrag,
       armHold,
       cancelHold,
       clientToTablePx,
@@ -2456,7 +2464,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 const canInteractInShoot = toolMode === 'shoot' && ball.ballType === 'cue';
                 const ballPointerEvents =
                   !replaySimulation &&
-                  (toolMode === 'move' || toolMode === 'eraser' || canInteractInShoot)
+                  (toolMode === 'move' ||
+                    allowDirectBallDrag ||
+                    toolMode === 'eraser' ||
+                    canInteractInShoot)
                     ? 'all'
                     : 'none';
                 const hitRadius = Math.round(

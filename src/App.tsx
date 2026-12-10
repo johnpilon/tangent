@@ -8,14 +8,15 @@ import {
   EyeOff,
   FlipVertical2,
   Grid3X3,
+  Hand,
   Image as ImageIcon,
   LayoutGrid,
   Maximize,
   Minimize,
-  MousePointer2,
   Palette,
   Pencil,
   Redo2,
+  RefreshCw,
   RotateCw,
   ScanEye,
   Target,
@@ -90,6 +91,7 @@ import { computeGhostBallFelt, describeCueTip } from '@/lib/geometry';
 import { BACK_PRIORITY, useBackDismiss } from '@/lib/back-stack';
 import {
   SHORT_LANDSCAPE_QUERY,
+  useAppUpdateChecker,
   useFitLevel,
   useFullscreen,
   useInstallPrompt,
@@ -1224,9 +1226,13 @@ export default function App() {
       setFrames([{ ...createEmptyFrame('Shot 1'), balls: sanitized }]);
       setActiveFrameIndex(0);
       setSelectedAnnotationId(null);
-      if (toolMode === 'shoot') initSmartAim(sanitized);
+      // Default straight into Shoot mode so the cue is in hand ready to aim & shoot!
+      setToolMode('shoot');
+      setToolDiscOpen(false);
+      setRackOpen(false);
+      initSmartAim(sanitized, undefined, targetSize);
     },
-    [clearReplay, initSmartAim, prefs.tableSizeId, pushUndo, toolMode]
+    [clearReplay, initSmartAim, prefs.tableSizeId, pushUndo]
   );
 
   /**
@@ -1683,12 +1689,29 @@ export default function App() {
   const isDrawToolActive = toolMode !== 'move' && toolMode !== 'shoot';
   const hudAutoFaded = isTableInteracting || isRackLifting;
 
+  // Ball tray: slides away with a short exit animation instead of vanishing.
+  // Works in ANY mode (including Shoot): while the tray is open it temporarily takes the
+  // Shot Lab slot so you can drop/arrange balls, then closing it lands you right back in Shoot!
+  const rackWanted = rackOpen;
+  const rackPresent = usePresence(rackWanted, 170);
+  const rackClosing = rackPresent && !rackWanted && !isDraggingTableBall;
+
   // Phone held sideways: the Shot Lab moves into the bottom row so nothing covers the table.
   const shortLandscape = useMediaQuery(SHORT_LANDSCAPE_QUERY);
-  const shotInline = toolMode === 'shoot' && shortLandscape;
-  const shotStacked = toolMode === 'shoot' && !shortLandscape;
+  const shotInline = toolMode === 'shoot' && shortLandscape && !rackPresent;
+  const shotStacked = toolMode === 'shoot' && !shortLandscape && !rackPresent;
   const fullscreen = useFullscreen();
   const installPrompt = useInstallPrompt();
+  const appUpdate = useAppUpdateChecker();
+
+  // Whenever the user drops a cue ball (or closes the Ball Tray) in Shoot mode with no aim set yet,
+  // line up the cue cleanly at the nearest object ball automatically.
+  useEffect(() => {
+    if (toolMode !== 'shoot' || rackOpen || aimTargetFelt) return;
+    if (activeFrame.balls.some((b) => b.ballType === 'cue')) {
+      initSmartAim(activeFrame.balls);
+    }
+  }, [activeFrame.balls, aimTargetFelt, initSmartAim, rackOpen, toolMode]);
 
   // Bottom dock: drop labels uniformly (never "active label only" which resized the bar on every mode tap!)
   const dockRowRef = useRef<HTMLDivElement>(null);
@@ -1723,11 +1746,6 @@ export default function App() {
   useEffect(() => {
     setShotPanelCollapsed(replaySim !== null);
   }, [replaySim, toolMode]);
-
-  // Ball tray: slides away with a short exit animation instead of vanishing
-  const rackWanted = rackOpen && toolMode !== 'shoot';
-  const rackPresent = usePresence(rackWanted, 170) && toolMode !== 'shoot';
-  const rackClosing = rackPresent && !rackWanted && !isDraggingTableBall;
 
   // The same tap that closes the spin pad must not immediately reopen it from its own button
   const spinDismissedAtRef = useRef(0);
@@ -2028,6 +2046,7 @@ export default function App() {
           curveBendFactor={CURVE_BEND_PRESETS.find((p) => p.id === curveBendPreset)?.factor}
           selectedAnnotationId={selectedAnnotationId}
           isOverRemoveZone={isOverRemoveZone}
+          allowDirectBallDrag={rackOpen}
           aimTargetFelt={aimTargetFelt}
           cueTip={activeFrame.cueTip}
           liveSimPreview={liveSimPreview}
@@ -2126,6 +2145,8 @@ export default function App() {
                     data-testid="onboard-balls"
                     onClick={() => {
                       setOnboardingDismissed(true);
+                      setToolMode('shoot');
+                      setToolDiscOpen(false);
                       setRackOpen(true);
                     }}
                     className="h-10 px-3 rounded-xl bg-zinc-900/90 hover:bg-zinc-800 active:scale-[0.98] border border-white/12 text-zinc-100 text-xs font-semibold flex items-center gap-2 transition-all"
@@ -3036,7 +3057,7 @@ export default function App() {
               </div>
             )}
 
-            {/* Center: Compact 4-Item Segmented Glass Pill (Balls | Move · Shoot · Draw) */}
+            {/* Center: Segmented Glass Pill (Balls | Shoot · Draw · Hand) */}
             <div
               className={`pointer-events-auto flex-shrink-0 h-11 p-1 rounded-2xl bg-zinc-950/82 border border-white/12 backdrop-blur-xl shadow-xl flex items-center gap-0.5 transition-opacity duration-150 ${
                 hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
@@ -3050,15 +3071,10 @@ export default function App() {
                     onClick={() => {
                       setOnboardingDismissed(true);
                       setToolDiscOpen(false);
-                      if (toolMode === 'shoot') {
-                        handleSelectTool('move');
-                        setRackOpen(true);
-                        return;
-                      }
                       setRackOpen((v) => !v);
                     }}
                     className={`h-9 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
-                      rackOpen && toolMode !== 'shoot'
+                      rackOpen
                         ? 'bg-emerald-500/22 text-emerald-200 ring-1 ring-emerald-400/45'
                         : 'text-zinc-300 hover:text-white hover:bg-white/10'
                     }`}
@@ -3082,27 +3098,12 @@ export default function App() {
 
               <button
                 type="button"
-                data-testid="dock-mode-move"
-                onClick={() => {
-                  handleSelectTool('move');
-                  setToolDiscOpen(false);
-                }}
-                className={`h-9 rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors ${
-                  shortLandscape || dockSqueeze >= 2 ? 'w-9 px-0' : 'w-[66px] sm:w-[74px] px-1.5'
-                } ${
-                  toolMode === 'move'
-                    ? 'bg-emerald-500 text-zinc-950 shadow-sm'
-                    : 'text-zinc-300 hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <MousePointer2 className="w-3.5 h-3.5 flex-shrink-0" />
-                <span className={shortLandscape || dockSqueeze >= 2 ? 'hidden' : ''}>Move</span>
-              </button>
-
-              <button
-                type="button"
                 data-testid="dock-mode-shoot"
                 onClick={() => {
+                  if (toolMode === 'shoot' && rackOpen) {
+                    setRackOpen(false);
+                    return;
+                  }
                   if (toolMode === 'shoot' && replaySim !== null && shotStacked) {
                     setShotPanelCollapsed((v) => !v);
                     return;
@@ -3112,7 +3113,7 @@ export default function App() {
                   setRackOpen(false);
                 }}
                 className={`h-9 rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors ${
-                  shortLandscape || dockSqueeze >= 2 ? 'w-9 px-0' : 'w-[66px] sm:w-[74px] px-1.5'
+                  shortLandscape || dockSqueeze >= 2 ? 'w-9 px-0' : 'w-[68px] sm:w-[76px] px-1.5'
                 } ${
                   toolMode === 'shoot'
                     ? 'bg-amber-400 text-zinc-950 shadow-sm'
@@ -3143,7 +3144,7 @@ export default function App() {
                   }
                 }}
                 className={`h-9 rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors ${
-                  shortLandscape || dockSqueeze >= 2 ? 'w-9 px-0' : 'w-[66px] sm:w-[74px] px-1.5'
+                  shortLandscape || dockSqueeze >= 2 ? 'w-9 px-0' : 'w-[68px] sm:w-[76px] px-1.5'
                 } ${
                   isDrawToolActive || toolDiscOpen
                     ? 'bg-sky-500 text-zinc-950 shadow-sm'
@@ -3152,6 +3153,24 @@ export default function App() {
               >
                 <Pencil className="w-3.5 h-3.5 flex-shrink-0" />
                 <span className={shortLandscape || dockSqueeze >= 2 ? 'hidden' : ''}>Draw</span>
+              </button>
+
+              <button
+                type="button"
+                data-testid="dock-mode-move"
+                aria-label="Move balls & pan (Hand)"
+                title="Move balls & pan (Hand)"
+                onClick={() => {
+                  handleSelectTool('move');
+                  setToolDiscOpen(false);
+                }}
+                className={`h-9 w-9 rounded-xl flex items-center justify-center transition-colors ${
+                  toolMode === 'move'
+                    ? 'bg-emerald-500 text-zinc-950 shadow-sm'
+                    : 'text-zinc-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <Hand className="w-4 h-4 flex-shrink-0" />
               </button>
             </div>
 
@@ -3282,6 +3301,52 @@ export default function App() {
           setScannerOpen(true);
         }}
       />
+
+      {appUpdate.updateAvailable && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="New version available"
+          data-testid="app-update-modal"
+          className="fixed inset-0 z-[95] flex items-center justify-center bg-black/75 backdrop-blur-sm px-4"
+        >
+          <div className="w-full max-w-xs rounded-2xl bg-zinc-950 border border-felt-400/55 shadow-2xl p-5 text-center space-y-4">
+            <div className="mx-auto w-12 h-12 rounded-2xl bg-felt-500/20 border border-felt-400/50 flex items-center justify-center text-felt-300">
+              <RefreshCw className={`w-6 h-6 ${appUpdate.isUpdating ? 'animate-spin' : ''}`} />
+            </div>
+            <div className="space-y-1.5">
+              <h2 className="font-display text-[24px] leading-none font-semibold text-emerald-100">
+                New version ready
+              </h2>
+              <p className="text-xs text-zinc-400 leading-relaxed">
+                A newer build of Tangent is available. Tap below to update cleanly — no cache
+                clearing needed.
+              </p>
+            </div>
+            <div className="flex flex-col gap-2">
+              <button
+                type="button"
+                data-testid="app-update-now"
+                disabled={appUpdate.isUpdating}
+                onClick={() => void appUpdate.applyUpdate()}
+                className="w-full h-11 rounded-xl bg-felt-500 hover:bg-felt-400 disabled:opacity-70 text-zinc-950 text-sm font-extrabold flex items-center justify-center gap-2 shadow-lg transition-colors"
+              >
+                <RefreshCw className={`w-4 h-4 ${appUpdate.isUpdating ? 'animate-spin' : ''}`} />
+                <span>{appUpdate.isUpdating ? 'Updating…' : 'Update Now'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="app-update-later"
+                disabled={appUpdate.isUpdating}
+                onClick={appUpdate.dismissUpdate}
+                className="w-full h-9 rounded-xl text-xs font-semibold text-zinc-400 hover:text-white hover:bg-white/5 transition-colors"
+              >
+                Not now
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toastMsg && (
         <div

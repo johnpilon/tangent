@@ -7,7 +7,7 @@
  *   cached copy is always the right one. Cache first.
  * - Everything else on this origin: network first with a cached fallback.
  */
-const CACHE = 'tangent-offline-v7';
+const CACHE = 'tangent-offline-v8';
 const PAGE_TIMEOUT_MS = 4000;
 
 async function precacheShell() {
@@ -102,11 +102,26 @@ async function cacheFirst(request) {
   return res;
 }
 
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'CLEAR_AND_UPDATE') {
+    event.waitUntil(
+      (async () => {
+        const keys = await caches.keys();
+        await Promise.all(keys.map((k) => caches.delete(k)));
+        await self.skipWaiting();
+      })()
+    );
+  }
+});
+
 self.addEventListener('fetch', (event) => {
   const request = event.request;
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;
+
+  // Never cache version.json so the app always sees new deploys immediately
+  if (url.pathname.endsWith('/version.json')) return;
 
   if (request.mode === 'navigate') {
     event.respondWith(networkFirst(request, './', PAGE_TIMEOUT_MS));
