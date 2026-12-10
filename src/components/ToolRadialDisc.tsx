@@ -168,6 +168,11 @@ interface ToolRadialDiscProps {
   onOpenChange: (open: boolean) => void;
   hidden?: boolean;
   compact?: boolean;
+  /**
+   * First-use discovery cue: 'show' glows the orb and floats a name chip above it,
+   * 'fade' lets the chip fade away. Leave unset once the person knows this menu.
+   */
+  hint?: 'show' | 'fade' | null;
   toolMode: ToolMode;
   drawColor: string;
   drawStrokeStyle: StrokeStyle;
@@ -189,6 +194,7 @@ export default function ToolRadialDisc({
   onOpenChange,
   hidden = false,
   compact = false,
+  hint = null,
   toolMode,
   drawColor,
   drawStrokeStyle,
@@ -417,6 +423,21 @@ export default function ToolRadialDisc({
           hidden && !open ? 'opacity-15 pointer-events-none' : 'opacity-100'
         }`}
       >
+        {/* First-use name chip (never blocks a tap) */}
+        {hint && !open && !isDrawToolActive && (
+          <div
+            aria-hidden="true"
+            data-testid="orb-hint-tools"
+            className={`pointer-events-none absolute left-0 bottom-[52px] ${
+              hint === 'fade' ? 'tg-chip-out' : 'tg-chip-in'
+            }`}
+          >
+            <div className="px-2.5 py-1 rounded-full bg-zinc-950/92 border border-emerald-400/55 backdrop-blur-xl shadow-xl text-[11px] font-bold text-emerald-100 whitespace-nowrap">
+              Draw tools
+            </div>
+          </div>
+        )}
+
         {/* Closed-state tiny floating active-tool & 1-tap style micro-pill right above orb */}
         {!open && isDrawToolActive && (
           <div
@@ -760,6 +781,8 @@ export default function ToolRadialDisc({
               : undefined
           }
           className={`relative w-11 h-11 rounded-2xl flex items-center justify-center border-2 transition-all duration-200 touch-none select-none shadow-xl ${
+            hint === 'show' && !open ? 'tg-orb-breath' : ''
+          } ${
             open
               ? 'bg-zinc-100 text-zinc-950 border-white rotate-90 scale-95'
               : toolMode === 'eraser'
@@ -771,6 +794,12 @@ export default function ToolRadialDisc({
                     : 'bg-zinc-950/88 text-emerald-300 border-emerald-400/55 hover:bg-zinc-900 shadow-[0_0_16px_rgba(16,185,129,0.25)]'
           }`}
         >
+          {hint === 'show' && !open && (
+            <span
+              aria-hidden="true"
+              className="tg-orb-ripple pointer-events-none absolute -inset-0.5 rounded-2xl border-2 border-emerald-300"
+            />
+          )}
           {open ? (
             <X className="w-5 h-5 stroke-[2.5]" />
           ) : (

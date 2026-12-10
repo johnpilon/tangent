@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Dices, Trash2, X } from 'lucide-react';
 import type { BallStyleId, BallType } from '@/types/tangent';
 import Ball from './Ball';
@@ -51,6 +51,8 @@ interface BallRackProps {
   onQuickRack?: (preset: QuickRackPreset) => void;
   /** Compact close button callback for the floating rack grid */
   onClose?: () => void;
+  /** True while the tray plays its exit animation just before it unmounts */
+  closing?: boolean;
 }
 
 export default function BallRack({
@@ -67,12 +69,21 @@ export default function BallRack({
   onRandomize,
   onQuickRack,
   onClose,
+  closing = false,
 }: BallRackProps) {
   const activeSet = new Set(activeBallTypes);
   const redCountOnTable = activeBallTypes.filter((t) => t === 'red').length;
   const rackBalls = isSnooker ? SNOOKER_BALLS : POOL_BALLS;
   const dragRef = useRef<RackDragState | null>(null);
   const [diceRolls, setDiceRolls] = useState(0);
+  // The entrance flare plays once per open, never again when the tray re-renders
+  // (e.g. after it swaps back from the "drop here to return" zone).
+  const [introDone, setIntroDone] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setIntroDone(true), 1300);
+    return () => clearTimeout(timer);
+  }, []);
+  const playIntro = !introDone && !closing;
   const [liftedBall, setLiftedBall] = useState<{
     ballType: BallType;
     x: number;
@@ -188,6 +199,7 @@ export default function BallRack({
       <div
         ref={removeZoneRef}
         data-testid="ball-rack"
+        data-popover="rack"
         className={`relative flex-shrink-0 z-30 transition-opacity duration-150 ${
           floating
             ? 'px-2'
@@ -212,8 +224,31 @@ export default function BallRack({
           ) : (
             <div
               onPointerDown={(e) => e.stopPropagation()}
-              className="rounded-2xl bg-zinc-950/90 border border-white/15 backdrop-blur-xl shadow-2xl overflow-hidden"
+              className={`relative rounded-2xl bg-zinc-950/90 border border-emerald-400/25 backdrop-blur-xl shadow-[0_18px_44px_rgba(0,0,0,0.6),0_0_26px_rgba(16,185,129,0.16)] overflow-hidden ${
+                closing ? 'tg-rack-out' : playIntro ? 'tg-rack-in' : ''
+              }`}
             >
+              {/* One-shot entrance flare: emerald edge glow + a glass sheen sweeping across */}
+              {playIntro && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="tg-glow-fade pointer-events-none absolute inset-0 z-10 rounded-2xl"
+                    style={{
+                      boxShadow:
+                        'inset 0 0 0 1px rgba(52,211,153,0.6), inset 0 0 26px rgba(16,185,129,0.24)',
+                    }}
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="tg-sheen pointer-events-none absolute inset-y-0 left-0 z-10 w-1/3"
+                    style={{
+                      background:
+                        'linear-gradient(90deg, transparent, rgba(167,243,208,0.2), rgba(255,255,255,0.14), transparent)',
+                    }}
+                  />
+                </>
+              )}
               {/* Inline Tray Bar: Random Dice + 1-Tap Quick Rack Chips + Compact Close */}
               {(onRandomize || onQuickRack || onClose) && (
                 <div className="flex items-center justify-between gap-1.5 px-2 py-1.5 border-b border-white/10 bg-zinc-900/55">
@@ -267,7 +302,7 @@ export default function BallRack({
 
               {/* Zero-Scroll All-Balls Grid (8x2 for Pool: Cue+1..7 / 8..15; 8x1 for Snooker) */}
               <div className="grid grid-cols-8 gap-1 px-2 py-1.5 justify-items-center">
-                {rackBalls.map((ballType) => {
+                {rackBalls.map((ballType, ballIndex) => {
                   const isMultiRed = ballType === 'red';
                   const redsRemaining = MAX_SNOOKER_REDS - redCountOnTable;
                   const isOnTable = isMultiRed ? redsRemaining <= 0 : activeSet.has(ballType);
@@ -294,11 +329,16 @@ export default function BallRack({
                       onPointerUp={handlePointerUp}
                       onPointerCancel={handlePointerCancel}
                       className={`relative w-full max-w-[44px] h-10 sm:h-11 rounded-xl flex items-center justify-center transition-all duration-150 select-none ${
+                        playIntro ? 'tg-ball-pop' : ''
+                      } ${
                         isOnTable
                           ? 'opacity-35 hover:opacity-75 hover:bg-white/5'
                           : 'opacity-100 hover:bg-white/10 hover:-translate-y-0.5 active:scale-95'
                       }`}
-                      style={{ touchAction: 'none' }}
+                      style={{
+                        touchAction: 'none',
+                        animationDelay: playIntro ? `${70 + ballIndex * 16}ms` : undefined,
+                      }}
                     >
                       <svg
                         width="32"

@@ -27,6 +27,7 @@ import type {
 } from '@/types/tangent';
 import {
   CLOTH_COLORS,
+  feltToDiamondCoords,
   feltToTablePx,
   getBallRadiusPx,
   SNOOKER_SPOTS,
@@ -40,7 +41,13 @@ import { resolveDraggedBallPx } from '@/lib/ball-placement';
 import { getSpeedColor, hitTestAnnotation, snapTablePoint } from '@/lib/geometry';
 import type { DrillScanGrade } from '@/lib/table-scanner';
 import Ball from './Ball';
+import {
+  moveAnnotationNode,
+  translateAnnotation,
+  type AnnotationNode,
+} from '@/lib/annotation-edit';
 import DiagramLayer, {
+  AnnotationHandles,
   DiagramMarkerDefs,
   MultiPointCuePreview,
   type DraftAnnotationPreview,
@@ -105,7 +112,49 @@ interface BallDragState {
   pointerId: number;
   grabOffsetPx: TablePoint;
   lastPx: TablePoint;
+  /** Lifted by a long press in a draw / shoot mode: the stage (not the ball) follows the finger */
+  viaStage?: boolean;
 }
+
+/** Press-and-hold on a ball or markup item, waiting to see if it becomes a "lift and drag" */
+interface HoldState {
+  pointerId: number;
+  timer: ReturnType<typeof setTimeout>;
+  startClient: { x: number; y: number };
+  lastClient: { x: number; y: number };
+  target: { kind: 'ball'; ballId: string } | { kind: 'annotation'; id: string };
+  /** Shoot mode: where the aim was before this press nudged it */
+  prevAim: FeltPoint | null;
+}
+
+/** Dragging a whole markup item across the cloth */
+interface AnnotationDragState {
+  id: string;
+  pointerId: number;
+  startPx: TablePoint;
+  startClient: { x: number; y: number };
+  original: Annotation;
+  moved: boolean;
+  wasAlreadySelected: boolean;
+  /** Came from a long press in a draw / shoot mode (a release never opens the label editor) */
+  lifted: boolean;
+}
+
+/** Dragging one handle of the selected markup item */
+interface NodeDragState {
+  id: string;
+  pointerId: number;
+  node: AnnotationNode;
+  original: Annotation;
+  /** Handle position minus finger position at the grab, so nothing jumps */
+  grabOffsetPx: TablePoint;
+}
+
+/** How long a still press takes to lift an item (aiming presses linger, so Shoot waits longer) */
+const HOLD_MS_DRAW = 420;
+const HOLD_MS_SHOOT = 560;
+/** Finger travel (CSS px) that turns a press into a drag instead of a hold */
+const HOLD_SLOP_CSS = 9;
 
 interface DrawGestureState {
   pointerId: number;
@@ -265,15 +314,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     startClient: { x: number; y: number };
     moved: boolean;
   } | null>(null);
-  const curveHandleDragRef = useRef<{ id: string; pointerId: number } | null>(null);
-  const textDragRef = useRef<{
-    id: string;
-    pointerId: number;
-    startPx: TablePoint;
-    startPos: FeltPoint;
-    moved: boolean;
-    wasAlreadySelected: boolean;
-  } | null>(null);
+  const nodeDragRef = useRef<NodeDragState | null>(null);
+  const annDragRef = useRef<AnnotationDragState | null>(null);
+  const holdRef = useRef<HoldState | null>(null);
+  const [activeNode, setActiveNode] = useState<AnnotationNode | null>(null);
+  const [nodeSnap, setNodeSnap] = useState<{ px: TablePoint; kind: 'ball' | 'pocket' } | null>(null);
+  const [liftPulse, setLiftPulse] = useState<{ px: TablePoint; key: number } | null>(null);
   const eraserDraggingRef = useRef<number | null>(null);
   const erasedIdsThisStrokeRef = useRef<Set<string>>(new Set());
 
@@ -459,6 +505,29 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     [clientToTablePx, onBallDragStart, onBallRemove, onInteractingChange, onSelectAnnotation, replaySimulation, toolMode]
   );
 
+  /** Shared by the ball's own drag (Move mode) and a long-press lift handled by the stage */
+  const applyBallDragMove = useCallback(
+    (drag: BallDragState, clientX: number, clientY: number) => {
+      onBallDragMoveClient(clientX, clientY);
+      const stageRect = stageRef.current?.getBoundingClientRect();
+      if (stageRect) {
+        setDragStagePos({ x: clientX - stageRect.left, y: clientY - stageRect.top });
+      }
+      const pointerPx = clientToTablePx(clientX, clientY);
+      const desiredPx: TablePoint = {
+        x: pointerPx.x + drag.grabOffsetPx.x,
+        y: pointerPx.y + drag.grabOffsetPx.y,
+      };
+      const obstacles = ballsRef.current
+        .filter((b) => b.id !== drag.ballId)
+        .map((b) => feltToTablePx({ u: b.u, v: b.v }));
+      const resolvedPx = resolveDraggedBallPx(drag.lastPx, desiredPx, obstacles, tableSizeId);
+      drag.lastPx = resolvedPx;
+      onBallMove(drag.ballId, tablePxToFelt(resolvedPx));
+    },
+    [clientToTablePx, onBallDragMoveClient, onBallMove, tableSizeId]
+  );
+
   const handleBallPointerMove = useCallback(
     (e: React.PointerEvent<SVGGElement>, ballId: string) => {
       const drag = ballDragRef.current;
@@ -466,27 +535,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       e.preventDefault();
       e.stopPropagation();
-      onBallDragMoveClient(e.clientX, e.clientY);
-      const stageRect = stageRef.current?.getBoundingClientRect();
-      if (stageRect) {
-        setDragStagePos({ x: e.clientX - stageRect.left, y: e.clientY - stageRect.top });
-      }
-
-      const pointerPx = clientToTablePx(e.clientX, e.clientY);
-      const desiredPx: TablePoint = {
-        x: pointerPx.x + drag.grabOffsetPx.x,
-        y: pointerPx.y + drag.grabOffsetPx.y,
-      };
-
-      const obstacles = ballsRef.current
-        .filter((b) => b.id !== ballId)
-        .map((b) => feltToTablePx({ u: b.u, v: b.v }));
-
-      const resolvedPx = resolveDraggedBallPx(drag.lastPx, desiredPx, obstacles, tableSizeId);
-      drag.lastPx = resolvedPx;
-      onBallMove(ballId, tablePxToFelt(resolvedPx));
+      applyBallDragMove(drag, e.clientX, e.clientY);
     },
-    [clientToTablePx, onBallDragMoveClient, onBallMove, tableSizeId]
+    [applyBallDragMove]
   );
 
   const finishBallDrag = useCallback(
@@ -513,19 +564,160 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     [onBallDragEndClient, onInteractingChange]
   );
 
-  const handleStartDragCurveControl = useCallback(
-    (e: React.PointerEvent<SVGCircleElement>, id: string) => {
+  // ---------- Long-Press Lift (any mode) + Markup Handles ----------
+
+  const cancelHold = useCallback(() => {
+    const hold = holdRef.current;
+    if (!hold) return;
+    clearTimeout(hold.timer);
+    holdRef.current = null;
+  }, []);
+
+  /** The still press has lasted long enough: drop whatever it had started and pick the item up */
+  const fireHold = useCallback(() => {
+    const hold = holdRef.current;
+    if (!hold) return;
+    holdRef.current = null;
+
+    const { x: clientX, y: clientY } = hold.lastClient;
+    const pointerPx = clientToTablePx(clientX, clientY);
+
+    const liftBall =
+      hold.target.kind === 'ball'
+        ? ballsRef.current.find((b) => hold.target.kind === 'ball' && b.id === hold.target.ballId)
+        : undefined;
+    const liftAnn =
+      hold.target.kind === 'annotation'
+        ? annotationsRef.current.find(
+            (a) => hold.target.kind === 'annotation' && a.id === hold.target.id
+          )
+        : undefined;
+    if (!liftBall && !liftAnn) return;
+
+    // Abandon the line / aim this press had begun
+    drawGestureRef.current = null;
+    setDraftPreview(null);
+    if (aimDraggingRef.current === hold.pointerId) {
+      aimDraggingRef.current = null;
+      aimSteerRef.current = null;
+      if (hold.prevAim) onAimChange(hold.prevAim);
+    }
+
+    try {
+      navigator.vibrate?.(12);
+    } catch {
+      // ignore
+    }
+    setLiftPulse({ px: pointerPx, key: Date.now() });
+    onInteractingChange?.(true);
+
+    if (liftBall) {
+      const ballPx = feltToTablePx({ u: liftBall.u, v: liftBall.v });
+      const stageRect = stageRef.current?.getBoundingClientRect();
+      if (stageRect) {
+        setDragStagePos({ x: clientX - stageRect.left, y: clientY - stageRect.top });
+      }
+      ballDragRef.current = {
+        ballId: liftBall.id,
+        pointerId: hold.pointerId,
+        grabOffsetPx: { x: ballPx.x - pointerPx.x, y: ballPx.y - pointerPx.y },
+        lastPx: ballPx,
+        viaStage: true,
+      };
+      setDraggedBallId(liftBall.id);
+      onSelectAnnotation(null);
+      onBallDragStart();
+      return;
+    }
+
+    if (liftAnn) {
+      annDragRef.current = {
+        id: liftAnn.id,
+        pointerId: hold.pointerId,
+        startPx: pointerPx,
+        startClient: { x: clientX, y: clientY },
+        original: liftAnn,
+        moved: false,
+        wasAlreadySelected: false,
+        lifted: true,
+      };
+      onSelectAnnotation(liftAnn.id);
+    }
+  }, [clientToTablePx, onAimChange, onBallDragStart, onInteractingChange, onSelectAnnotation]);
+
+  const fireHoldRef = useRef(fireHold);
+  fireHoldRef.current = fireHold;
+
+  /** Start watching a press: if it rests on a ball or markup item it may become a lift */
+  const armHold = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>, rawPx: TablePoint, holdMs: number) => {
+      cancelHold();
+      const reach = getBallRadiusPx(tableSizeId) * 1.5;
+      let target: HoldState['target'] | null = null;
+      let best = reach;
+      for (const b of ballsRef.current) {
+        const p = feltToTablePx({ u: b.u, v: b.v });
+        const d = Math.hypot(p.x - rawPx.x, p.y - rawPx.y);
+        if (d <= best) {
+          best = d;
+          target = { kind: 'ball', ballId: b.id };
+        }
+      }
+      if (!target) {
+        const hit = hitTestAnnotation(rawPx, annotationsRef.current, tableSizeId, 34);
+        if (hit) target = { kind: 'annotation', id: hit.id };
+      }
+      if (!target) return;
+      holdRef.current = {
+        pointerId: e.pointerId,
+        timer: setTimeout(() => fireHoldRef.current(), holdMs),
+        startClient: { x: e.clientX, y: e.clientY },
+        lastClient: { x: e.clientX, y: e.clientY },
+        target,
+        prevAim: aimTargetFelt ?? null,
+      };
+    },
+    [aimTargetFelt, cancelHold, tableSizeId]
+  );
+
+  useEffect(() => cancelHold, [cancelHold]);
+
+  useEffect(() => {
+    if (!liftPulse) return;
+    const timer = setTimeout(() => setLiftPulse(null), 520);
+    return () => clearTimeout(timer);
+  }, [liftPulse]);
+
+  const handleStartDragNode = useCallback(
+    (e: React.PointerEvent<SVGCircleElement>, id: string, node: AnnotationNode) => {
+      if (e.pointerType === 'mouse' && e.button !== 0) return;
+      const original = annotationsRef.current.find((a) => a.id === id);
+      if (!original) return;
       e.preventDefault();
       e.stopPropagation();
-      curveHandleDragRef.current = { id, pointerId: e.pointerId };
+      cancelHold();
+      const pointerPx = clientToTablePx(e.clientX, e.clientY);
+      const handlePx = {
+        x: Number(e.currentTarget.getAttribute('cx')),
+        y: Number(e.currentTarget.getAttribute('cy')),
+      };
+      nodeDragRef.current = {
+        id,
+        pointerId: e.pointerId,
+        node,
+        original,
+        grabOffsetPx: { x: handlePx.x - pointerPx.x, y: handlePx.y - pointerPx.y },
+      };
+      setActiveNode(node);
       try {
         stageRef.current?.setPointerCapture(e.pointerId);
       } catch {
         // ignore
       }
+      onInteractingChange?.(true);
       onUpdateAnnotation(id, (ann) => ann, true);
     },
-    [onUpdateAnnotation]
+    [cancelHold, clientToTablePx, onInteractingChange, onUpdateAnnotation]
   );
 
   // ---------- Stage Pointer Handlers ----------
@@ -670,6 +862,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       if (e.pointerType === 'touch') {
         activeTouchPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (activeTouchPointers.current.size === 2) {
+          cancelHold();
           drawGestureRef.current = null;
           singlePanRef.current = null;
           aimDraggingRef.current = null;
@@ -736,6 +929,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             return;
           }
         }
+        // Rest a finger on a ball or markup item to pick it up without leaving Shoot mode
+        armHold(e, rawPx, HOLD_MS_SHOOT);
         onAimChange(tablePxToFelt(rawPx));
         return;
       }
@@ -761,22 +956,23 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       if (toolMode === 'move') {
         const hit = hitTestAnnotation(rawPx, annotationsRef.current, tableSizeId, 34);
         if (hit) {
-          if (hit.type === 'text') {
-            textDragRef.current = {
-              id: hit.id,
-              pointerId: e.pointerId,
-              startPx: rawPx,
-              startPos: { ...hit.position },
-              moved: false,
-              wasAlreadySelected: selectedAnnotationId === hit.id,
-            };
-            try {
-              e.currentTarget.setPointerCapture(e.pointerId);
-            } catch {
-              // ignore
-            }
-            onInteractingChange?.(true);
+          // Move mode: any markup item drags straight away, no hold needed
+          annDragRef.current = {
+            id: hit.id,
+            pointerId: e.pointerId,
+            startPx: rawPx,
+            startClient: { x: e.clientX, y: e.clientY },
+            original: hit,
+            moved: false,
+            wasAlreadySelected: selectedAnnotationId === hit.id,
+            lifted: false,
+          };
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore
           }
+          onInteractingChange?.(true);
           onSelectAnnotation(hit.id);
           return;
         }
@@ -797,17 +993,26 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         return;
       }
 
+      // Every draw tool: rest a finger on a ball or markup item to pick it up and move it
+      if (cueChainPoints.length === 0) armHold(e, rawPx, HOLD_MS_DRAW);
+
       if (toolMode === 'text') {
-        const textAnns = annotationsRef.current.filter(
-          (a): a is TextAnnotation => a.type === 'text'
-        );
-        const hitText = hitTestAnnotation(rawPx, textAnns, tableSizeId, 44);
-        if (hitText && hitText.type === 'text') {
-          onSelectAnnotation(hitText.id);
-          onEditTextAnnotation?.(hitText);
-          return;
+        // Labels are placed / edited on release, so a press can still become a lift
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // ignore
         }
-        onRequestTextInput(tablePxToFelt(rawPx));
+        const felt = tablePxToFelt(rawPx);
+        drawGestureRef.current = {
+          pointerId: e.pointerId,
+          mode: 'text',
+          startFelt: felt,
+          startPx: rawPx,
+          lastPx: rawPx,
+          freehandPoints: [felt],
+        };
+        onInteractingChange?.(true);
         return;
       }
 
@@ -836,13 +1041,14 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       onInteractingChange?.(true);
     },
     [
+      armHold,
+      cancelHold,
       clientToTablePx,
+      cueChainPoints.length,
       isPortrait,
       onAimChange,
       onDeleteAnnotation,
-      onEditTextAnnotation,
       onInteractingChange,
-      onRequestTextInput,
       onSelectAnnotation,
       replaySimulation,
       selectedAnnotationId,
@@ -873,6 +1079,76 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           }
           return;
         }
+      }
+
+      const hold = holdRef.current;
+      if (hold && hold.pointerId === e.pointerId) {
+        hold.lastClient = { x: e.clientX, y: e.clientY };
+        if (
+          Math.hypot(e.clientX - hold.startClient.x, e.clientY - hold.startClient.y) >
+          HOLD_SLOP_CSS
+        ) {
+          cancelHold(); // the finger is travelling: this is a draw / aim, not a lift
+        }
+      }
+
+      const liftedBall = ballDragRef.current;
+      if (liftedBall?.viaStage && liftedBall.pointerId === e.pointerId) {
+        applyBallDragMove(liftedBall, e.clientX, e.clientY);
+        return;
+      }
+
+      const nodeDrag = nodeDragRef.current;
+      if (nodeDrag && nodeDrag.pointerId === e.pointerId) {
+        const pointerPx = clientToTablePx(e.clientX, e.clientY);
+        const wantPx = {
+          x: pointerPx.x + nodeDrag.grabOffsetPx.x,
+          y: pointerPx.y + nodeDrag.grabOffsetPx.y,
+        };
+        const { original, node } = nodeDrag;
+        // Ends of lines, curves and aim lines click onto ball centres and pockets; shape handles do not
+        const snappable =
+          snapEnabled &&
+          node !== 'control' &&
+          node !== 'radius' &&
+          (original.type === 'line' || original.type === 'curve' || original.type === 'ghost');
+        const snap = snappable
+          ? snapTablePoint(wantPx, ballsRef.current, tableSizeId, {
+              snapBalls: true,
+              snapPockets: original.type === 'line' || node === 'target',
+            })
+          : { point: tablePxToFelt(wantPx), snappedTo: 'none' as const };
+        const felt: FeltPoint = {
+          u: Math.max(-0.05, Math.min(1.05, snap.point.u)),
+          v: Math.max(-0.08, Math.min(1.08, snap.point.v)),
+        };
+        setNodeSnap(
+          snap.snappedTo !== 'none' ? { px: feltToTablePx(snap.point), kind: snap.snappedTo } : null
+        );
+        onUpdateAnnotation(nodeDrag.id, () => moveAnnotationNode(original, node, felt), false);
+        return;
+      }
+
+      const annDrag = annDragRef.current;
+      if (annDrag && annDrag.pointerId === e.pointerId) {
+        if (
+          !annDrag.moved &&
+          Math.hypot(e.clientX - annDrag.startClient.x, e.clientY - annDrag.startClient.y) > 6
+        ) {
+          annDrag.moved = true;
+          onUpdateAnnotation(annDrag.id, (ann) => ann, true); // one undo step for the whole drag
+        }
+        if (annDrag.moved) {
+          const rawPx = clientToTablePx(e.clientX, e.clientY);
+          const { original } = annDrag;
+          onUpdateAnnotation(
+            annDrag.id,
+            () =>
+              translateAnnotation(original, rawPx.x - annDrag.startPx.x, rawPx.y - annDrag.startPx.y),
+            false
+          );
+        }
+        return;
       }
 
       if (aimDraggingRef.current === e.pointerId) {
@@ -909,39 +1185,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           return;
         }
         onAimChange(tablePxToFelt(rawPx));
-        return;
-      }
-
-      if (textDragRef.current && textDragRef.current.pointerId === e.pointerId) {
-        const td = textDragRef.current;
-        const rawPx = clientToTablePx(e.clientX, e.clientY);
-        const dx = rawPx.x - td.startPx.x;
-        const dy = rawPx.y - td.startPx.y;
-        if (!td.moved && Math.hypot(dx, dy) > 8) {
-          td.moved = true;
-          onUpdateAnnotation(td.id, (ann) => ann, true);
-        }
-        if (td.moved) {
-          const basePx = feltToTablePx(td.startPos);
-          const nextFelt = tablePxToFelt({ x: basePx.x + dx, y: basePx.y + dy });
-          const clampedFelt: FeltPoint = {
-            u: Math.max(0.02, Math.min(0.98, nextFelt.u)),
-            v: Math.max(0.04, Math.min(0.96, nextFelt.v)),
-          };
-          onUpdateAnnotation(
-            td.id,
-            (ann) => (ann.type === 'text' ? { ...ann, position: clampedFelt } : ann),
-            false
-          );
-        }
-        return;
-      }
-
-      if (curveHandleDragRef.current && curveHandleDragRef.current.pointerId === e.pointerId) {
-        const rawPx = clientToTablePx(e.clientX, e.clientY);
-        const felt = tablePxToFelt(rawPx);
-        const id = curveHandleDragRef.current.id;
-        onUpdateAnnotation(id, (ann) => (ann.type === 'curve' ? { ...ann, control: felt } : ann), false);
         return;
       }
 
@@ -1006,7 +1249,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       setDraftPreview(buildDraftForGesture(gesture, snap.point, snapPx, snapKind));
     },
     [
+      applyBallDragMove,
       buildDraftForGesture,
+      cancelHold,
       clientToTablePx,
       cueChainPoints.length,
       onAimChange,
@@ -1023,6 +1268,57 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       if (e.pointerType === 'touch') {
         activeTouchPointers.current.delete(e.pointerId);
         if (activeTouchPointers.current.size < 2) pinchStartRef.current = null;
+      }
+
+      if (holdRef.current?.pointerId === e.pointerId) cancelHold();
+
+      const releaseStageCapture = () => {
+        try {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      const liftedBall = ballDragRef.current;
+      if (liftedBall?.viaStage && liftedBall.pointerId === e.pointerId) {
+        ballDragRef.current = null;
+        setDraggedBallId(null);
+        setDragStagePos(null);
+        onInteractingChange?.(false);
+        releaseStageCapture();
+        onBallDragEndClient(liftedBall.ballId, e.clientX, e.clientY);
+        return;
+      }
+
+      if (nodeDragRef.current?.pointerId === e.pointerId) {
+        nodeDragRef.current = null;
+        setActiveNode(null);
+        setNodeSnap(null);
+        onInteractingChange?.(false);
+        releaseStageCapture();
+        return;
+      }
+
+      if (annDragRef.current?.pointerId === e.pointerId) {
+        const ad = annDragRef.current;
+        annDragRef.current = null;
+        onInteractingChange?.(false);
+        releaseStageCapture();
+        if (ad.lifted) {
+          // Shoot mode has no markup editing: leave nothing selected behind
+          if (toolMode === 'shoot') onSelectAnnotation(null);
+          return;
+        }
+        if (!ad.moved && ad.wasAlreadySelected && ad.original.type === 'text') {
+          const ann = annotationsRef.current.find(
+            (a): a is TextAnnotation => a.id === ad.id && a.type === 'text'
+          );
+          if (ann) onEditTextAnnotation?.(ann);
+        }
+        return;
       }
 
       if (aimDraggingRef.current === e.pointerId) {
@@ -1057,31 +1353,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         return;
       }
 
-      if (textDragRef.current?.pointerId === e.pointerId) {
-        const td = textDragRef.current;
-        textDragRef.current = null;
-        onInteractingChange?.(false);
-        try {
-          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-            e.currentTarget.releasePointerCapture(e.pointerId);
-          }
-        } catch {
-          // ignore
-        }
-        if (!td.moved && td.wasAlreadySelected) {
-          const ann = annotationsRef.current.find(
-            (a): a is TextAnnotation => a.id === td.id && a.type === 'text'
-          );
-          if (ann) onEditTextAnnotation?.(ann);
-        }
-        return;
-      }
-
-      if (curveHandleDragRef.current?.pointerId === e.pointerId) {
-        curveHandleDragRef.current = null;
-        return;
-      }
-
       if (singlePanRef.current?.pointerId === e.pointerId) {
         singlePanRef.current = null;
         return;
@@ -1103,8 +1374,30 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       const rawPx = clientToTablePx(e.clientX, e.clientY);
       const dragDist = Math.hypot(rawPx.x - gesture.startPx.x, rawPx.y - gesture.startPx.y);
 
+      // A tap on something already drawn selects it (and a tap elsewhere lets go of it)
+      // before any tool gets to place something new.
+      const tapSelect = (tolerancePx: number): boolean => {
+        const hit = hitTestAnnotation(rawPx, annotationsRef.current, tableSizeId, tolerancePx);
+        if (hit) {
+          onSelectAnnotation(hit.id);
+          if (hit.type === 'text') onEditTextAnnotation?.(hit);
+          return true;
+        }
+        if (selectedAnnotationId) {
+          onSelectAnnotation(null);
+          return true;
+        }
+        return false;
+      };
+
+      if (gesture.mode === 'text') {
+        if (dragDist < 14 && !tapSelect(40)) onRequestTextInput(gesture.startFelt);
+        return;
+      }
+
       if (gesture.mode === 'cue-path') {
         setDraftPreview(null);
+        if (cueChainPoints.length === 0 && dragDist < 14 && tapSelect(30)) return;
         if (cueChainPoints.length === 0 && dragDist >= 28) {
           const snapEnd = snapEnabled
             ? snapTablePoint(rawPx, ballsRef.current, tableSizeId, { excludeBallId: gesture.startBallId })
@@ -1125,6 +1418,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       }
 
       if (gesture.mode === 'zone-target' || gesture.mode === 'zone-danger') {
+        if (dragDist < 16 && tapSelect(30)) {
+          setDraftPreview(null);
+          return;
+        }
         const rad = dragDist < 16 ? 78 : Math.max(26, dragDist);
         onAddAnnotation({
           id: `zone-${Date.now()}`,
@@ -1175,17 +1472,22 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     },
     [
       buildDraftForGesture,
+      cancelHold,
       clientToTablePx,
       cueChainPoints.length,
       drawArrowEnd,
       drawColor,
       drawStrokeStyle,
       onAddAnnotation,
+      onBallDragEndClient,
       onEditTextAnnotation,
       onInteractingChange,
+      onRequestTextInput,
       onSelectAnnotation,
+      selectedAnnotationId,
       snapEnabled,
       tableSizeId,
+      toolMode,
     ]
   );
 
@@ -1206,12 +1508,24 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         setEraserCursorPx(null);
         onInteractingChange?.(false);
       }
-      if (textDragRef.current?.pointerId === e.pointerId) {
-        textDragRef.current = null;
+      if (holdRef.current?.pointerId === e.pointerId) cancelHold();
+      const liftedBall = ballDragRef.current;
+      if (liftedBall?.viaStage && liftedBall.pointerId === e.pointerId) {
+        ballDragRef.current = null;
+        setDraggedBallId(null);
+        setDragStagePos(null);
+        onInteractingChange?.(false);
+        onBallDragEndClient(liftedBall.ballId, e.clientX, e.clientY);
+      }
+      if (nodeDragRef.current?.pointerId === e.pointerId) {
+        nodeDragRef.current = null;
+        setActiveNode(null);
+        setNodeSnap(null);
         onInteractingChange?.(false);
       }
-      if (curveHandleDragRef.current?.pointerId === e.pointerId) {
-        curveHandleDragRef.current = null;
+      if (annDragRef.current?.pointerId === e.pointerId) {
+        annDragRef.current = null;
+        onInteractingChange?.(false);
       }
       if (singlePanRef.current?.pointerId === e.pointerId) {
         singlePanRef.current = null;
@@ -1229,8 +1543,14 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         // ignore
       }
     },
-    [onInteractingChange]
+    [cancelHold, onBallDragEndClient, onInteractingChange]
   );
+
+  // Handles belong to the user's own markup (never drill guides), outside Shoot / Erase / replay
+  const selectedHandleAnnotation =
+    selectedAnnotationId && !replaySimulation && toolMode !== 'shoot' && toolMode !== 'eraser'
+      ? annotations.find((a) => a.id === selectedAnnotationId) ?? null
+      : null;
 
   const clothPreset = CLOTH_COLORS[clothColorId];
   const brandPreset = TABLE_BRANDS[tableBrandId];
@@ -1431,7 +1751,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       ref={stageRef}
       data-testid="table-stage"
       className={`w-full h-full flex items-center justify-center select-none overflow-hidden relative ${cursorClass}`}
-      style={{ touchAction: 'none' }}
+      style={{ touchAction: 'none', WebkitTouchCallout: 'none' }}
+      onContextMenu={(e) => e.preventDefault()}
       onWheel={handleWheel}
       onPointerDown={handleStagePointerDown}
       onPointerMove={handleStagePointerMove}
@@ -1628,31 +1949,36 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               )}
 
               {showDiamondGrid && (() => {
+                // Lines run diamond-to-diamond using the inlays painted on the rail artwork,
+                // so every grid line meets its diamond exactly.
                 const gridScale = isPortrait ? 1.5 : 1.15;
+                const gridXs = TABLE_ARTWORK.longRailDiamondX;
+                const gridYs = TABLE_ARTWORK.shortRailDiamondY;
+                const centerXIdx = (gridXs.length - 1) / 2;
+                const centerYIdx = (gridYs.length - 1) / 2;
                 return (
                   <>
-                    {[1, 2, 3, 4, 5, 6, 7].map((d) => {
-                      const x = TABLE_ARTWORK.felt.left + (d / 8) * TABLE_ARTWORK.felt.width;
-                      const isMajor = d === 4 || d === 2;
+                    {gridXs.map((x, i) => {
+                      const isHeadString = i === 1;
+                      const isMajor = i === centerXIdx || isHeadString;
                       return (
                         <line
-                          key={`vx-${d}`}
+                          key={`vx-${i}`}
                           x1={x}
                           y1={TABLE_ARTWORK.felt.top}
                           x2={x}
                           y2={TABLE_ARTWORK.felt.bottom}
                           stroke={isMajor ? 'rgba(255, 255, 255, 0.56)' : 'rgba(255, 255, 255, 0.36)'}
                           strokeWidth={(isMajor ? 2.6 : 2.0) * gridScale}
-                          strokeDasharray={d === 2 ? undefined : '10 8'}
+                          strokeDasharray={isHeadString ? undefined : '10 8'}
                         />
                       );
                     })}
-                    {[1, 2, 3].map((d) => {
-                      const y = TABLE_ARTWORK.felt.top + (d / 4) * TABLE_ARTWORK.felt.height;
-                      const isMajor = d === 2;
+                    {gridYs.map((y, i) => {
+                      const isMajor = i === centerYIdx;
                       return (
                         <line
-                          key={`hy-${d}`}
+                          key={`hy-${i}`}
                           x1={TABLE_ARTWORK.felt.left}
                           y1={y}
                           x2={TABLE_ARTWORK.felt.right}
@@ -1663,12 +1989,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                         />
                       );
                     })}
-                    {[1, 2, 3, 4, 5, 6, 7].flatMap((dx) =>
-                      [1, 2, 3].map((dy) => (
+                    {gridXs.flatMap((x, ix) =>
+                      gridYs.map((y, iy) => (
                         <circle
-                          key={`grid-dot-${dx}-${dy}`}
-                          cx={TABLE_ARTWORK.felt.left + (dx / 8) * TABLE_ARTWORK.felt.width}
-                          cy={TABLE_ARTWORK.felt.top + (dy / 4) * TABLE_ARTWORK.felt.height}
+                          key={`grid-dot-${ix}-${iy}`}
+                          cx={x}
+                          cy={y}
                           r={3.2 * gridScale}
                           fill="rgba(255, 255, 255, 0.5)"
                         />
@@ -1687,13 +2013,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               tableSizeId={tableSizeId}
               counterRotateDeg={counterRotateDeg}
               visualScale={visualScale}
-              interactiveHandles={(toolMode === 'move' || toolMode === 'curve' || toolMode === 'text') && !replaySimulation}
-              onStartDragCurveControl={handleStartDragCurveControl}
-              onSelectAnnotation={
-                (toolMode === 'move' || toolMode === 'curve' || toolMode === 'text') && !replaySimulation
-                  ? onSelectAnnotation
-                  : undefined
-              }
             />
 
             {/* Real-Time Physics Simulation Preview & Replay Ground Trails */}
@@ -1939,6 +2258,35 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 );
               })}
             </g>
+
+            {/* Drag handles of the selected markup item (above the balls, so an arrow's tail on a ball is grabbable) */}
+            {selectedHandleAnnotation && (
+              <AnnotationHandles
+                annotation={selectedHandleAnnotation}
+                tableSizeId={tableSizeId}
+                visualScale={visualScale}
+                activeNode={activeNode}
+                snapPx={nodeSnap?.px}
+                snapKind={nodeSnap?.kind}
+                onStartDragNode={handleStartDragNode}
+              />
+            )}
+
+            {/* Soft ripple where a long press picks something up */}
+            {liftPulse && (
+              <circle
+                key={liftPulse.key}
+                className="tg-lift-pulse"
+                data-export-ignore="true"
+                cx={liftPulse.px.x}
+                cy={liftPulse.px.y}
+                r={ballRadiusPx * 1.9}
+                fill="none"
+                stroke="#38bdf8"
+                strokeWidth={5}
+                style={{ pointerEvents: 'none' }}
+              />
+            )}
 
             {/* Elevated 2.5D Jump Layer (OUTSIDE clipPath so arcs & flying balls clear obstacles and rails cleanly!) */}
             {(activeSimToRender || airborneBalls.length > 0) && (
@@ -2541,8 +2889,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         const above = dragStagePos.y > loupeSize + 44;
         const ly = above ? dragStagePos.y - 98 : dragStagePos.y + 98;
 
-        const dX = activeBall.u * 8;
-        const dY = activeBall.v * 4;
+        const { dx: dX, dy: dY } = feltToDiamondCoords({ u: activeBall.u, v: activeBall.v });
         const nearDiamond =
           Math.abs(dX - Math.round(dX * 2) / 2) < 0.08 &&
           Math.abs(dY - Math.round(dY * 2) / 2) < 0.08;

@@ -37,6 +37,11 @@ interface RadialNavWheelProps {
   onOpenChange: (open: boolean) => void;
   hidden?: boolean;
   compact?: boolean;
+  /**
+   * First-use discovery cue: 'show' glows the orb and floats a name chip above it,
+   * 'fade' lets the chip fade away. Leave unset once the person knows this menu.
+   */
+  hint?: 'show' | 'fade' | null;
   activeDrill: boolean;
   spinEnabled: boolean;
   showDiamondGrid: boolean;
@@ -68,6 +73,7 @@ export default function RadialNavWheel({
   onOpenChange,
   hidden = false,
   compact = false,
+  hint = null,
   activeDrill,
   spinEnabled,
   showDiamondGrid,
@@ -411,6 +417,22 @@ export default function RadialNavWheel({
           hidden && !open ? 'opacity-15 pointer-events-none' : 'opacity-100'
         }`}
       >
+        {/* First-use name chip (never blocks a tap) */}
+        {hint && !open && (
+          <div
+            aria-hidden="true"
+            data-testid="orb-hint-nav"
+            className={`pointer-events-none absolute right-0 bottom-[52px] ${
+              hint === 'fade' ? 'tg-chip-out' : 'tg-chip-in'
+            }`}
+            style={hint === 'show' ? { animationDelay: '200ms' } : undefined}
+          >
+            <div className="px-2.5 py-1 rounded-full bg-zinc-950/92 border border-emerald-400/55 backdrop-blur-xl shadow-xl text-[11px] font-bold text-emerald-100 whitespace-nowrap">
+              Menu · AR
+            </div>
+          </div>
+        )}
+
         {/* Flick Preview Pill */}
         {open && !arSubmenuOpen && hoveredAction && (
           <div
@@ -605,12 +627,22 @@ export default function RadialNavWheel({
           onPointerMove={handleOrbPointerMove}
           onPointerUp={handleOrbPointerUp}
           onPointerCancel={handleOrbPointerCancel}
+          style={hint === 'show' && !open ? { animationDelay: '200ms' } : undefined}
           className={`relative w-11 h-11 rounded-2xl flex items-center justify-center border transition-all duration-200 touch-none select-none shadow-xl ${
+            hint === 'show' && !open ? 'tg-orb-breath' : ''
+          } ${
             open
               ? 'bg-zinc-100 text-zinc-950 border-white rotate-90 scale-95'
               : 'bg-gradient-to-br from-emerald-400 via-emerald-500 to-teal-600 text-zinc-950 border-emerald-300/70 hover:brightness-110 shadow-[0_0_22px_rgba(16,185,129,0.45)]'
           }`}
         >
+          {hint === 'show' && !open && (
+            <span
+              aria-hidden="true"
+              style={{ animationDelay: '200ms' }}
+              className="tg-orb-ripple pointer-events-none absolute -inset-0.5 rounded-2xl border-2 border-emerald-200"
+            />
+          )}
           {open ? <X className="w-5 h-5 stroke-[2.5]" /> : <Sparkles className="w-5 h-5 stroke-[2.2]" />}
         </button>
       </div>

@@ -353,6 +353,29 @@ export const TABLE_ARTWORK = {
 } as const;
 
 /**
+ * Diamond coordinates of a felt point, measured against the diamond inlays that are
+ * actually painted on the rail artwork (they are not perfectly evenly spaced), so the
+ * on-screen grid, the rail diamonds and the "D 2.0 x 1.0" readout always agree.
+ * Long rail runs 0..8, short rail 0..4.
+ */
+export function feltToDiamondCoords(felt: FeltPoint): { dx: number; dy: number } {
+  const { felt: f, longRailDiamondX, shortRailDiamondY } = TABLE_ARTWORK;
+  const along = (px: number, knots: readonly number[]): number => {
+    for (let i = 1; i < knots.length; i++) {
+      if (px <= knots[i] || i === knots.length - 1) {
+        const span = knots[i] - knots[i - 1] || 1;
+        return i - 1 + (px - knots[i - 1]) / span;
+      }
+    }
+    return 0;
+  };
+  return {
+    dx: along(f.left + felt.u * f.width, [f.left, ...longRailDiamondX, f.right]),
+    dy: along(f.top + felt.v * f.height, [f.top, ...shortRailDiamondY, f.bottom]),
+  };
+}
+
+/**
  * Ball radius in artwork pixels for the selected physical table size.
  * Pool balls are drawn at true scale against the long axis (8 diamonds = bedWidthM), so a ball
  * drawn touching another ball or a cushion is touching it in the physics too. Snooker keeps a

@@ -14,6 +14,7 @@ import {
   getBallRadiusPx,
   TABLE_ARTWORK,
 } from '@/lib/table-spec';
+import { getAnnotationNodeHandles, type AnnotationNode } from '@/lib/annotation-edit';
 
 const MARKER_COLORS = [
   '#f8fafc',
@@ -43,8 +44,6 @@ interface DiagramLayerProps {
   counterRotateDeg: number;
   /** Boost stroke & badge readability on narrow phone screens (e.g. 1.4 in portrait) */
   visualScale?: number;
-  interactiveHandles?: boolean;
-  onStartDragCurveControl?: (e: React.PointerEvent<SVGCircleElement>, annotationId: string) => void;
   onSelectAnnotation?: (id: string) => void;
 }
 
@@ -76,8 +75,6 @@ function renderSingleAnnotation(
   visualScale: number,
   isSelected: boolean,
   isDraft: boolean,
-  interactiveHandles: boolean,
-  onStartDragCurveControl?: (e: React.PointerEvent<SVGCircleElement>, id: string) => void,
   onSelectAnnotation?: (id: string) => void
 ) {
   const ballR = getBallRadiusPx(tableSizeId);
@@ -187,64 +184,6 @@ function renderSingleAnnotation(
             strokeDasharray={dash}
             markerEnd={markerEnd}
           />
-          {isSelected && interactiveHandles && !ann.locked && !isDraft && (
-            <g data-export-ignore="true">
-              <line
-                x1={s.x}
-                y1={s.y}
-                x2={c.x}
-                y2={c.y}
-                stroke="rgba(56,189,248,0.55)"
-                strokeWidth={1.8 * strokeBoost}
-                strokeDasharray="5 4"
-              />
-              <line
-                x1={e.x}
-                y1={e.y}
-                x2={c.x}
-                y2={c.y}
-                stroke="rgba(56,189,248,0.55)"
-                strokeWidth={1.8 * strokeBoost}
-                strokeDasharray="5 4"
-              />
-              {/* Soft outer halo inviting drag-to-bend for heavy massé arcs */}
-              <circle
-                cx={c.x}
-                cy={c.y}
-                r={21 * visualScale}
-                fill="rgba(56, 189, 248, 0.18)"
-                stroke="rgba(56, 189, 248, 0.72)"
-                strokeWidth={1.8}
-                strokeDasharray="4 3"
-                style={{ pointerEvents: 'none' }}
-              />
-              {/* Generous invisible touch hit target for phones */}
-              <circle
-                cx={c.x}
-                cy={c.y}
-                r={36 * visualScale}
-                fill="transparent"
-                style={{ cursor: 'grab', pointerEvents: 'all', touchAction: 'none' }}
-                onPointerDown={(ev) => onStartDragCurveControl?.(ev, ann.id)}
-              />
-              <circle
-                cx={c.x}
-                cy={c.y}
-                r={13.5 * visualScale}
-                fill="#38bdf8"
-                stroke="#090b0f"
-                strokeWidth={2.6}
-                style={{ cursor: 'grab', pointerEvents: 'none' }}
-              />
-              <circle
-                cx={c.x}
-                cy={c.y}
-                r={4 * visualScale}
-                fill="#ffffff"
-                style={{ pointerEvents: 'none' }}
-              />
-            </g>
-          )}
         </g>
       );
     }
@@ -537,8 +476,6 @@ export default function DiagramLayer({
   tableSizeId,
   counterRotateDeg,
   visualScale = 1,
-  interactiveHandles = true,
-  onStartDragCurveControl,
   onSelectAnnotation,
 }: DiagramLayerProps) {
   return (
@@ -551,8 +488,6 @@ export default function DiagramLayer({
           visualScale,
           selectedId === ann.id,
           false,
-          interactiveHandles,
-          onStartDragCurveControl,
           onSelectAnnotation
         )
       )}
@@ -564,8 +499,7 @@ export default function DiagramLayer({
           counterRotateDeg,
           visualScale,
           false,
-          true,
-          false
+          true
         )}
 
       {/* Visual snap target magnet indicator while drawing */}
@@ -582,6 +516,164 @@ export default function DiagramLayer({
           />
         </g>
       )}
+    </g>
+  );
+}
+
+interface AnnotationHandlesProps {
+  annotation: Annotation;
+  tableSizeId: TableSizeId;
+  visualScale?: number;
+  /** Handle currently under the finger (drawn larger, the rest dim) */
+  activeNode?: AnnotationNode | null;
+  /** Where a dragged handle is about to snap (ball centre / pocket) */
+  snapPx?: TablePoint | null;
+  snapKind?: 'ball' | 'pocket';
+  onStartDragNode: (
+    e: React.PointerEvent<SVGCircleElement>,
+    annotationId: string,
+    node: AnnotationNode
+  ) => void;
+}
+
+/**
+ * Drag handles for the selected markup item. Rendered above the balls so the tail of an
+ * arrow that starts on a ball can still be grabbed.
+ *  - tail: hollow ring   - head (arrow end): solid dot   - bend / size / mid: small accent dots
+ */
+export function AnnotationHandles({
+  annotation,
+  tableSizeId,
+  visualScale = 1,
+  activeNode = null,
+  snapPx,
+  snapKind,
+  onStartDragNode,
+}: AnnotationHandlesProps) {
+  if (annotation.locked) return null;
+  const handles = getAnnotationNodeHandles(annotation, tableSizeId);
+  if (handles.length === 0) return null;
+  const strokeBoost = 1 + (visualScale - 1) * 0.55;
+  const dragging = activeNode !== null;
+
+  const guide =
+    annotation.type === 'curve'
+      ? {
+          s: feltToTablePx(annotation.start),
+          c: feltToTablePx(annotation.control),
+          e: feltToTablePx(annotation.end),
+        }
+      : null;
+  const zoneCenter = annotation.type === 'zone' ? feltToTablePx(annotation.center) : null;
+
+  return (
+    <g data-export-ignore="true" data-testid="annotation-handles">
+      {guide && (
+        <g style={{ pointerEvents: 'none' }}>
+          <line
+            x1={guide.s.x}
+            y1={guide.s.y}
+            x2={guide.c.x}
+            y2={guide.c.y}
+            stroke="rgba(56,189,248,0.55)"
+            strokeWidth={1.8 * strokeBoost}
+            strokeDasharray="5 4"
+          />
+          <line
+            x1={guide.e.x}
+            y1={guide.e.y}
+            x2={guide.c.x}
+            y2={guide.c.y}
+            stroke="rgba(56,189,248,0.55)"
+            strokeWidth={1.8 * strokeBoost}
+            strokeDasharray="5 4"
+          />
+        </g>
+      )}
+
+      {zoneCenter &&
+        handles.map((h) => (
+          <line
+            key={`zone-spoke-${String(h.node)}`}
+            x1={zoneCenter.x}
+            y1={zoneCenter.y}
+            x2={h.px.x}
+            y2={h.px.y}
+            stroke="rgba(56,189,248,0.55)"
+            strokeWidth={1.8 * strokeBoost}
+            strokeDasharray="5 4"
+            style={{ pointerEvents: 'none' }}
+          />
+        ))}
+
+      {snapPx && (
+        <circle
+          cx={snapPx.x}
+          cy={snapPx.y}
+          r={snapKind === 'pocket' ? 28 : getBallRadiusPx(tableSizeId) + 7}
+          fill="none"
+          stroke="#34d399"
+          strokeWidth={2.5}
+          strokeDasharray="6 4"
+          style={{ pointerEvents: 'none' }}
+        />
+      )}
+
+      {handles.map((h) => {
+        const isActive = activeNode === h.node;
+        const isEnd = h.role === 'tail' || h.role === 'head';
+        const baseR = (isEnd ? 14 : h.role === 'bend' ? 14 : 11.5) * visualScale;
+        const r = isActive ? baseR * 1.3 : baseR;
+        const accent = h.role === 'bend' || h.role === 'size' ? '#fbbf24' : '#38bdf8';
+        const solid = h.role !== 'tail';
+        return (
+          <g
+            key={String(h.node)}
+            data-testid={`annotation-handle-${String(h.node)}`}
+            opacity={dragging && !isActive ? 0.45 : 1}
+          >
+            {/* Soft halo so the handle reads on any cloth colour */}
+            <circle
+              cx={h.px.x}
+              cy={h.px.y}
+              r={r + 7 * visualScale}
+              fill={isActive ? 'rgba(56,189,248,0.28)' : 'rgba(9,11,15,0.34)'}
+              style={{ pointerEvents: 'none' }}
+            />
+            <circle
+              cx={h.px.x}
+              cy={h.px.y}
+              r={r}
+              fill={solid ? accent : '#f8fafc'}
+              stroke={solid ? '#f8fafc' : accent}
+              strokeWidth={(solid ? 2.4 : 3.6) * strokeBoost}
+              style={{ pointerEvents: 'none' }}
+            />
+            {solid && (
+              <circle
+                cx={h.px.x}
+                cy={h.px.y}
+                r={r * 0.3}
+                fill="#f8fafc"
+                style={{ pointerEvents: 'none' }}
+              />
+            )}
+            {/* Generous invisible touch target for thumbs */}
+            <circle
+              cx={h.px.x}
+              cy={h.px.y}
+              r={34 * visualScale}
+              fill="transparent"
+              style={{
+                cursor: dragging ? 'grabbing' : 'grab',
+                pointerEvents: 'all',
+                touchAction: 'none',
+              }}
+              onPointerDown={(ev) => onStartDragNode(ev, annotation.id, h.node)}
+            />
+          </g>
+        );
+      })}
     </g>
   );
 }

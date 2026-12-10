@@ -70,14 +70,17 @@ import {
   TABLE_SIZES,
 } from '@/lib/table-spec';
 import {
+  claimOrbHints,
   decodeShareHash,
   encodeShareHash,
   loadDrillProgress,
   loadPrefs,
   loadSavedDiagrams,
+  markOrbOpened,
   saveDrillProgress,
   savePrefs,
   saveSavedDiagrams,
+  type OrbHintId,
   type UserPrefs,
 } from '@/lib/storage';
 import { exportDiagramToPng } from '@/lib/export-png';
@@ -133,6 +136,25 @@ interface WorkspaceSnapshot {
 }
 
 const CLOTH_SPEED_ORDER: readonly ClothSpeedId[] = ['fast', 'medium', 'slow'];
+
+/** Keeps a closing panel mounted just long enough to play its exit animation. */
+function usePresence(open: boolean, exitMs: number): boolean {
+  const [lingering, setLingering] = useState(open);
+  useEffect(() => {
+    if (open) {
+      setLingering(true);
+      return;
+    }
+    const timer = setTimeout(() => setLingering(false), exitMs);
+    return () => clearTimeout(timer);
+  }, [open, exitMs]);
+  return open || lingering;
+}
+
+/** True when a pointer event landed inside the named pop-over (or something that belongs to it). */
+function isWithinPopover(target: EventTarget | null, name: string): boolean {
+  return target instanceof Element && Boolean(target.closest(`[data-popover~="${name}"]`));
+}
 const STROKE_STYLE_ORDER: readonly StrokeStyle[] = ['solid', 'dashed', 'dotted'];
 
 export default function App() {
@@ -200,6 +222,16 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('drills');
   const [spinPadOpen, setSpinPadOpen] = useState(false);
+  // After a shot, tapping away tucks the replay panel into a slim pill
+  const [shotPanelCollapsed, setShotPanelCollapsed] = useState(false);
+  // First-use discovery cue on the two corner menus (phones only, a few launches at most)
+  const [orbHints, setOrbHints] = useState<{
+    ids: OrbHintId[];
+    phase: 'show' | 'fade';
+  } | null>(null);
+  // Height of the bottom control stack, so the table can sit exactly above the Shot Lab
+  const bottomStackRef = useRef<HTMLDivElement>(null);
+  const [bottomStackHeight, setBottomStackHeight] = useState(0);
   const [pendingTextPoint, setPendingTextPoint] = useState<FeltPoint | null>(null);
   const [pendingTextValue, setPendingTextValue] = useState('');
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
@@ -1630,9 +1662,117 @@ export default function App() {
     setEditingTextId(null);
   });
 
+  // A fresh shot (or leaving the replay) always brings the full Shot Lab panel back
+  useEffect(() => {
+    setShotPanelCollapsed(false);
+  }, [replaySim, toolMode]);
+
+  // Ball tray: slides away with a short exit animation instead of vanishing
+  const rackWanted = rackOpen && toolMode !== 'shoot';
+  const rackPresent = usePresence(rackWanted, 170) && toolMode !== 'shoot';
+  const rackClosing = rackPresent && !rackWanted && !isDraggingTableBall;
+
+  // The same tap that closes the spin pad must not immediately reopen it from its own button
+  const spinDismissedAtRef = useRef(0);
+  const toggleSpinPad = useCallback(() => {
+    if (performance.now() - spinDismissedAtRef.current < 400) return;
+    setSpinPadOpen((v) => !v);
+  }, []);
+
+  const dismissOrbHints = useCallback(() => {
+    setOrbHints((h) => (h && h.phase === 'show' ? { ...h, phase: 'fade' } : h));
+    setTimeout(() => setOrbHints(null), 320);
+  }, []);
+
+  useEffect(() => {
+    let fadeTimer: ReturnType<typeof setTimeout> | undefined;
+    let doneTimer: ReturnType<typeof setTimeout> | undefined;
+    const startTimer = setTimeout(() => {
+      // Desktop has labelled header buttons; the cue is for the icon-only phone dock
+      if (window.innerWidth >= 768) return;
+      const ids = claimOrbHints();
+      if (ids.length === 0) return;
+      setOrbHints({ ids, phase: 'show' });
+      fadeTimer = setTimeout(
+        () => setOrbHints((h) => (h ? { ...h, phase: 'fade' } : h)),
+        4500
+      );
+      doneTimer = setTimeout(() => setOrbHints(null), 4850);
+    }, 700);
+    return () => {
+      clearTimeout(startTimer);
+      if (fadeTimer) clearTimeout(fadeTimer);
+      if (doneTimer) clearTimeout(doneTimer);
+    };
+  }, []);
+
+  // Mid-drag the stack briefly changes shape (the "return to rack" zone); never resize the table then
+  const stackFrozenRef = useRef(false);
+  stackFrozenRef.current = isDraggingTableBall || isTableInteracting;
+  useEffect(() => {
+    if (hudHidden) return;
+    const el = bottomStackRef.current;
+    if (!el) return;
+    const measure = () => {
+      if (stackFrozenRef.current) return;
+      setBottomStackHeight(Math.round(el.getBoundingClientRect().height));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [hudHidden]);
+
+  // ONE RULE FOR EVERY POP-OVER: a tap that lands outside it closes it.
+  // (The radial menus, drawer, drill card and label editor do this with their own backdrops.)
+  const rackTapRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  const scanSliderOpen = Boolean(scanOverlayUrl) && scanSliderExpanded;
+  const replayPanelOpen = shotStacked && replaySim !== null && !shotPanelCollapsed;
+  useEffect(() => {
+    const onDown = (e: PointerEvent) => {
+      if (spinPadOpen && !isWithinPopover(e.target, 'spin')) {
+        spinDismissedAtRef.current = performance.now();
+        setSpinPadOpen(false);
+      }
+      if (scanSliderOpen && !isWithinPopover(e.target, 'scan')) {
+        setScanSliderExpanded(false);
+      }
+      if (replayPanelOpen && !isWithinPopover(e.target, 'shot')) {
+        setShotPanelCollapsed(true);
+      }
+      // Ball tray closes on a completed tap, so dragging a ball around the table
+      // (or dropping one from the tray) leaves it open.
+      rackTapRef.current =
+        rackWanted && !isWithinPopover(e.target, 'rack')
+          ? { pointerId: e.pointerId, x: e.clientX, y: e.clientY }
+          : null;
+    };
+    const onUp = (e: PointerEvent) => {
+      const tap = rackTapRef.current;
+      if (!tap || tap.pointerId !== e.pointerId) return;
+      rackTapRef.current = null;
+      if (Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 10) setRackOpen(false);
+    };
+    const onCancel = () => {
+      rackTapRef.current = null;
+    };
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('pointerup', onUp, true);
+    document.addEventListener('pointercancel', onCancel, true);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('pointerup', onUp, true);
+      document.removeEventListener('pointercancel', onCancel, true);
+    };
+  }, [rackWanted, replayPanelOpen, scanSliderOpen, spinPadOpen]);
+
+  const undoRowHidden = toolDiscOpen || radialWheelOpen || hudAutoFaded || orbHints !== null;
+
   const renderShotLab = (inline: boolean) => (
     <ShotLabBar
       inline={inline}
+      collapsed={shotPanelCollapsed}
+      onExpand={() => setShotPanelCollapsed(false)}
       cueTip={activeFrame.cueTip}
       ballStyleId={prefs.ballStyleId}
       hasCueBall={activeFrame.balls.some((b) => b.ballType === 'cue')}
@@ -1652,7 +1792,7 @@ export default function App() {
       onChangeShotMode={handleChangeShotMode}
       onPlaceCueBall={handlePlaceCueBall}
       onProjectToAr={() => handleLaunchAr('spot')}
-      onOpenSpinPad={() => setSpinPadOpen((v) => !v)}
+      onOpenSpinPad={toggleSpinPad}
       onShoot={handleShoot}
       onTogglePlay={() => {
         if (!replaySim) return;
@@ -1691,7 +1831,13 @@ export default function App() {
           ) {
             setOnboardingDismissed(true);
           }
+          if (orbHints) dismissOrbHints();
         }}
+        style={
+          shotStacked && !hudHidden && bottomStackHeight > 0
+            ? { paddingBottom: bottomStackHeight + 6 }
+            : undefined
+        }
         className={`absolute inset-0 z-0 transition-[padding] duration-200 ${
           hudHidden
             ? 'p-1'
@@ -1960,7 +2106,7 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={() => setSpinPadOpen((v) => !v)}
+                onClick={toggleSpinPad}
                 title="Cue Ball Contact / English & Speed"
                 aria-label="Cue ball spin"
                 className={`hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium transition-colors ${
@@ -2170,7 +2316,10 @@ export default function App() {
       {/* Real ↔ Virtual Photo Crossfade Peek Pill (auto-collapses into tiny Photo chip 2.4s after fade!) */}
       {scanOverlayUrl && !hudHidden && (
         scanSliderExpanded ? (
-          <div className="fixed top-12 left-2.5 sm:left-4 z-30 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-950/88 border border-sky-400/40 backdrop-blur-xl shadow-lg">
+          <div
+            data-popover="scan"
+            className="fixed top-12 left-2.5 sm:left-4 z-30 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-950/88 border border-sky-400/40 backdrop-blur-xl shadow-lg"
+          >
             <span className="text-[11px] font-semibold text-sky-200 whitespace-nowrap">
               Real ↔ Virtual
             </span>
@@ -2270,6 +2419,7 @@ export default function App() {
       )}
       {spinPadOpen && (
         <div
+          data-popover="spin"
           className={`fixed left-2.5 sm:left-4 z-40 ${
             shortLandscape ? 'bottom-[56px]' : 'bottom-[66px]'
           }`}
@@ -2366,7 +2516,10 @@ export default function App() {
 
       {/* FLOATING BOTTOM TWIN-THUMB DOCK + CONTEXTUAL FLOATING PILLS */}
       {!hudHidden && (
-        <div className="fixed bottom-0 inset-x-0 z-30 pointer-events-none pb-[max(0.45rem,env(safe-area-inset-bottom))] flex flex-col items-center gap-1.5">
+        <div
+          ref={bottomStackRef}
+          className="fixed bottom-0 inset-x-0 z-30 pointer-events-none pb-[max(0.45rem,env(safe-area-inset-bottom))] flex flex-col items-center gap-1.5"
+        >
           {/* Compact Floating Markup Selection Pill (works in Move AND Draw modes!) */}
           {selectedAnnotation && !isDraggingTableBall && toolMode !== 'shoot' && (
             <div
@@ -2482,10 +2635,11 @@ export default function App() {
           )}
 
           {/* Contextual Pop-Over Tray 3: Collapsible Translucent Ball Rack (or Remove Drop Zone while dragging!) */}
-          {(isDraggingTableBall || (rackOpen && toolMode !== 'shoot')) && (
-            <div className="w-full pointer-events-auto">
+          {(isDraggingTableBall || rackPresent) && (
+            <div className={`w-full ${rackClosing ? 'pointer-events-none' : 'pointer-events-auto'}`}>
               <BallRack
                 floating
+                closing={rackClosing}
                 activeBallTypes={activeBallTypes}
                 ballStyleId={prefs.ballStyleId}
                 isSnooker={isSnooker}
@@ -2502,49 +2656,58 @@ export default function App() {
             </div>
           )}
 
-          {/* Lower Thumb-Zone Undo / Redo Row on Mobile */}
-          {!toolDiscOpen &&
-            !radialWheelOpen &&
-            !isDraggingTableBall &&
-            !hudAutoFaded &&
-            !shotInline && (
-              <div className="md:hidden w-full max-w-xl px-2.5 sm:px-4 flex justify-end gap-1.5 pointer-events-none">
-                {redoStack.length > 0 && (
-                  <button
-                    type="button"
-                    data-testid="lower-redo-button"
-                    onClick={handleRedo}
-                    title="Redo"
-                    aria-label="Redo"
-                    className="pointer-events-auto h-7 px-2.5 rounded-full bg-zinc-950/88 hover:bg-zinc-900 border border-white/15 text-zinc-200 text-[11px] font-semibold flex items-center gap-1 backdrop-blur-xl shadow-lg active:scale-95 transition-all"
-                  >
-                    <Redo2 className="w-3.5 h-3.5" />
-                    <span>Redo</span>
-                  </button>
-                )}
+          {/* Lower Thumb-Zone Undo / Redo Row on Mobile (fades but keeps its space, so nothing above it jumps) */}
+          {!isDraggingTableBall && !shotInline && (
+            <div
+              data-popover="rack shot"
+              aria-hidden={undoRowHidden}
+              className={`md:hidden w-full max-w-xl px-2.5 sm:px-4 flex justify-end gap-1.5 pointer-events-none transition-opacity duration-150 ${
+                undoRowHidden ? 'opacity-0' : 'opacity-100'
+              }`}
+            >
+              {redoStack.length > 0 && (
                 <button
                   type="button"
-                  data-testid="lower-undo-button"
-                  onClick={handleUndo}
-                  disabled={undoStack.length === 0}
-                  title="Undo"
-                  aria-label="Undo"
-                  className={`pointer-events-auto h-7 px-2.5 rounded-full border text-[11px] font-semibold flex items-center gap-1 backdrop-blur-xl shadow-lg transition-all ${
-                    undoStack.length > 0
-                      ? 'bg-zinc-950/90 hover:bg-zinc-900 border-white/20 text-zinc-100 active:scale-95'
-                      : 'bg-zinc-950/60 border-white/10 text-zinc-400 opacity-35 pointer-events-none'
-                  }`}
+                  data-testid="lower-redo-button"
+                  onClick={handleRedo}
+                  tabIndex={undoRowHidden ? -1 : undefined}
+                  title="Redo"
+                  aria-label="Redo"
+                  className={`${
+                    undoRowHidden ? 'pointer-events-none' : 'pointer-events-auto'
+                  } h-7 px-2.5 rounded-full bg-zinc-950/88 hover:bg-zinc-900 border border-white/15 text-zinc-200 text-[11px] font-semibold flex items-center gap-1 backdrop-blur-xl shadow-lg active:scale-95 transition-all`}
                 >
-                  <Undo2 className="w-3.5 h-3.5" />
-                  <span>Undo</span>
+                  <Redo2 className="w-3.5 h-3.5" />
+                  <span>Redo</span>
                 </button>
-              </div>
-            )}
+              )}
+              <button
+                type="button"
+                data-testid="lower-undo-button"
+                onClick={handleUndo}
+                disabled={undoStack.length === 0}
+                tabIndex={undoRowHidden ? -1 : undefined}
+                title="Undo"
+                aria-label="Undo"
+                className={`h-7 px-2.5 rounded-full border text-[11px] font-semibold flex items-center gap-1 backdrop-blur-xl shadow-lg transition-all ${
+                  undoStack.length > 0
+                    ? `${
+                        undoRowHidden ? 'pointer-events-none' : 'pointer-events-auto'
+                      } bg-zinc-950/90 hover:bg-zinc-900 border-white/20 text-zinc-100 active:scale-95`
+                    : 'bg-zinc-950/60 border-white/10 text-zinc-400 opacity-35 pointer-events-none'
+                }`}
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                <span>Undo</span>
+              </button>
+            </div>
+          )}
 
           {/* Twin-Thumb Dock: [ToolRadialDisc] · [Balls | Move | Shoot | Draw] · [RadialNavWheel] */}
           <div
             ref={dockRowRef}
             data-testid="thumb-dock"
+            data-popover="rack shot"
             className={`w-full flex items-center justify-between gap-1.5 sm:gap-2 ${
               shotInline
                 ? 'pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))]'
@@ -2556,9 +2719,12 @@ export default function App() {
               <div className="pointer-events-auto flex-shrink-0">
                 <ToolRadialDisc
                   open={toolDiscOpen}
+                  hint={orbHints?.ids.includes('tools') ? orbHints.phase : null}
                   onOpenChange={(next) => {
                     setToolDiscOpen(next);
                     if (next) {
+                      markOrbOpened('tools');
+                      dismissOrbHints();
                       setOnboardingDismissed(true);
                       setRadialWheelOpen(false);
                       if (window.innerWidth < 768) setRackOpen(false);
@@ -2739,9 +2905,12 @@ export default function App() {
             <div className="pointer-events-auto flex-shrink-0">
               <RadialNavWheel
                 open={radialWheelOpen}
+                hint={orbHints?.ids.includes('nav') ? orbHints.phase : null}
                 onOpenChange={(next) => {
                   setRadialWheelOpen(next);
                   if (next) {
+                    markOrbOpened('nav');
+                    dismissOrbHints();
                     setOnboardingDismissed(true);
                     setToolDiscOpen(false);
                   }
@@ -2759,7 +2928,7 @@ export default function App() {
                   setScannerOpen(true);
                 }}
                 onOpenDrills={() => openDrawer('drills')}
-                onToggleSpin={() => setSpinPadOpen((v) => !v)}
+                onToggleSpin={toggleSpinPad}
                 onOpenTableStyle={() => openDrawer('table')}
                 onOpenSaveShare={() => openDrawer('saved')}
                 onAddShotFrame={handleAddNextFrame}

@@ -1,5 +1,6 @@
 import {
   Check,
+  ChevronUp,
   CopyPlus,
   Pause,
   Play,
@@ -49,6 +50,12 @@ interface ShotLabBarProps {
    * phones, so the Shot Lab never covers the table.
    */
   inline?: boolean;
+  /**
+   * After a shot, tapping away from the replay panel tucks it into a slim pill so the
+   * whole table shows. Only applies to the stacked (portrait) replay panel.
+   */
+  collapsed?: boolean;
+  onExpand?: () => void;
 }
 
 const CLOTH_SHORT_LABELS: Record<ClothSpeedId, string> = {
@@ -81,6 +88,8 @@ export default function ShotLabBar({
   onKeepResult,
   onSaveAsNextFrame,
   inline = false,
+  collapsed = false,
+  onExpand,
 }: ShotLabBarProps) {
   // REPLAY & SCRUBBER STATE
   if (simulation) {
@@ -199,10 +208,90 @@ export default function ShotLabBar({
       );
     }
 
+    const outcomeBadges = (
+      <>
+        {jumpedOffTable ? (
+          <span className="px-1.5 py-px rounded-full bg-rose-500/25 border border-rose-400/50 text-rose-200 text-[10px] font-extrabold whitespace-nowrap">
+            FOUL · OFF TABLE
+          </span>
+        ) : (
+          simulation.scratched && (
+            <span className="px-1.5 py-px rounded-full bg-rose-500/20 border border-rose-400/40 text-rose-200 text-[10px] font-bold">
+              SCRATCH
+            </span>
+          )
+        )}
+        {jumpCleared && (
+          <span className="px-1.5 py-px rounded-full bg-violet-500/25 border border-emerald-400/50 text-emerald-200 text-[10px] font-extrabold whitespace-nowrap">
+            JUMP CLEAR ✓
+          </span>
+        )}
+        {potted.length > 0 ? (
+          <span className="flex items-center flex-shrink-0 -space-x-0.5" title="Pocketed">
+            {potted.slice(0, 6).map((p) => (
+              <svg key={p.id} width="16" height="16" viewBox="-12 -12 24 24">
+                <Ball ballType={p.ballType} radius={10} ballStyle={ballStyleId} showShadow={false} />
+              </svg>
+            ))}
+            {potted.length > 6 && (
+              <span className="pl-1.5 text-[10px] font-bold text-emerald-300">
+                +{potted.length - 6}
+              </span>
+            )}
+          </span>
+        ) : (
+          !simulation.scratched &&
+          !jumpedOffTable &&
+          !jumpCleared && <span className="text-[10px] text-zinc-400">Nothing potted</span>
+        )}
+      </>
+    );
+
+    // Tucked away: one slim pill, the whole table stays in view
+    if (collapsed) {
+      return (
+        <div
+          data-testid="shot-replay-pill"
+          data-popover="shot"
+          className="flex-shrink-0 z-30 px-2 sm:px-4 flex justify-center"
+        >
+          <div className="h-10 p-1 rounded-full bg-zinc-900/95 border border-sky-400/35 backdrop-blur-md shadow-2xl flex items-center gap-1">
+            <button
+              type="button"
+              onClick={onTogglePlay}
+              aria-label={isPlaying ? 'Pause replay' : 'Play replay'}
+              className="w-8 h-8 rounded-full bg-emerald-500 hover:bg-emerald-400 text-zinc-950 flex items-center justify-center flex-shrink-0"
+            >
+              {isPlaying ? (
+                <Pause className="w-3.5 h-3.5 fill-current" />
+              ) : (
+                <Play className="w-3.5 h-3.5 fill-current ml-0.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              data-testid="shot-replay-expand"
+              onClick={onExpand}
+              aria-label="Show shot menu"
+              className="h-8 pl-1.5 pr-2 rounded-full hover:bg-white/10 flex items-center gap-1.5 text-[11px] font-semibold text-zinc-200"
+            >
+              <span className="tabular-nums text-zinc-400">{currentTime.toFixed(1)}s</span>
+              {outcomeBadges}
+              <ChevronUp className="w-4 h-4 text-sky-300 flex-shrink-0" />
+            </button>
+          </div>
+        </div>
+      );
+    }
+
     return (
-      <div data-testid="shot-replay-bar" className="flex-shrink-0 z-30 px-2 sm:px-4">
-        <div className="mx-auto max-w-3xl rounded-2xl bg-zinc-900/95 border border-sky-400/35 backdrop-blur-md shadow-2xl px-3 py-2 space-y-2">
-          {/* Row 1: Play/Pause + Timeline Forward/Reverse Scrubber + Slow-Mo Rate */}
+      <div
+        data-testid="shot-replay-bar"
+        data-popover="shot"
+        className="flex-shrink-0 z-30 px-2 sm:px-4"
+      >
+        <div className="mx-auto max-w-3xl min-h-[111px] rounded-2xl bg-zinc-900/95 border border-sky-400/35 backdrop-blur-md shadow-2xl px-2 sm:px-3 py-2 flex flex-col justify-center gap-2.5">
+          {/* Row 1: Play/Pause + Timeline Scrubber (times + outcome underneath) + Slow-Mo Rate */}
           <div className="flex items-center gap-2">
             <button
               type="button"
@@ -228,9 +317,12 @@ export default function ShotLabBar({
                 onChange={(e) => onScrub(parseFloat(e.target.value))}
                 className="w-full h-2 accent-emerald-400 cursor-pointer"
               />
-              <div className="flex items-center justify-between text-[10px] text-zinc-400 tabular-nums px-0.5">
-                <span>{currentTime.toFixed(2)}s</span>
-                <span>{duration.toFixed(2)}s</span>
+              <div className="flex items-center justify-between gap-1.5 text-[10px] text-zinc-400 tabular-nums px-0.5 h-[18px]">
+                <span className="flex-shrink-0">{currentTime.toFixed(2)}s</span>
+                <span className="flex-1 min-w-0 flex items-center justify-center gap-1 overflow-hidden">
+                  {outcomeBadges}
+                </span>
+                <span className="flex-shrink-0">{duration.toFixed(2)}s</span>
               </div>
             </div>
 
@@ -244,85 +336,44 @@ export default function ShotLabBar({
             </button>
           </div>
 
-          {/* Row 2: Outcome Badges + Pocketed Summary + AR / Re-Aim / Keep / + Next Shot */}
-          <div className="flex items-center justify-between gap-2 flex-wrap sm:flex-nowrap">
-            <div className="flex items-center gap-1.5 min-w-0 overflow-hidden flex-wrap">
-              {jumpedOffTable ? (
-                <span className="px-2 py-0.5 rounded-full bg-rose-500/25 border border-rose-400/50 text-rose-200 text-[11px] font-extrabold whitespace-nowrap">
-                  FOUL · OFF TABLE
-                </span>
-              ) : (
-                simulation.scratched && (
-                  <span className="px-2 py-0.5 rounded-full bg-rose-500/20 border border-rose-400/40 text-rose-200 text-[11px] font-bold">
-                    SCRATCH
-                  </span>
-                )
-              )}
-              {jumpCleared && (
-                <span className="px-2 py-0.5 rounded-full bg-violet-500/25 border border-emerald-400/50 text-emerald-200 text-[11px] font-extrabold whitespace-nowrap">
-                  JUMP CLEAR ✓
-                </span>
-              )}
-              {potted.length > 0 ? (
-                <div className="flex items-center gap-1">
-                  <span className="text-[11px] text-emerald-300 font-medium">Pocketed:</span>
-                  {potted.map((p) => (
-                    <svg key={p.id} width="20" height="20" viewBox="-12 -12 24 24">
-                      <Ball
-                        ballType={p.ballType}
-                        radius={10}
-                        ballStyle={ballStyleId}
-                        showShadow={false}
-                      />
-                    </svg>
-                  ))}
-                </div>
-              ) : (
-                !simulation.scratched &&
-                !jumpCleared && (
-                  <span className="text-[11px] text-zinc-400 truncate">Nothing potted</span>
-                )
-              )}
-            </div>
-
-            <div className="flex items-center gap-1.5 flex-shrink-0 ml-auto">
-              {onProjectToAr && (
-                <button
-                  type="button"
-                  data-testid="replay-project-ar-button"
-                  onClick={onProjectToAr}
-                  title="Project this layout onto a real table in AR"
-                  className="h-8 px-2 rounded-xl bg-emerald-500/18 hover:bg-emerald-500/28 border border-emerald-400/40 text-emerald-200 text-xs font-semibold flex items-center gap-1"
-                >
-                  <ScanEye className="w-3.5 h-3.5" />
-                  <span>AR</span>
-                </button>
-              )}
+          {/* Row 2: AR / Re-Aim / Keep / + Next Shot (always one row, even on narrow phones) */}
+          <div className="flex items-center gap-1.5 sm:justify-end">
+            {onProjectToAr && (
               <button
                 type="button"
-                onClick={onReAim}
-                className="h-8 px-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 text-xs font-medium flex items-center gap-1"
+                data-testid="replay-project-ar-button"
+                onClick={onProjectToAr}
+                title="Project this layout onto a real table in AR"
+                className="h-8 px-2 rounded-xl bg-emerald-500/18 hover:bg-emerald-500/28 border border-emerald-400/40 text-emerald-200 text-xs font-semibold flex items-center justify-center gap-1 flex-shrink-0"
               >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Re-Aim</span>
+                <ScanEye className="w-3.5 h-3.5" />
+                <span>AR</span>
               </button>
-              <button
-                type="button"
-                onClick={onKeepResult}
-                className="h-8 px-2.5 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-xs font-semibold flex items-center gap-1"
-              >
-                <Check className="w-3.5 h-3.5" />
-                <span>Keep</span>
-              </button>
-              <button
-                type="button"
-                onClick={onSaveAsNextFrame}
-                className="h-8 px-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold flex items-center gap-1"
-              >
-                <CopyPlus className="w-3.5 h-3.5" />
-                <span>+ Next Shot</span>
-              </button>
-            </div>
+            )}
+            <button
+              type="button"
+              onClick={onReAim}
+              className="h-8 px-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-200 text-xs font-medium flex items-center justify-center gap-1 flex-1 sm:flex-none whitespace-nowrap"
+            >
+              <RotateCcw className="w-3.5 h-3.5 flex-shrink-0" />
+              <span>Re-Aim</span>
+            </button>
+            <button
+              type="button"
+              onClick={onKeepResult}
+              className="h-8 px-2 rounded-xl bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-xs font-semibold flex items-center justify-center gap-1 flex-1 sm:flex-none whitespace-nowrap"
+            >
+              <Check className="w-3.5 h-3.5 flex-shrink-0" />
+              <span>Keep</span>
+            </button>
+            <button
+              type="button"
+              onClick={onSaveAsNextFrame}
+              className="h-8 px-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-bold flex items-center justify-center gap-1 flex-[1.4] sm:flex-none whitespace-nowrap"
+            >
+              <CopyPlus className="w-3.5 h-3.5 flex-shrink-0" />
+              <span>+ Next Shot</span>
+            </button>
           </div>
         </div>
       </div>
@@ -469,8 +520,8 @@ export default function ShotLabBar({
   }
 
   return (
-    <div data-testid="shot-aim-bar" className="flex-shrink-0 z-30 px-2 sm:px-4">
-      <div className="mx-auto max-w-3xl rounded-2xl bg-zinc-900/95 border border-white/15 backdrop-blur-md shadow-2xl px-2 sm:px-3 py-2 space-y-1.5">
+    <div data-testid="shot-aim-bar" data-popover="shot" className="flex-shrink-0 z-30 px-2 sm:px-4">
+      <div className="mx-auto max-w-3xl min-h-[111px] rounded-2xl bg-zinc-900/95 border border-white/15 backdrop-blur-md shadow-2xl px-2 sm:px-3 py-2 space-y-1.5">
         {/* Top Compact Chips Row: Shot Mode + Cloth Speed (keeps slider spacious on narrow phones!) */}
         {(onChangeShotMode || (clothSpeedId && onCycleClothSpeed)) && (
           <div className="flex items-center justify-between gap-1.5">

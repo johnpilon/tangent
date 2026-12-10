@@ -38,3 +38,137 @@
     overflow: hidden;
   }
 }
+
+/* ───────── Motion: ball tray flare + first-use corner-orb hints ───────── */
+@keyframes tg-rack-in {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.94);
+  }
+}
+
+@keyframes tg-rack-out {
+  to {
+    opacity: 0;
+    transform: translateY(8px) scale(0.97);
+  }
+}
+
+@keyframes tg-ball-pop {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.4);
+  }
+}
+
+@keyframes tg-sheen {
+  from {
+    transform: translateX(-130%) skewX(-18deg);
+  }
+  to {
+    transform: translateX(330%) skewX(-18deg);
+  }
+}
+
+@keyframes tg-fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes tg-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes tg-orb-ripple {
+  from {
+    opacity: 0.55;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.7);
+  }
+}
+
+@keyframes tg-orb-breath {
+  50% {
+    transform: scale(1.06);
+  }
+}
+
+@keyframes tg-chip-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+.tg-rack-in {
+  transform-origin: bottom center;
+  animation: tg-rack-in 320ms cubic-bezier(0.22, 1.35, 0.36, 1) backwards;
+}
+
+.tg-rack-out {
+  transform-origin: bottom center;
+  pointer-events: none;
+  animation: tg-rack-out 160ms ease-in forwards;
+}
+
+.tg-ball-pop {
+  animation: tg-ball-pop 260ms cubic-bezier(0.22, 1.35, 0.36, 1) backwards;
+}
+
+.tg-sheen {
+  animation: tg-sheen 700ms ease-out 180ms both;
+}
+
+.tg-glow-fade {
+  animation: tg-fade-out 900ms ease-out 260ms forwards;
+}
+
+.tg-orb-ripple {
+  animation: tg-orb-ripple 1500ms ease-out 2 both;
+}
+
+.tg-orb-breath {
+  animation: tg-orb-breath 1500ms ease-in-out 2;
+}
+
+.tg-lift-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: tg-orb-ripple 480ms ease-out forwards;
+}
+
+.tg-chip-in {
+  animation: tg-chip-in 220ms cubic-bezier(0.22, 1.35, 0.36, 1) backwards;
+}
+
+.tg-chip-out {
+  animation: tg-fade-out 300ms ease-in forwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tg-rack-in,
+  .tg-chip-in {
+    animation: tg-fade-in 150ms ease-out backwards;
+  }
+
+  .tg-rack-out {
+    animation: tg-fade-out 100ms ease-in forwards;
+  }
+
+  .tg-ball-pop,
+  .tg-orb-breath {
+    animation: none;
+  }
+
+  .tg-sheen,
+  .tg-orb-ripple,
+  .tg-lift-pulse {
+    display: none;
+  }
+}

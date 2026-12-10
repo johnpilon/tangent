@@ -33,11 +33,20 @@ export const DEFAULT_PREFS: UserPrefs = {
   snapEnabled: true,
 };
 
+/**
+ * Bumped when a saved preference needs a one-time reset.
+ * 2: the diamond grid starts hidden for everyone (it was redrawn to sit on the rail diamonds).
+ */
+const PREFS_REVISION = 2;
+
 export function loadPrefs(): UserPrefs {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (!raw) return DEFAULT_PREFS;
-    return { ...DEFAULT_PREFS, ...JSON.parse(raw) };
+    const { rev, ...stored } = JSON.parse(raw) as Partial<UserPrefs> & { rev?: number };
+    const prefs: UserPrefs = { ...DEFAULT_PREFS, ...stored };
+    if ((rev ?? 1) < 2) prefs.showDiamondGrid = false;
+    return prefs;
   } catch {
     return DEFAULT_PREFS;
   }
@@ -45,9 +54,69 @@ export function loadPrefs(): UserPrefs {
 
 export function savePrefs(prefs: UserPrefs): void {
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ ...prefs, rev: PREFS_REVISION }));
   } catch {
     // ignore storage quota issues
+  }
+}
+
+const ORB_HINTS_KEY = 'tangent:orb-hints:v1';
+const ORB_HINT_MAX_LAUNCHES = 3;
+
+export type OrbHintId = 'tools' | 'nav';
+
+interface OrbHintRecord {
+  /** Launches on which the hint has been shown */
+  shown: number;
+  /** The person has opened this menu at least once */
+  opened: boolean;
+}
+
+type OrbHintStore = Record<OrbHintId, OrbHintRecord>;
+
+function readOrbHints(): OrbHintStore {
+  const blank: OrbHintStore = {
+    tools: { shown: 0, opened: false },
+    nav: { shown: 0, opened: false },
+  };
+  const raw = localStorage.getItem(ORB_HINTS_KEY);
+  if (!raw) return blank;
+  const parsed = JSON.parse(raw) as Partial<OrbHintStore> | null;
+  return {
+    tools: { ...blank.tools, ...parsed?.tools },
+    nav: { ...blank.nav, ...parsed?.nav },
+  };
+}
+
+/**
+ * Which corner menus still deserve a first-use hint on this launch. Each menu is hinted
+ * until it has been opened once, and on at most three launches. Counts this launch as shown.
+ * Returns nothing when storage is unavailable, so the hint can never nag on every launch.
+ */
+export function claimOrbHints(): OrbHintId[] {
+  try {
+    const store = readOrbHints();
+    const due = (['tools', 'nav'] as const).filter(
+      (id) => !store[id].opened && store[id].shown < ORB_HINT_MAX_LAUNCHES
+    );
+    if (due.length === 0) return [];
+    for (const id of due) store[id].shown += 1;
+    localStorage.setItem(ORB_HINTS_KEY, JSON.stringify(store));
+    return due;
+  } catch {
+    return [];
+  }
+}
+
+/** The person opened a corner menu: never hint at it again. */
+export function markOrbOpened(id: OrbHintId): void {
+  try {
+    const store = readOrbHints();
+    if (store[id].opened) return;
+    store[id].opened = true;
+    localStorage.setItem(ORB_HINTS_KEY, JSON.stringify(store));
+  } catch {
+    // ignore
   }
 }
 
