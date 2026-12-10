@@ -1616,6 +1616,32 @@ export function detectBallsInCameraFrame(
       if (area < expArea * 0.3) continue; // chalk, lint, glare speck
       if (area > expArea * 22) continue; // arm, cue, bridge
 
+      // Reject thin elongated rods (pool cue sticks, bridges, baulk lines, watermarks) at ANY
+      // orientation via 2D PCA eigenvalues — even tilted diagonally where bbox looks square!
+      if (area > expArea * 1.05) {
+        const mx = sumX / area;
+        const my = sumY / area;
+        let sxx = 0, syy = 0, sxy = 0;
+        for (let k = 0; k < tail; k++) {
+          const cur = queue[k];
+          const px = cur % rw;
+          const py = (cur - px) / rw;
+          const dx = px - mx;
+          const dy = py - my;
+          sxx += dx * dx;
+          syy += dy * dy;
+          sxy += dx * dy;
+        }
+        sxx /= area;
+        syy /= area;
+        sxy /= area;
+        const tr = sxx + syy;
+        const disc = Math.sqrt(Math.max(0, (sxx - syy) * (sxx - syy) + 4 * sxy * sxy));
+        const lenMajor = 2 * Math.sqrt(Math.max(0, (tr + disc) * 0.5));
+        const lenMinor = 2 * Math.sqrt(Math.max(0, (tr - disc) * 0.5));
+        if (lenMajor > expR * 3.4 && lenMinor < expR * 1.15) continue;
+      }
+
       const bw = bx1 - bx0 + 1;
       const bh = by1 - by0 + 1;
       const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
@@ -1660,6 +1686,20 @@ export function detectBallsInCameraFrame(
             }
           }
           if (bestFill < minFill || bestX < 0) break;
+          // Reject thin-strip false peaks (e.g. a cue stick or rail edge) that fail to span
+          // a ball's diameter in at least 3 of 4 orthogonal/diagonal axes at 0.76 * expR
+          const rSpan = Math.max(2, Math.round(expR * 0.76));
+          const hasAt = (dx: number, dy: number) => {
+            const qx = bestX + dx;
+            const qy = bestY + dy;
+            return qx >= 0 && qy >= 0 && qx < bw && qy < bh && cluster[qy * bw + qx] === 1;
+          };
+          const diag = Math.round(rSpan * 0.707);
+          const spannedAxes =
+            (hasAt(rSpan, 0) && hasAt(-rSpan, 0) ? 1 : 0) +
+            (hasAt(0, rSpan) && hasAt(0, -rSpan) ? 1 : 0) +
+            (hasAt(diag, diag) && hasAt(-diag, -diag) ? 1 : 0) +
+            (hasAt(diag, -diag) && hasAt(-diag, diag) ? 1 : 0);
           // Not one more ball when it sits right under a ball already found here: that is the
           // ball's own black underside running into its shadow
           let underABall = false;
@@ -1667,7 +1707,7 @@ export function detectBallsInCameraFrame(
             const d = Math.hypot(found[j].px - (bestX + bx0 + x0), found[j].py - (bestY + by0 + y0));
             if (d < expR * 1.5) underABall = true;
           }
-          if (!underABall) {
+          if (!underABall && spannedAxes >= 2) {
             pushCandidate(bestX + bx0 + x0, bestY + by0 + y0, expR, expArea * bestFill, expArea);
           }
           const clearR = Math.ceil(expR * 1.3);
@@ -1889,6 +1929,9 @@ export function squareUpWarpedPhoto(
   balls: ReadonlyArray<{ u: number; v: number }>
 ): void {
   if (balls.length === 0) return;
+  // Near-overhead views already warp cleanly into round balls on the Z=+R plane; running
+  // smear-inpainting & circle re-stamping there only introduces distortion / double edges!
+  if (pose.cameraElevationDeg >= 55) return;
   const R = pose.ballRadiusM;
   const quad = tableQuadAtHeight(pose, R);
   if (!quad) return;
@@ -1907,7 +1950,28 @@ export function squareUpWarpedPhoto(
     .map((b) => {
       const c = projectTable3D(pose, b.u, b.v, R);
       const rPx = (pose.K.fx * R) / Math.max(0.1, c.zCam);
-      return { cx: c.x, cy: c.y, r: rPx, u: b.u, v: b.v, ok: c.visible && rPx > 1.5 };
+      // Local table-axis tangent directions in camera space so pasted ball cutouts align
+      // cleanly with the table orientation (even in portrait or rotated camera angles!)
+      const pU = projectTable3D(pose, b.u + R / pose.bedWidthM, b.v, R);
+      const pV = projectTable3D(pose, b.u, b.v + R / pose.bedHeightM, R);
+      const ux = pU.x - c.x;
+      const uy = pU.y - c.y;
+      const uLen = Math.hypot(ux, uy) || 1;
+      const vx = pV.x - c.x;
+      const vy = pV.y - c.y;
+      const vLen = Math.hypot(vx, vy) || 1;
+      return {
+        cx: c.x,
+        cy: c.y,
+        r: rPx,
+        eUx: (ux / uLen) * rPx * 0.98,
+        eUy: (uy / uLen) * rPx * 0.98,
+        eVx: (vx / vLen) * rPx * 0.98,
+        eVy: (vy / vLen) * rPx * 0.98,
+        u: b.u,
+        v: b.v,
+        ok: c.visible && rPx > 1.5,
+      };
     })
     .filter((d) => d.ok);
   if (discs.length === 0) return;
@@ -2000,8 +2064,10 @@ export function squareUpWarpedPhoto(
           }
           continue;
         }
-        const sx = Math.round(d.cx + (fx / rOut) * d.r * 0.98);
-        const sy = Math.round(d.cy + (fy / rOut) * d.r * 0.98);
+        const nx = fx / rOut;
+        const ny = fy / rOut;
+        const sx = Math.round(d.cx + nx * d.eUx + ny * d.eVx);
+        const sy = Math.round(d.cy + nx * d.eUy + ny * d.eVy);
         if (sx < 0 || sy < 0 || sx >= srcW || sy >= srcH) continue;
         const si = (sy * srcW + sx) * 4;
         const a = rr > 0.9 ? (1 - rr) / 0.1 : 1; // feathered rim

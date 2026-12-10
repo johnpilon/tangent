@@ -5,14 +5,12 @@ import {
   ChevronLeft,
   CopyPlus,
   Crosshair,
-  Disc,
   Download,
   Grid3X3,
   Image as ImageIcon,
   Palette,
   RotateCw,
   ScanEye,
-  Menu,
   Target,
   Trash2,
   ScanLine,
@@ -22,7 +20,7 @@ import {
 export type ArEntryIntent = 'simulate' | 'spot' | 'capture' | 'drill';
 
 export interface RadialWheelAction {
-  id: 'ar' | 'drills' | 'spin' | 'table' | 'save' | 'photo';
+  id: 'ar' | 'drills' | 'table' | 'save' | 'photo';
   label: string;
   subLabel: string;
   icon: typeof Camera;
@@ -30,6 +28,30 @@ export interface RadialWheelAction {
   accentBorder: string;
   accentText: string;
   active?: boolean;
+}
+
+/** Colorful 3-ball billiard triad mark for the floating radial menu orb */
+function BilliardTriadIcon() {
+  return (
+    <svg
+      width="26"
+      height="26"
+      viewBox="0 0 26 26"
+      fill="none"
+      aria-hidden="true"
+      className="drop-shadow-[0_1px_3px_rgba(0,0,0,0.65)]"
+    >
+      {/* Top ball: Gold 1-ball */}
+      <circle cx="13" cy="7.5" r="4.8" fill="#f5b82e" stroke="#0d2316" strokeWidth="1.2" />
+      <circle cx="11.5" cy="5.9" r="1.35" fill="#fff7d6" fillOpacity="0.88" />
+      {/* Bottom-left ball: Cobalt 2-ball */}
+      <circle cx="7.8" cy="16.8" r="4.8" fill="#3b82f6" stroke="#0d2316" strokeWidth="1.2" />
+      <circle cx="6.3" cy="15.2" r="1.35" fill="#dbeafe" fillOpacity="0.85" />
+      {/* Bottom-right ball: Crimson 3-ball */}
+      <circle cx="18.2" cy="16.8" r="4.8" fill="#ef4444" stroke="#0d2316" strokeWidth="1.2" />
+      <circle cx="16.7" cy="15.2" r="1.35" fill="#fee2e2" fillOpacity="0.85" />
+    </svg>
+  );
 }
 
 interface RadialNavWheelProps {
@@ -43,7 +65,6 @@ interface RadialNavWheelProps {
    */
   hint?: 'show' | 'fade' | null;
   activeDrill: boolean;
-  spinEnabled: boolean;
   showDiamondGrid: boolean;
   isPortrait: boolean;
   canClear: boolean;
@@ -51,7 +72,6 @@ interface RadialNavWheelProps {
   onLaunchAr: (intent: ArEntryIntent) => void;
   onOpenPhotoScanner: () => void;
   onOpenDrills: () => void;
-  onToggleSpin: () => void;
   onOpenTableStyle: () => void;
   onOpenSaveShare: () => void;
   onAddShotFrame?: () => void;
@@ -75,14 +95,12 @@ export default function RadialNavWheel({
   compact = false,
   hint = null,
   activeDrill,
-  spinEnabled,
   showDiamondGrid,
   isPortrait,
   canClear,
   onLaunchAr,
   onOpenPhotoScanner,
   onOpenDrills,
-  onToggleSpin,
   onOpenTableStyle,
   onOpenSaveShare,
   onAddShotFrame,
@@ -115,11 +133,11 @@ export default function RadialNavWheel({
     {
       id: 'ar',
       label: 'AR',
-      subLabel: 'Capture · Place · Drill',
+      subLabel: 'Cast · Capture · Drill',
       icon: ScanEye,
-      accentBg: 'bg-emerald-500/25',
-      accentBorder: 'border-emerald-400/70',
-      accentText: 'text-emerald-300',
+      accentBg: 'bg-felt-500/25',
+      accentBorder: 'border-felt-400/70',
+      accentText: 'text-felt-300',
     },
     {
       id: 'photo',
@@ -135,20 +153,10 @@ export default function RadialNavWheel({
       label: 'Drills',
       subLabel: 'Library',
       icon: Target,
-      accentBg: activeDrill ? 'bg-emerald-500/35' : 'bg-teal-500/20',
-      accentBorder: activeDrill ? 'border-emerald-300' : 'border-teal-400/55',
+      accentBg: activeDrill ? 'bg-felt-500/35' : 'bg-teal-500/20',
+      accentBorder: activeDrill ? 'border-felt-300' : 'border-teal-400/55',
       accentText: 'text-teal-200',
       active: activeDrill,
-    },
-    {
-      id: 'spin',
-      label: 'Spin',
-      subLabel: 'English',
-      icon: Disc,
-      accentBg: spinEnabled ? 'bg-indigo-500/35' : 'bg-indigo-500/20',
-      accentBorder: spinEnabled ? 'border-indigo-300' : 'border-indigo-400/55',
-      accentText: 'text-indigo-200',
-      active: spinEnabled,
     },
     {
       id: 'table',
@@ -170,23 +178,21 @@ export default function RadialNavWheel({
     },
   ];
 
-  // Clean nested quarter-fan coordinates clearing the bottom dock & viewport edges
+  // Clean 5-item quarter-fan coordinates clearing the bottom dock & viewport edges
   const itemOffsets: Array<{ x: number; y: number }> = compact
     ? [
         { x: -10, y: -134 },  // AR
-        { x: -72, y: -124 },  // Photo
-        { x: -126, y: -92 },  // Drills
-        { x: -152, y: -44 },  // Spin
-        { x: -74, y: -58 },   // Table
+        { x: -74, y: -122 },  // Photo
+        { x: -128, y: -82 },  // Drills
+        { x: -76, y: -56 },   // Table
         { x: -8, y: -74 },    // Save
       ]
     : [
         { x: -10, y: -162 },  // AR
-        { x: -78, y: -146 },  // Photo
-        { x: -134, y: -106 }, // Drills
-        { x: -156, y: -48 },  // Spin
-        { x: -76, y: -68 },   // Table
-        { x: -6, y: -90 },    // Save
+        { x: -80, y: -142 },  // Photo
+        { x: -138, y: -92 },  // Drills
+        { x: -80, y: -66 },   // Table
+        { x: -8, y: -88 },    // Save
       ];
 
   // 4 clean AR submenu radial satellites when AR is selected!
@@ -255,9 +261,6 @@ export default function RadialNavWheel({
         case 'drills':
           onOpenDrills();
           break;
-        case 'spin':
-          onToggleSpin();
-          break;
         case 'table':
           onOpenTableStyle();
           break;
@@ -272,7 +275,6 @@ export default function RadialNavWheel({
       onOpenPhotoScanner,
       onOpenSaveShare,
       onOpenTableStyle,
-      onToggleSpin,
     ]
   );
 
@@ -616,7 +618,7 @@ export default function RadialNavWheel({
             );
           })}
 
-        {/* Main Glowing Radial Hub Trigger Orb */}
+        {/* Main Glowing Radial Hub Trigger Orb — Colorful Billiard Triad Emblem */}
         <button
           ref={triggerRef}
           type="button"
@@ -627,23 +629,33 @@ export default function RadialNavWheel({
           onPointerMove={handleOrbPointerMove}
           onPointerUp={handleOrbPointerUp}
           onPointerCancel={handleOrbPointerCancel}
-          style={hint === 'show' && !open ? { animationDelay: '200ms' } : undefined}
+          style={{
+            ...(hint === 'show' && !open ? { animationDelay: '200ms' } : undefined),
+            ...(!open
+              ? {
+                  background:
+                    'radial-gradient(circle at 32% 28%, #1e6b43 0%, #0d3a23 62%, #071e13 100%)',
+                  boxShadow:
+                    '0 6px 20px rgba(0,0,0,0.6), inset 0 1px 1px rgba(132,202,151,0.45), 0 0 14px rgba(61,150,88,0.28)',
+                }
+              : undefined),
+          }}
           className={`relative w-11 h-11 rounded-2xl flex items-center justify-center border transition-all duration-200 touch-none select-none shadow-xl ${
             hint === 'show' && !open ? 'tg-orb-breath' : ''
           } ${
             open
               ? 'bg-zinc-100 text-zinc-950 border-white rotate-90 scale-95'
-              : 'bg-emerald-300 text-zinc-950 border-emerald-100/80 hover:bg-emerald-200 shadow-[0_6px_18px_rgba(0,0,0,0.55)]'
+              : 'border-felt-400/80 hover:brightness-115 active:scale-95'
           }`}
         >
           {hint === 'show' && !open && (
             <span
               aria-hidden="true"
               style={{ animationDelay: '200ms' }}
-              className="tg-orb-ripple pointer-events-none absolute -inset-0.5 rounded-2xl border-2 border-emerald-200"
+              className="tg-orb-ripple pointer-events-none absolute -inset-0.5 rounded-2xl border-2 border-felt-300"
             />
           )}
-          {open ? <X className="w-5 h-5 stroke-[2.5]" /> : <Menu className="w-5 h-5 stroke-[2.4]" />}
+          {open ? <X className="w-5 h-5 stroke-[2.5]" /> : <BilliardTriadIcon />}
         </button>
       </div>
     </>

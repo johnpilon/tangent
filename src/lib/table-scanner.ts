@@ -1555,17 +1555,20 @@ function summariseBallColour(
   for (let i = 0; i < n; i++) {
     const dx = offs[i * 2];
     const dy = offs[i * 2 + 1];
+    const rNorm = Math.hypot(dx, dy) / Math.max(1, rWide);
     // The whole disc goes to the stripe test: in a dim room a purple or green band is far darker
     // than the white beside it, and must not be mistaken for the ball's shadowed underside.
     addSample(hs[i], ss[i], vs[i], dx, dy);
     if (dy <= rWide * 0.05) {
       topCount++;
-      // Lit cloth caught at the edge of a slightly misplaced disc is not a dark band
+      // Lit cloth caught at the OUTER RIM of a slightly misplaced disc is not a dark band
+      // (never discard the interior of a green 6/14 ball on green cloth or blue 2/10 on blue cloth!)
       const litCloth =
+        rNorm >= 0.78 &&
         clothHue !== undefined &&
         ss[i] > 0.22 &&
-        hueDiff(hs[i], clothHue) < 24 &&
-        vs[i] >= (clothV ?? 0) * 0.6;
+        hueDiff(hs[i], clothHue) < 22 &&
+        vs[i] >= (clothV ?? 0) * 0.65;
       if (vs[i] < vHi * 0.4 && !litCloth) topDark++;
     }
     if (vs[i] < vHi * 0.6) continue;
@@ -1578,11 +1581,13 @@ function summariseBallColour(
   let ballTop = 0;
   let bodyTop = 0;
   for (let i = 0; i < n; i++) {
+    const rNorm = Math.hypot(offs[i * 2], offs[i * 2 + 1]) / Math.max(1, rWide);
     const clothLike =
+      rNorm >= 0.78 &&
       clothHue !== undefined &&
       ss[i] > 0.22 &&
-      hueDiff(hs[i], clothHue) < 24 &&
-      vs[i] >= (clothV ?? 0) * 0.6;
+      hueDiff(hs[i], clothHue) < 22 &&
+      vs[i] >= (clothV ?? 0) * 0.65;
     if (clothLike) continue;
     const upper = offs[i * 2 + 1] <= rWide * 0.05;
     ballCount++;
@@ -1600,18 +1605,24 @@ function summariseBallColour(
     if (ring[i + 2] < vHi * 0.6) continue;
     addSample(ring[i], ring[i + 1], ring[i + 2], ring[i + 3], ring[i + 4]);
   }
-  // Clearly coloured share of the lit ball (cloth caught at the edge doesn't count)
+  // Clearly coloured share of the lit ball (cloth caught at the outer rim doesn't count,
+  // while interior pixels always count so green balls on green cloth & blue on blue keep colour!)
   let litCount = 0;
   let colourCount = 0;
-  const countColour = (hh: number, sv: number, vv: number) => {
+  const countColour = (hh: number, sv: number, vv: number, isOuterRim: boolean) => {
     if (vv < vHi * 0.4) return;
     litCount++;
     if (sv < 0.34) return;
-    if (clothHue !== undefined && hueDiff(hh, clothHue) < 22) return;
+    if (isOuterRim && clothHue !== undefined && hueDiff(hh, clothHue) < 22) return;
     colourCount++;
   };
-  for (let i = 0; i < n; i++) countColour(hs[i], ss[i], vs[i]);
-  for (let i = 0; i + 4 < ring.length; i += 5) countColour(ring[i], ring[i + 1], ring[i + 2]);
+  for (let i = 0; i < n; i++) {
+    const rNorm = Math.hypot(offs[i * 2], offs[i * 2 + 1]) / Math.max(1, rWide);
+    countColour(hs[i], ss[i], vs[i], rNorm >= 0.78);
+  }
+  for (let i = 0; i + 4 < ring.length; i += 5) {
+    countColour(ring[i], ring[i + 1], ring[i + 2], true);
+  }
   const colourFrac = litCount >= 8 ? colourCount / litCount : 0;
 
   litS.sort((a, b) => a - b);
@@ -1766,13 +1777,28 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
   const tinted = white !== null && white.s > 0.2;
   // Under warm light "white" is itself tinted, so a pale pixel of another hue is ball colour.
   const colourMin = tinted ? 0.15 : sMax;
+  // On a strongly saturated ball, a cloth-tinted white stripe cap still stands out as much paler
+  // and brighter than the ball's own coloured band (e.g. blue/green stripe on green cloth).
+  const relPaleCapMax = tone.sTop >= 0.52 ? Math.min(0.36, Math.max(sMax, tone.sTop * 0.44)) : sMax;
   const secWhite = new Float32Array(STRIPE_SECTORS);
   const secAll = new Float32Array(STRIPE_SECTORS);
   let whiteCount = 0;
   let colourCount = 0;
+  let rimWhiteCount = 0;
+  let rimTotalCount = 0;
   for (let i = 0; i < s.length; i++) {
     let isWhite = v[i] >= 0.6 && s[i] <= sMax;
     if (isWhite && tinted && s[i] >= 0.15 && hueDiff(h[i], white!.hue) > 20) isWhite = false;
+    // Catch slightly cloth-tinted outer-rim stripe caps on richly coloured balls
+    if (
+      !isWhite &&
+      rad[i] >= 0.58 &&
+      v[i] >= 0.62 &&
+      s[i] <= relPaleCapMax &&
+      hueDiff(h[i], tone.hue) > 18
+    ) {
+      isWhite = true;
+    }
     // Ball colour: saturated and the ball's own hue, however dark. Anything else (cloth at the
     // very edge, washed-out blends, white in shade) says nothing either way.
     const isColour = !isWhite && s[i] > colourMin && hueDiff(h[i], tone.hue) <= 40;
@@ -1781,13 +1807,16 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
       if (isWhite) whiteCount++;
       else colourCount++;
     }
-    if (rad[i] >= 0.66) {
+    if (rad[i] >= 0.6) {
+      rimTotalCount++;
+      if (isWhite) rimWhiteCount++;
       secAll[sector[i]]++;
       if (isWhite) secWhite[sector[i]]++;
     }
   }
   const known = whiteCount + colourCount;
   const whiteFrac = known > 0 ? whiteCount / known : 0;
+  const rimWhiteFrac = rimTotalCount >= 6 ? rimWhiteCount / rimTotalCount : 0;
 
   // Which stretches of the rim are white? (smoothed over neighbouring sectors)
   const isWhiteSector = new Array<boolean>(STRIPE_SECTORS).fill(false);
@@ -1796,7 +1825,7 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
     const b = (k + 1) % STRIPE_SECTORS;
     const all = secAll[k] + 0.5 * (secAll[a] + secAll[b]);
     const wh = secWhite[k] + 0.5 * (secWhite[a] + secWhite[b]);
-    isWhiteSector[k] = all >= 2 && wh / all >= 0.45;
+    isWhiteSector[k] = all >= 2 && wh / all >= 0.42;
   }
   // Runs of white sectors round the rim: [start, length]
   const runs: Array<[number, number]> = [];
@@ -1821,21 +1850,25 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
     const mid = (r: [number, number]) => (r[0] + (r[1] - 1) / 2) % STRIPE_SECTORS;
     let gap = Math.abs(mid(runs[0]) - mid(runs[1]));
     gap = Math.min(gap, STRIPE_SECTORS - gap);
-    if (gap >= STRIPE_SECTORS / 3 && whiteFrac >= 0.14) byCaps = 1;
+    if (gap >= STRIPE_SECTORS / 3 && whiteFrac >= 0.12) byCaps = 1;
   }
-  // A lot of white however it is arranged
-  const byArea = Math.max(0, Math.min(1, (whiteFrac - 0.42) / 0.16));
-  // One wide cap reaching the rim plus a fair amount of white: more than a number circle shows.
-  // A number circle at the rim is seen edge-on and whitens a sixth of it at most, so white
-  // round a third of the rim needs less white overall to be a cap.
-  const capStart = longest >= 4 ? 0.13 : 0.26;
+  // A lot of white overall — but require at least some white reaching the outer rim so a solid
+  // ball with a large centered white number circle is never mistaken for a stripe.
+  const byArea =
+    rimWhiteFrac >= 0.12 || whiteFrac >= 0.52
+      ? Math.max(0, Math.min(1, (whiteFrac - 0.4) / 0.16))
+      : 0;
+  // One wide cap reaching the rim plus a fair amount of white
+  const capStart = longest >= 4 ? 0.12 : 0.24;
   const byOneCap =
-    longest >= 3 ? Math.max(0, Math.min(0.75, ((whiteFrac - capStart) / 0.14) * 0.75)) : 0;
+    longest >= 3 ? Math.max(0, Math.min(0.78, ((whiteFrac - capStart) / 0.14) * 0.78)) : 0;
+  // Substantial white around the outer rim itself (classic stripe caps seen from overhead)
+  const byRim = Math.max(0, Math.min(0.85, (rimWhiteFrac - 0.24) / 0.18));
 
-  return Math.max(byCaps, byArea, byOneCap);
+  return Math.max(byCaps, byArea, byOneCap, byRim);
 }
 
-/** Colours each numbered pool ball can be. Sets differ: TV sets use a pink 4/12 and a tan 7/15. */
+/** Colours each numbered pool ball can be. Sets differ: TV sets use a magenta-pink 4/12 and a tan 7/15. */
 const POOL_TONE_PROTOS: ReadonlyArray<{
   solid: BallType;
   stripe: BallType;
@@ -1847,26 +1880,26 @@ const POOL_TONE_PROTOS: ReadonlyArray<{
     solid: '3',
     stripe: '11',
     looks: [
-      { h: 1, s: 0.88, v: 0.9 },
-      { h: 345, s: 0.88, v: 0.9 }, // TV sets lean towards magenta
+      { h: 2, s: 0.88, v: 0.9 },
+      { h: 350, s: 0.86, v: 0.88 },
     ],
   },
   {
     solid: '4',
     stripe: '12',
     looks: [
-      { h: 278, s: 0.7, v: 0.55 },
-      { h: 2, s: 0.5, v: 1.05 }, // TV pink
+      { h: 276, s: 0.72, v: 0.55 },
+      { h: 336, s: 0.56, v: 1.0 }, // TV magenta-pink (distinct from red h≈2!)
     ],
   },
-  { solid: '5', stripe: '13', looks: [{ h: 17, s: 0.86, v: 1.0 }] },
-  { solid: '6', stripe: '14', looks: [{ h: 150, s: 0.8, v: 0.55 }] },
+  { solid: '5', stripe: '13', looks: [{ h: 19, s: 0.88, v: 0.98 }] },
+  { solid: '6', stripe: '14', looks: [{ h: 148, s: 0.8, v: 0.55 }] },
   {
     solid: '7',
     stripe: '15',
     looks: [
-      { h: 356, s: 0.8, v: 0.5 }, // maroon
-      { h: 32, s: 0.66, v: 0.8 }, // TV tan
+      { h: 356, s: 0.8, v: 0.47 }, // dark maroon / burgundy
+      { h: 32, s: 0.66, v: 0.8 }, // TV tan / brown
     ],
   },
 ];
@@ -1951,12 +1984,17 @@ function namePoolBallsByTone(
     const dark = clothV !== undefined ? t.vMed < clothV * 0.45 && t.vMed < 0.42 : t.vMed < 0.2;
     if (dark && (eight < 0 || t.vMed < tones[eight].vMed)) eight = i;
   }
-  // Or a ball that is colourless wherever it is lit yet mostly not white, and black there: an
-  // 8-ball whose number circle and gloss cover so much of it that the disc as a whole reads grey
-  // (game graphics, a table photographed off a screen).
+  // Or a ball that is colourless wherever it is lit yet mostly not white, and dark there: an
+  // 8-ball whose number circle and gloss (or anti-glare screen reflection) raise the overall disc
+  // brightness into grey while its body remains dark and achromatic (colourFrac < 0.12).
   const darkLimit = clothV !== undefined ? Math.min(clothV * 0.45, 0.42) : 0.2;
+  const achromaticDarkLimit = clothV !== undefined ? Math.min(clothV * 0.62, 0.46) : 0.36;
   const blackBodied = (t: BallTone) =>
-    t.sHi < 0.34 && t.bodyFrac >= 0.4 && t.bodyTopFrac >= 0.25 && t.vBody < darkLimit;
+    t.sHi < 0.34 &&
+    t.bodyFrac >= 0.4 &&
+    t.bodyTopFrac >= 0.25 &&
+    (t.vBody < darkLimit ||
+      (t.colourFrac < 0.12 && t.vBody < achromaticDarkLimit && t.vBody < t.vHi * 0.55));
   let eightByBody = false;
   if (eight < 0) {
     for (let i = 0; i < n; i++) {
@@ -2108,6 +2146,35 @@ function namePoolBallsByTone(
       types[i] = iIsStripe ? pr.stripe : pr.solid;
       types[j] = iIsStripe ? pr.solid : pr.stripe;
       conf[i] = conf[j] = Math.max(0.5, Math.min(0.85, 1 - bestCost / 300));
+    }
+  }
+
+  // When two balls end up as a solid/stripe pair of the same colour (e.g. 6 and 14 on green cloth)
+  // and neither shows unmistakable rim caps, the paler / brighter ball is the stripe and the
+  // richer / more saturated ball is the solid.
+  const pairSeen = new Set<number>();
+  for (let a = 0; a < rest.length; a++) {
+    const i = rest[a];
+    if (!types[i] || pairSeen.has(i)) continue;
+    const pi = protoOf(types[i]);
+    if (pi < 0) continue;
+    for (let b = a + 1; b < rest.length; b++) {
+      const j = rest[b];
+      if (!types[j] || pairSeen.has(j) || protoOf(types[j]) !== pi) continue;
+      pairSeen.add(i);
+      pairSeen.add(j);
+      // Only disambiguate when direct stripe-cap evidence didn't strongly separate them
+      if (Math.abs(stripe[i] - stripe[j]) >= 0.15) continue;
+      const paleness = (idx: number) =>
+        (1 - tones[idx].sMed) + 0.6 * tones[idx].vMed + 0.5 * cands[idx].whiteRatio;
+      const pr = POOL_TONE_PROTOS[pi];
+      if (paleness(i) >= paleness(j)) {
+        types[i] = pr.stripe;
+        types[j] = pr.solid;
+      } else {
+        types[i] = pr.solid;
+        types[j] = pr.stripe;
+      }
     }
   }
 
@@ -2462,6 +2529,29 @@ export function detectBallsFromWarpedPixels(
       const area = compPts.length;
       if (area < expectedArea * 0.32) continue; // Too small (noise/chalk speck)
       if (area > expectedArea * 18) continue; // Huge artifact (cue stick / player arm)
+
+      // Reject thin elongated rods (cue sticks, bridges, baulk lines, watermarks) at ANY angle via PCA
+      if (area > expectedArea * 1.1) {
+        const mx = sumX / area;
+        const my = sumY / area;
+        let sxx = 0, syy = 0, sxy = 0;
+        for (let k = 0; k < area; k++) {
+          const idx = compPts[k];
+          const dx = (idx % w) - mx;
+          const dy = ((idx - (idx % w)) / w) - my;
+          sxx += dx * dx;
+          syy += dy * dy;
+          sxy += dx * dy;
+        }
+        sxx /= area;
+        syy /= area;
+        sxy /= area;
+        const tr = sxx + syy;
+        const disc = Math.sqrt(Math.max(0, (sxx - syy) * (sxx - syy) + 4 * sxy * sxy));
+        const lenMajor = 2 * Math.sqrt(Math.max(0, (tr + disc) * 0.5));
+        const lenMinor = 2 * Math.sqrt(Math.max(0, (tr - disc) * 0.5));
+        if (lenMajor > expectedR * 3.4 && lenMinor < expectedR * 1.15) continue;
+      }
 
       const bw = maxX - minX + 1;
       const bh = maxY - minY + 1;

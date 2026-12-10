@@ -605,7 +605,7 @@ export default function ShotLabBar({
   return (
     <div data-testid="shot-aim-bar" data-popover="shot" className="flex-shrink-0 z-30 px-2 sm:px-4">
       <div className="mx-auto max-w-3xl min-h-[96px] rounded-2xl bg-zinc-950/82 border border-white/15 backdrop-blur-xl shadow-2xl px-2 sm:px-3 py-1.5 space-y-1">
-        {/* Top Compact Chips Row: Shot Mode + Cloth Speed (keeps slider spacious on narrow phones!) */}
+        {/* Top Compact Chips Row: Fixed-width chips so cycling options NEVER resizes AimDial or clips text */}
         {(onChangeShotMode || (clothSpeedId && onCycleClothSpeed)) && (
           <div className="flex items-center justify-between gap-1.5 pt-0.5">
             {onChangeShotMode ? (
@@ -614,7 +614,7 @@ export default function ShotLabBar({
                 data-testid="shot-mode-cycle-button"
                 onClick={handleShotModeTap}
                 title="Tap to switch Normal / Jump / Massé"
-                className={`h-8 px-2.5 flex-shrink-0 rounded-lg border text-[12px] font-semibold flex items-center gap-1 whitespace-nowrap transition-colors ${
+                className={`h-8 w-[74px] px-1.5 flex-shrink-0 rounded-lg border text-[11.5px] font-semibold flex items-center justify-center gap-0.5 whitespace-nowrap transition-colors ${
                   suggestJumpOver
                     ? 'bg-amber-400/25 border-amber-300 text-amber-100 animate-pulse'
                     : shotMode === 'jump'
@@ -624,10 +624,7 @@ export default function ShotLabBar({
                         : 'bg-zinc-900 border-zinc-600 text-zinc-200'
                 }`}
               >
-                <span>{shotModeLabel}</span>
-                {shotMode === 'jump' && (
-                  <span className="text-[9.5px] opacity-85 tabular-nums">· {elevDeg}°</span>
-                )}
+                <span>{suggestJumpOver ? 'Jump?' : shotMode === 'jump' ? 'Jump' : shotMode === 'masse' ? 'Massé' : 'Normal'}</span>
               </button>
             ) : (
               <span />
@@ -641,17 +638,17 @@ export default function ShotLabBar({
                 data-testid="shot-path-mode-button"
                 onClick={onCyclePathMode}
                 aria-label={`Ball paths: ${PATH_MODE_LABELS[pathMode]}. Tap to change`}
-                title="Ball paths: all, aim line only, or none"
-                className={`h-8 px-2 flex-shrink-0 rounded-lg border text-[12px] font-semibold flex items-center gap-1 whitespace-nowrap transition-colors ${
+                title="Ball paths: guides, aim line only, or none"
+                className={`h-8 w-[84px] px-1.5 flex-shrink-0 rounded-lg border text-[11px] font-semibold flex items-center justify-center gap-1 whitespace-nowrap transition-colors ${
                   pathMode === 'full'
                     ? 'bg-zinc-900 border-zinc-600 text-zinc-200'
                     : 'bg-zinc-900 border-zinc-700 text-zinc-400'
                 }`}
               >
                 {pathMode === 'off' ? (
-                  <EyeOff className="w-3.5 h-3.5" />
+                  <EyeOff className="w-3.5 h-3.5 flex-shrink-0" />
                 ) : (
-                  <Route className="w-3.5 h-3.5" />
+                  <Route className="w-3.5 h-3.5 flex-shrink-0" />
                 )}
                 <span>{pathMode === 'full' ? 'Paths' : pathMode === 'aim' ? 'Aim only' : 'No lines'}</span>
               </button>
@@ -663,7 +660,7 @@ export default function ShotLabBar({
                 data-testid="shot-cloth-speed-button"
                 onClick={onCycleClothSpeed}
                 title="Cycle cloth speed (Fast / Medium / Slow)"
-                className="h-8 px-2 flex-shrink-0 rounded-lg bg-zinc-900 border border-zinc-600 text-[12px] font-semibold text-zinc-200 flex items-center gap-1 whitespace-nowrap transition-colors"
+                className="h-8 w-[76px] px-1.5 flex-shrink-0 rounded-lg bg-zinc-900 border border-zinc-600 text-[11px] font-semibold text-zinc-200 flex items-center justify-center gap-1 whitespace-nowrap transition-colors"
               >
                 <span>{CLOTH_SHORT_LABELS[clothSpeedId]}</span>
                 <span className="text-zinc-500">cloth</span>

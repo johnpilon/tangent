@@ -76,8 +76,10 @@ import {
 import {
   AR_TOLERANCES,
   createInitialSimPhysicalBalls,
+  detectBallsInCameraFrame,
   renderSimulatedArCameraFrame,
   snapshotTableFromCameraPixels,
+  type ArDetectionLike,
   type ArFrameVerificationResult,
   type BallSpotVerification,
   type ArToleranceId,
@@ -365,6 +367,18 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   }>({ activeId: null, anchor: new Map(), movingUntil: new Map(), lastTickAt: 0 });
   /** Last wrong-ball alert per target, so the tone and buzz don't nag */
   const wrongAlertAtRef = useRef<Map<string, number>>(new Map());
+  /** Temporal detection tracks: require 2+ consistent frames before triggering homing / alerts */
+  const stableTracksRef = useRef<
+    Array<{
+      u: number;
+      v: number;
+      hits: number;
+      missed: number;
+      ballType?: BallType;
+      confidence?: number;
+      typeCosts?: Partial<Record<BallType, number>>;
+    }>
+  >([]);
   const activeCornerIdxRef = useRef<number | null>(null);
   const pointersRef = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchRef = useRef<{ startDist: number; startZoom: number; lastAt: number } | null>(null);
@@ -454,6 +468,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     setTableMapped(false);
     setVerification(null);
     memoryRef.current.clear();
+    stableTracksRef.current = [];
     cornersRef.current = null;
     poseRef.current = null;
     consecutiveJumpsRef.current = 0;
@@ -506,6 +521,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   const startLiveCameraFallback = useCallback(
     async (targets: PlacedBall[]) => {
       memoryRef.current.clear();
+      stableTracksRef.current = [];
       cornersRef.current = null;
       poseRef.current = null;
       consecutiveJumpsRef.current = 0;
@@ -1102,7 +1118,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         ctx.restore();
       }
 
-      // 2. Projected 3D Shot Guides (lines & target zones)
+      // 2. Projected 3D Drawings & Shot Guides (supports ALL drawing types: lines, curves, zones, ghost, freehand, labels!)
       const anns = arAnnotationsRef.current;
       if (showGuidesRef.current && anns.length > 0) {
         ctx.save();
@@ -1114,9 +1130,62 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
               if (idx === 0) ctx.moveTo(sp.x, sp.y);
               else ctx.lineTo(sp.x, sp.y);
             });
-            ctx.setLineDash(ann.strokeStyle === 'solid' ? [] : [8, 6]);
+            ctx.setLineDash(ann.strokeStyle === 'solid' ? [] : ann.strokeStyle === 'dotted' ? [3, 5] : [8, 6]);
             ctx.strokeStyle = ann.color;
             ctx.lineWidth = 3;
+            ctx.stroke();
+            ctx.setLineDash([]);
+            if (ann.arrowEnd) {
+              const p1 = projectTable3D(pose, ann.points[ann.points.length - 2].u, ann.points[ann.points.length - 2].v, 0.003);
+              const p2 = projectTable3D(pose, ann.points[ann.points.length - 1].u, ann.points[ann.points.length - 1].v, 0.003);
+              const ang = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+              const ah = 10;
+              ctx.beginPath();
+              ctx.moveTo(p2.x, p2.y);
+              ctx.lineTo(p2.x - ah * Math.cos(ang - 0.45), p2.y - ah * Math.sin(ang - 0.45));
+              ctx.moveTo(p2.x, p2.y);
+              ctx.lineTo(p2.x - ah * Math.cos(ang + 0.45), p2.y - ah * Math.sin(ang + 0.45));
+              ctx.strokeStyle = ann.color;
+              ctx.lineWidth = 2.6;
+              ctx.stroke();
+            }
+          } else if (ann.type === 'curve') {
+            ctx.beginPath();
+            for (let s = 0; s <= 24; s++) {
+              const t = s / 24;
+              const mt = 1 - t;
+              const u = mt * mt * ann.start.u + 2 * mt * t * ann.control.u + t * t * ann.end.u;
+              const v = mt * mt * ann.start.v + 2 * mt * t * ann.control.v + t * t * ann.end.v;
+              const sp = projectTable3D(pose, u, v, 0.003);
+              if (s === 0) ctx.moveTo(sp.x, sp.y);
+              else ctx.lineTo(sp.x, sp.y);
+            }
+            ctx.setLineDash(ann.strokeStyle === 'solid' ? [] : ann.strokeStyle === 'dotted' ? [3, 5] : [8, 6]);
+            ctx.strokeStyle = ann.color;
+            ctx.lineWidth = 3;
+            ctx.stroke();
+            ctx.setLineDash([]);
+          } else if (ann.type === 'freehand' && ann.points.length >= 2) {
+            ctx.beginPath();
+            ann.points.forEach((pt, idx) => {
+              const sp = projectTable3D(pose, pt.u, pt.v, 0.003);
+              if (idx === 0) ctx.moveTo(sp.x, sp.y);
+              else ctx.lineTo(sp.x, sp.y);
+            });
+            ctx.strokeStyle = ann.color;
+            ctx.lineWidth = 2.6;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.stroke();
+          } else if (ann.type === 'ghost') {
+            const objP = projectTable3D(pose, ann.objectPos.u, ann.objectPos.v, 0.003);
+            const tgtP = projectTable3D(pose, ann.targetPos.u, ann.targetPos.v, 0.003);
+            ctx.beginPath();
+            ctx.moveTo(objP.x, objP.y);
+            ctx.lineTo(tgtP.x, tgtP.y);
+            ctx.setLineDash([6, 5]);
+            ctx.strokeStyle = ann.color;
+            ctx.lineWidth = 2.4;
             ctx.stroke();
             ctx.setLineDash([]);
           } else if (ann.type === 'zone') {
@@ -1136,14 +1205,30 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
               ctx.stroke();
               ctx.setLineDash([]);
             }
+          } else if (ann.type === 'text') {
+            const sp = projectTable3D(pose, ann.position.u, ann.position.v, 0.015);
+            if (sp.visible) {
+              ctx.font = '700 11px system-ui, -apple-system, sans-serif';
+              const tw = ctx.measureText(ann.text).width + 14;
+              ctx.beginPath();
+              ctx.roundRect(sp.x - tw * 0.5, sp.y - 10, tw, 20, 10);
+              ctx.fillStyle = 'rgba(14, 13, 11, 0.85)';
+              ctx.fill();
+              ctx.strokeStyle = ann.color;
+              ctx.lineWidth = 1.4;
+              ctx.stroke();
+              ctx.fillStyle = ann.color;
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(ann.text, sp.x, sp.y + 0.5);
+            }
           }
         }
         ctx.restore();
       }
 
-      // 3. Per-Ball 3D Target Rings (Z = 0 felt ellipse + Z = +R sphere ring + status colour)
-      //    Not while a snapshot is being checked: those rings say where balls SHOULD go, and on
-      //    top of the balls just read from the table they look like the app arguing with it.
+      // 3. Anchored 3D Virtual Balls & Focused Homing Beacon
+      //    Not while a snapshot is being checked.
       const items = pendingSnapshotRef.current ? [] : verif?.balls ?? [];
       const ballR = pose.ballRadiusM;
       const tracePoly = (poly: ReadonlyArray<{ x: number; y: number }>) => {
@@ -1152,6 +1237,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         for (let i = 1; i < poly.length; i++) ctx.lineTo(poly[i].x, poly[i].y);
         ctx.closePath();
       };
+
       for (const item of items) {
         const { projection, status, ballType } = item;
         const meta = BALL_META[ballType];
@@ -1160,6 +1246,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         const rPx = Math.max(8, projection.radiusPx);
         const target = item.targetFelt;
         const isWrong = status === 'wrong-ball';
+        const isActiveHoming = status === 'close' && homingRef.current.activeId === item.ballId;
 
         const color =
           status === 'locked'
@@ -1168,107 +1255,100 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
             ? '#f59e0b'
             : isWrong
             ? '#f43f5e'
-            : status === 'occluded'
-            ? '#60a5fa'
             : '#38bdf8';
 
-        // Felt contact ellipse (Z = 0)
+        // Grounded felt shadow + subtle base footprint ellipse (Z = 0)
         if (projection.feltRing.length > 3) {
           ctx.save();
           tracePoly(projection.feltRing);
-          ctx.fillStyle =
-            status === 'locked'
-              ? 'rgba(16,185,129,0.26)'
+          if (status === 'locked') {
+            ctx.fillStyle = 'rgba(16,185,129,0.28)';
+            ctx.fill();
+            ctx.strokeStyle = '#10b981';
+            ctx.lineWidth = 3;
+            ctx.stroke();
+          } else {
+            // Soft contact shadow directly under the anchored 3D virtual ball
+            ctx.fillStyle = isWrong ? 'rgba(244,63,94,0.22)' : 'rgba(0,0,0,0.38)';
+            ctx.fill();
+            ctx.strokeStyle = isWrong
+              ? '#f43f5e'
               : status === 'close'
-              ? 'rgba(245,158,11,0.16)'
-              : isWrong
-              ? `rgba(244,63,94,${(0.16 + pulse * 0.16).toFixed(3)})`
-              : `rgba(56,189,248,${0.12 + pulse * 0.08})`;
-          ctx.fill();
-          if (status === 'missing' || status === 'occluded') ctx.setLineDash([6, 4]);
-          ctx.strokeStyle = color;
-          ctx.lineWidth = status === 'locked' || isWrong ? 3.5 : 2.4;
-          ctx.stroke();
+              ? 'rgba(245,158,11,0.85)'
+              : 'rgba(255,255,255,0.45)';
+            ctx.lineWidth = isWrong || isActiveHoming ? 2.4 : 1.4;
+            ctx.stroke();
+          }
           ctx.restore();
         }
 
-        // Lock shockwave: two rings ripple out across the cloth the moment a ball lands
+        // Lock shockwave: crisp emerald rings ripple out across the cloth the moment a ball locks
         const lockedAt = lockBurstRef.current.get(item.ballId);
         if (status === 'locked' && lockedAt !== undefined && timeMs - lockedAt < 1100) {
           ctx.save();
           for (const delay of [0, 220]) {
             const k = (timeMs - lockedAt - delay) / 880;
             if (k <= 0 || k >= 1) continue;
-            const wave = projectTableCircle(pose, target.u, target.v, ballR * (1.3 + 6 * k), 0.002, 40);
+            const wave = projectTableCircle(pose, target.u, target.v, ballR * (1.3 + 5 * k), 0.002, 40);
             if (wave.length < 4) continue;
             tracePoly(wave);
-            ctx.strokeStyle = `rgba(52,211,153,${(0.95 * (1 - k)).toFixed(3)})`;
-            ctx.lineWidth = 5 * (1 - k) + 1;
+            ctx.strokeStyle = `rgba(52,211,153,${(0.9 * (1 - k)).toFixed(3)})`;
+            ctx.lineWidth = 4.5 * (1 - k) + 1;
             ctx.stroke();
           }
           ctx.restore();
         }
 
-        // Sphere halo (Z = +R)
+        // Focused Homing Beacon: ONLY drawn for the single active ball being placed so the
+        // table never fills with distracting overlapping lines and pulsing circles!
         ctx.save();
         if (status === 'locked') {
           ctx.beginPath();
-          ctx.arc(sc.x, sc.y, rPx * 1.44, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(52,211,153,0.48)';
-          ctx.lineWidth = 4;
-          ctx.stroke();
-          ctx.beginPath();
-          ctx.arc(sc.x, sc.y, rPx * 1.2, 0, Math.PI * 2);
+          ctx.arc(sc.x, sc.y, rPx * 1.18, 0, Math.PI * 2);
           ctx.strokeStyle = '#10b981';
-          ctx.lineWidth = 3.2;
+          ctx.lineWidth = 3;
           ctx.stroke();
-        } else if (status === 'close' && item.detectedPx) {
-          // Homing beacon: a ring lying on the cloth, centred on the spot and passing through
-          // the ball, so it shrinks as the ball rolls in and warms from amber to green.
-          // A tether with marching chevrons runs from the ball to its spot.
+        } else if (isActiveHoming && item.detectedPx) {
           const errM = (item.errorMm ?? 0) / 1000;
           const closeness = homingCloseness(item.errorMm ?? 0);
-          const active = homingRef.current.activeId === item.ballId;
           const hue = Math.round(38 + closeness * 112);
-          const ring = projectTableCircle(pose, target.u, target.v, Math.max(ballR * 1.25, errM), 0.002, 48);
+          // Smooth shrinking cloth beacon ring around the target spot
+          const ring = projectTableCircle(
+            pose,
+            target.u,
+            target.v,
+            Math.max(ballR * 1.35, Math.min(errM, 0.55)),
+            0.002,
+            48
+          );
           if (ring.length > 3) {
             tracePoly(ring);
-            ctx.fillStyle = `hsla(${hue},92%,52%,${active ? 0.1 + pulse * 0.06 : 0.05})`;
+            ctx.fillStyle = `hsla(${hue},92%,52%,${(0.08 + pulse * 0.05).toFixed(3)})`;
             ctx.fill();
-            ctx.strokeStyle = `hsla(${hue},92%,56%,${active ? 0.95 : 0.5})`;
-            ctx.lineWidth = active ? 4.5 : 2.2;
+            ctx.strokeStyle = `hsla(${hue},92%,58%,0.92)`;
+            ctx.lineWidth = 3.2;
             ctx.stroke();
           }
-          ctx.beginPath();
-          ctx.arc(sc.x, sc.y, rPx * 1.15, 0, Math.PI * 2);
-          ctx.strokeStyle = `hsl(${hue},92%,56%)`;
-          ctx.lineWidth = 2.6;
-          ctx.stroke();
-
+          // Clean guiding tether + marching chevrons from the real ball to its anchored 3D spot
           const from = item.detectedPx;
           const tx = sc.x - from.x;
           const ty = sc.y - from.y;
           const len = Math.hypot(tx, ty);
-          if (len > rPx * 1.4) {
+          if (len > rPx * 1.5) {
             const ux = tx / len;
             const uy = ty / len;
-            // Beam: a soft wide glow under a crisp core
             ctx.lineCap = 'round';
             ctx.beginPath();
             ctx.moveTo(from.x, from.y);
             ctx.lineTo(sc.x, sc.y);
-            ctx.strokeStyle = `hsla(${hue},92%,60%,${active ? 0.28 : 0.14})`;
-            ctx.lineWidth = active ? 10 : 6;
+            ctx.strokeStyle = `hsla(${hue},92%,64%,0.85)`;
+            ctx.lineWidth = 2.4;
             ctx.stroke();
-            ctx.strokeStyle = `hsla(${hue},92%,64%,${active ? 0.95 : 0.6})`;
-            ctx.lineWidth = active ? 2.6 : 1.6;
-            ctx.stroke();
-            // Chevrons marching toward the spot
-            const spacing = 26;
-            const phase = ((timeMs * (active ? 0.09 : 0.05)) % spacing + spacing) % spacing;
-            const size = active ? 7 : 5;
-            ctx.strokeStyle = `hsla(${hue},95%,72%,${active ? 1 : 0.7})`;
-            ctx.lineWidth = active ? 2.6 : 1.8;
+            const spacing = 28;
+            const phase = ((timeMs * 0.075) % spacing + spacing) % spacing;
+            const size = 6;
+            ctx.strokeStyle = `hsla(${hue},95%,76%,0.95)`;
+            ctx.lineWidth = 2.2;
             for (let d = rPx + phase; d < len - rPx * 1.2; d += spacing) {
               const cx = from.x + ux * d;
               const cy = from.y + uy * d;
@@ -1281,110 +1361,119 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
             ctx.lineCap = 'butt';
           }
         } else if (isWrong) {
-          // Wrong ball on this spot: pulsing rose ring with a cross through it
-          const k = 1.25 + pulse * 0.18;
+          const k = 1.2 + pulse * 0.12;
           ctx.beginPath();
           ctx.arc(sc.x, sc.y, rPx * k, 0, Math.PI * 2);
           ctx.strokeStyle = '#f43f5e';
-          ctx.lineWidth = 3.4;
-          ctx.stroke();
-          const a = rPx * 0.62;
-          ctx.beginPath();
-          ctx.moveTo(sc.x - a, sc.y - a);
-          ctx.lineTo(sc.x + a, sc.y + a);
-          ctx.moveTo(sc.x + a, sc.y - a);
-          ctx.lineTo(sc.x - a, sc.y + a);
-          ctx.strokeStyle = `rgba(254,205,211,${(0.75 + pulse * 0.25).toFixed(3)})`;
           ctx.lineWidth = 3;
-          ctx.lineCap = 'round';
           ctx.stroke();
-          ctx.lineCap = 'butt';
-        } else {
-          ctx.beginPath();
-          ctx.arc(sc.x, sc.y, rPx * (1.1 + pulse * 0.12), 0, Math.PI * 2);
-          ctx.setLineDash([5, 4]);
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 2.2;
-          ctx.stroke();
-          ctx.setLineDash([]);
         }
 
-        // Ghost ball: which ball belongs on this spot, drawn small and see-through inside it
-        if (status !== 'locked' && !isWrong) {
-          const gr = rPx * 0.62;
-          ctx.globalAlpha = status === 'close' ? 0.5 : 0.62;
+        // Anchored 3D Virtual Pool Ball Sphere (Z = +R, full physical radius!)
+        // Rendered cleanly until the real physical ball locks onto its spot.
+        if (status !== 'locked') {
+          const gr = rPx * 0.96;
+          ctx.globalAlpha = isWrong ? 0.55 : isActiveHoming ? 0.72 : 0.86;
+          ctx.save();
           ctx.beginPath();
           ctx.arc(sc.x, sc.y, gr, 0, Math.PI * 2);
-          ctx.fillStyle = meta.isCue || meta.isStripe ? '#f8fafc' : meta.color;
-          ctx.fill();
+          ctx.clip();
+
+          // Base ball fill (solid colour or ivory for cue / stripe)
+          ctx.fillStyle = meta.isCue || meta.isStripe ? '#f5f2e8' : meta.color;
+          ctx.fillRect(sc.x - gr, sc.y - gr, gr * 2, gr * 2);
+
+          // Stripe colour band across equator
           if (meta.isStripe) {
-            ctx.save();
-            ctx.beginPath();
-            ctx.arc(sc.x, sc.y, gr, 0, Math.PI * 2);
-            ctx.clip();
             ctx.fillStyle = meta.color;
             ctx.fillRect(sc.x - gr, sc.y - gr * 0.5, gr * 2, gr);
-            ctx.restore();
           }
-          ctx.beginPath();
-          ctx.arc(sc.x, sc.y, gr, 0, Math.PI * 2);
-          ctx.strokeStyle = 'rgba(255,255,255,0.7)';
-          ctx.lineWidth = 1.2;
-          ctx.stroke();
-          if (!meta.isCue && gr >= 6) {
-            ctx.font = `800 ${Math.round(Math.max(8, gr * 0.95))}px system-ui, -apple-system, sans-serif`;
+
+          // 3D spherical lighting & specular highlight so the hologram reads as a real 3D ball!
+          const shadeGrad = ctx.createRadialGradient(
+            sc.x - gr * 0.34,
+            sc.y - gr * 0.34,
+            gr * 0.08,
+            sc.x,
+            sc.y,
+            gr * 1.08
+          );
+          shadeGrad.addColorStop(0, 'rgba(255,255,255,0.42)');
+          shadeGrad.addColorStop(0.45, 'rgba(255,255,255,0.03)');
+          shadeGrad.addColorStop(0.82, 'rgba(0,0,0,0.28)');
+          shadeGrad.addColorStop(1, 'rgba(0,0,0,0.52)');
+          ctx.fillStyle = shadeGrad;
+          ctx.fillRect(sc.x - gr, sc.y - gr, gr * 2, gr * 2);
+
+          // Crisp white number disc + number on numbered balls
+          if (!meta.isCue && gr >= 7) {
+            const numR = gr * 0.44;
+            ctx.beginPath();
+            ctx.arc(sc.x, sc.y, numR, 0, Math.PI * 2);
+            ctx.fillStyle = '#faf8f2';
+            ctx.fill();
+            ctx.font = `800 ${Math.round(Math.max(8, gr * 0.64))}px system-ui, -apple-system, sans-serif`;
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
-            ctx.fillStyle =
-              meta.isStripe && ballType !== '9' ? '#ffffff' : ballChipTextColor(ballType);
-            if (meta.isStripe && ballType !== '9') {
-              ctx.strokeStyle = 'rgba(0,0,0,0.6)';
-              ctx.lineWidth = 2;
-              ctx.strokeText(getBallLabel(ballType), sc.x, sc.y + 0.5);
-            }
+            ctx.fillStyle = '#111111';
             ctx.fillText(getBallLabel(ballType), sc.x, sc.y + 0.5);
           }
+          ctx.restore();
+
+          // Clean outer rim highlight
+          ctx.beginPath();
+          ctx.arc(sc.x, sc.y, gr, 0, Math.PI * 2);
+          ctx.strokeStyle = isActiveHoming
+            ? '#fbbf24'
+            : isWrong
+            ? '#f43f5e'
+            : 'rgba(255,255,255,0.68)';
+          ctx.lineWidth = isActiveHoming || isWrong ? 2 : 1.2;
+          ctx.stroke();
           ctx.globalAlpha = 1;
         }
         ctx.restore();
 
-        // Compact ball badge
-        const badgeY = sc.y - rPx * 1.4 - 12;
-        const label = meta.isCue ? 'Cue' : getBallLabel(ballType);
-        const pillText =
-          status === 'locked'
-            ? `${label} ✓`
-            : isWrong
-            ? `✕ ${item.colorWarning ?? `place ${label} here`}`
-            : item.nudgeText
-            ? item.nudgeText.startsWith(`${label} `) || item.nudgeText.startsWith(`${getBallLabel(ballType)} `)
-              ? item.nudgeText
-              : `${label} ${item.nudgeText}`
-            : label;
+        // Compact ball badge (only show pill when locked, wrong, active homing, or tiny ball)
+        const showPill = status === 'locked' || isWrong || status === 'close' || rPx < 13;
+        if (showPill) {
+          const badgeY = sc.y - rPx * 1.28 - 11;
+          const label = meta.isCue ? 'Cue' : getBallLabel(ballType);
+          const pillText =
+            status === 'locked'
+              ? `${label} ✓`
+              : isWrong
+              ? `✕ ${item.colorWarning ?? `place ${label} here`}`
+              : item.nudgeText
+              ? item.nudgeText.startsWith(`${label} `) || item.nudgeText.startsWith(`${getBallLabel(ballType)} `)
+                ? item.nudgeText
+                : `${label} ${item.nudgeText}`
+              : label;
 
-        ctx.save();
-        ctx.font = '700 11px system-ui, -apple-system, sans-serif';
-        const pw = Math.max(28, ctx.measureText(pillText).width + 16);
-        const ph = 22;
-        ctx.beginPath();
-        ctx.roundRect(sc.x - pw * 0.5, badgeY - ph * 0.5, pw, ph, 11);
-        ctx.fillStyle =
-          status === 'locked'
-            ? 'rgba(5,150,105,0.95)'
-            : status === 'close'
-            ? 'rgba(180,83,9,0.92)'
-            : isWrong
-            ? 'rgba(190,18,60,0.95)'
-            : 'rgba(15,23,42,0.88)';
-        ctx.fill();
-        ctx.strokeStyle = color;
-        ctx.lineWidth = 1.5;
-        ctx.stroke();
-        ctx.fillStyle = '#ffffff';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillText(pillText, sc.x, badgeY + 0.5);
-        ctx.restore();
+          ctx.save();
+          ctx.font = '700 11px system-ui, -apple-system, sans-serif';
+          const pw = Math.max(28, ctx.measureText(pillText).width + 14);
+          const ph = 20;
+          ctx.beginPath();
+          ctx.roundRect(sc.x - pw * 0.5, badgeY - ph * 0.5, pw, ph, 10);
+          ctx.fillStyle =
+            status === 'locked'
+              ? 'rgba(5,150,105,0.92)'
+              : status === 'close'
+              ? 'rgba(180,83,9,0.92)'
+              : isWrong
+              ? 'rgba(190,18,60,0.94)'
+              : 'rgba(15,23,42,0.82)';
+          ctx.fill();
+          ctx.strokeStyle = color;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+          ctx.fillStyle = '#ffffff';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(pillText, sc.x, badgeY + 0.5);
+          ctx.restore();
+        }
       }
 
       // 4. Balls read from a snapshot: ring + name on each one so the capture can be checked
@@ -1742,20 +1831,36 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                   setTableMapped(true);
                 } else {
                   const relabelled = alignCornerLabels(cornersRef.current, oriented.corners);
-                  const smoothed = smoothTrackingCorners(
-                    cornersRef.current,
-                    relabelled,
-                    W,
-                    H,
-                    0.34,
-                    0.22,
-                    consecutiveJumpsRef.current
-                  );
-                  if (smoothed.jumped) {
-                    consecutiveJumpsRef.current++;
+                  // Deadband stabilization: ignore tiny sub-3.5px camera jitter so anchored 3D
+                  // virtual balls sit rock-solid on the real felt instead of stuttering!
+                  let maxCornerDelta = 0;
+                  for (let i = 0; i < 4; i++) {
+                    maxCornerDelta = Math.max(
+                      maxCornerDelta,
+                      Math.hypot(
+                        relabelled[i].x - cornersRef.current[i].x,
+                        relabelled[i].y - cornersRef.current[i].y
+                      )
+                    );
+                  }
+                  if (maxCornerDelta >= 3.5) {
+                    const smoothed = smoothTrackingCorners(
+                      cornersRef.current,
+                      relabelled,
+                      W,
+                      H,
+                      0.2,
+                      0.22,
+                      consecutiveJumpsRef.current
+                    );
+                    if (smoothed.jumped) {
+                      consecutiveJumpsRef.current++;
+                    } else {
+                      consecutiveJumpsRef.current = 0;
+                      cornersRef.current = smoothed.corners;
+                    }
                   } else {
                     consecutiveJumpsRef.current = 0;
-                    cornersRef.current = smoothed.corners;
                   }
                 }
                 nextStatus = 'locked';
@@ -1797,10 +1902,70 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
 
             if (currentPose && arTargetsRef.current.length > 0) {
               const targets = arTargetsRef.current;
+              // Temporal detection stability filter: smooth physical ball positions with EMA and
+              // require 2+ consecutive frames before any detection triggers homing or alerts,
+              // eliminating 1-frame glare/shadow/hand jumping artifacts!
+              const rawDets = detectBallsInCameraFrame(imgData.data, W, H, currentPose);
+              const tracks = stableTracksRef.current;
+              const matchRadiusM = currentPose.ballRadiusM * 2.2;
+              const matchedTrack = new Set<number>();
+              for (const det of rawDets) {
+                let bestIdx = -1;
+                let bestDist = matchRadiusM;
+                for (let ti = 0; ti < tracks.length; ti++) {
+                  if (matchedTrack.has(ti)) continue;
+                  const d = Math.hypot(
+                    (det.u - tracks[ti].u) * currentPose.bedWidthM,
+                    (det.v - tracks[ti].v) * currentPose.bedHeightM
+                  );
+                  if (d < bestDist) {
+                    bestDist = d;
+                    bestIdx = ti;
+                  }
+                }
+                if (bestIdx >= 0) {
+                  matchedTrack.add(bestIdx);
+                  const tr = tracks[bestIdx];
+                  tr.u = tr.u * 0.55 + det.u * 0.45;
+                  tr.v = tr.v * 0.55 + det.v * 0.45;
+                  tr.hits = Math.min(8, tr.hits + 1);
+                  tr.missed = 0;
+                  tr.ballType = det.ballType;
+                  tr.confidence = det.confidence;
+                  tr.typeCosts = det.typeCosts;
+                } else {
+                  tracks.push({
+                    u: det.u,
+                    v: det.v,
+                    hits: 1,
+                    missed: 0,
+                    ballType: det.ballType,
+                    confidence: det.confidence,
+                    typeCosts: det.typeCosts,
+                  });
+                }
+              }
+              for (let ti = tracks.length - 1; ti >= 0; ti--) {
+                if (!matchedTrack.has(ti)) {
+                  tracks[ti].missed++;
+                  if (tracks[ti].missed > 2) tracks.splice(ti, 1);
+                }
+              }
+              const confirmedDets: ArDetectionLike[] = tracks
+                .filter((tr) => tr.hits >= 2 && tr.missed === 0)
+                .map((tr) => ({
+                  u: tr.u,
+                  v: tr.v,
+                  ballType: tr.ballType,
+                  confidence: tr.confidence,
+                  typeCosts: tr.typeCosts,
+                }));
+
               const verifyOpts = {
                 toleranceId: toleranceRef.current,
                 previousMemory: memoryRef.current,
                 requiredLockFrames: 2,
+                detections: confirmedDets,
               };
               let verif = verifyTargetsByDetection(
                 imgData.data,

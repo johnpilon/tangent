@@ -156,8 +156,22 @@ export default function DrillCoachBar({
 
           <div className="w-px h-4 bg-white/12 flex-shrink-0" />
 
-          {/* Right Inline Quick Controls: ✓ ✕ Score/Streak ↺ X */}
+          {/* Right Inline Quick Controls: AR Cast · ✓ ✕ Score/Streak ↺ X */}
           <div className="flex items-center gap-0.5 flex-shrink-0">
+            <button
+              type="button"
+              data-testid="drill-pill-ar-cast"
+              onClick={() => {
+                setExpanded(false);
+                onArSpotSetup();
+              }}
+              title="Cast this drill onto a real table in AR"
+              aria-label="Cast drill in AR"
+              className="h-7 px-2 rounded-full bg-felt-500/25 hover:bg-felt-500/40 border border-felt-400/55 text-felt-200 flex items-center gap-1 text-[10.5px] font-bold transition-colors mr-0.5"
+            >
+              <ScanEye className="w-3.5 h-3.5 flex-shrink-0" />
+              <span>AR</span>
+            </button>
             <button
               type="button"
               data-testid="drill-record-made"

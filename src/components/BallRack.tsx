@@ -55,6 +55,8 @@ interface BallRackProps {
   onRandomize?: () => void;
   /** 1-tap quick rack presets (8-Ball / 9-Ball / 10-Ball / Snooker) */
   onQuickRack?: (preset: QuickRackPreset) => void;
+  /** 1-tap clear all balls & markups from the tray bar */
+  onClearAll?: () => void;
   /** Compact close button callback for the floating rack grid */
   onClose?: () => void;
   /** True while the tray plays its exit animation just before it unmounts */
@@ -76,6 +78,7 @@ export default function BallRack({
   onRackHoverEnd,
   onRandomize,
   onQuickRack,
+  onClearAll,
   onClose,
   closing = false,
 }: BallRackProps) {
@@ -264,8 +267,8 @@ export default function BallRack({
                   />
                 </>
               )}
-              {/* Inline Tray Bar: Random Dice + 1-Tap Quick Rack Chips + Compact Close */}
-              {(onRandomize || onQuickRack || onClose) && (
+              {/* Inline Tray Bar: Prominent Random Dice + 1-Tap Quick Rack Chips + Clear + Close */}
+              {(onRandomize || onQuickRack || onClearAll || onClose) && (
                 <div className="flex items-center justify-between gap-1.5 px-2 py-1.5 border-b border-white/10 bg-zinc-900/55">
                   <div className="flex items-center gap-1 min-w-0 flex-wrap">
                     {onRandomize && (
@@ -278,13 +281,13 @@ export default function BallRack({
                           setDiceRolls((n) => n + 1);
                           onRandomize();
                         }}
-                        className="h-7 px-2 rounded-xl bg-sky-500/18 hover:bg-sky-500/28 border border-sky-400/30 text-sky-200 flex items-center gap-1 text-[10.5px] font-bold flex-shrink-0 transition-colors"
+                        className="h-8 px-2.5 rounded-xl bg-amber-400/20 hover:bg-amber-400/32 border border-amber-300/50 text-amber-100 flex items-center gap-1.5 text-[11.5px] font-bold flex-shrink-0 transition-colors"
                       >
                         <Dices
-                          className="w-3.5 h-3.5 transition-transform duration-300 ease-out"
+                          className="w-4 h-4 transition-transform duration-300 ease-out"
                           style={{ transform: `rotate(${diceRolls * 180}deg)` }}
                         />
-                        <span className="hidden sm:inline">Random</span>
+                        <span>Random</span>
                       </button>
                     )}
                     {onQuickRack &&
@@ -294,24 +297,39 @@ export default function BallRack({
                           type="button"
                           data-testid={`quick-rack-${item.id}`}
                           onClick={() => onQuickRack(item.id)}
-                          className="h-7 px-2 rounded-xl bg-zinc-900 hover:bg-emerald-500 hover:text-zinc-950 border border-white/10 text-[10.5px] font-bold text-zinc-200 whitespace-nowrap transition-colors"
+                          className="h-8 px-2 rounded-xl bg-zinc-900 hover:bg-emerald-500 hover:text-zinc-950 border border-white/10 text-[10.5px] font-bold text-zinc-200 whitespace-nowrap transition-colors"
                         >
                           {item.label}
                         </button>
                       ))}
                   </div>
 
-                  {onClose && (
-                    <button
-                      type="button"
-                      data-testid="rack-close-button"
-                      aria-label="Close ball tray"
-                      onClick={onClose}
-                      className="w-7 h-7 rounded-xl bg-white/5 hover:bg-white/12 text-zinc-400 hover:text-white flex items-center justify-center flex-shrink-0 transition-colors"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  )}
+                  <div className="flex items-center gap-1 flex-shrink-0">
+                    {onClearAll && activeBallTypes.length > 0 && (
+                      <button
+                        type="button"
+                        data-testid="rack-clear-button"
+                        aria-label="Clear table"
+                        title="Clear all balls and markups"
+                        onClick={onClearAll}
+                        className="h-8 px-2 rounded-xl bg-rose-500/18 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 flex items-center gap-1 text-[10.5px] font-bold transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Clear</span>
+                      </button>
+                    )}
+                    {onClose && (
+                      <button
+                        type="button"
+                        data-testid="rack-close-button"
+                        aria-label="Close ball tray"
+                        onClick={onClose}
+                        className="w-8 h-8 rounded-xl bg-white/5 hover:bg-white/12 text-zinc-400 hover:text-white flex items-center justify-center flex-shrink-0 transition-colors"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               )}
 

@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
-  Disc,
+  ChevronUp,
+  Dices,
   Download,
   Eye,
   EyeOff,
@@ -1176,11 +1177,18 @@ export default function App() {
   );
 
   const handleClearAll = useCallback(() => {
-    if (activeFrame.balls.length === 0 && activeFrame.annotations.length === 0) return;
+    if (
+      activeFrame.balls.length === 0 &&
+      activeFrame.annotations.length === 0 &&
+      !scanOverlayUrl
+    ) {
+      return;
+    }
     clearReplay();
     pushUndo();
     setActiveDrill(null);
     setDrillScanGrade(null);
+    setScanOverlayUrl(null);
     setTitle('Untitled Shot');
     updateActiveFrame((f) => ({
       ...f,
@@ -1189,7 +1197,16 @@ export default function App() {
       cueTip: { tipX: 0, tipY: 0, speed: 3, enabled: false },
     }));
     setSelectedAnnotationId(null);
-  }, [activeFrame.annotations.length, activeFrame.balls.length, clearReplay, pushUndo, updateActiveFrame]);
+    notify('Cleared table · tap Undo to restore');
+  }, [
+    activeFrame.annotations.length,
+    activeFrame.balls.length,
+    clearReplay,
+    notify,
+    pushUndo,
+    scanOverlayUrl,
+    updateActiveFrame,
+  ]);
 
   const handleApplyRack = useCallback(
     (rackTitle: string, balls: PlacedBall[], forceSizeId?: TableSizeId) => {
@@ -1201,6 +1218,7 @@ export default function App() {
       }
       setActiveDrill(null);
       setDrillScanGrade(null);
+      setScanOverlayUrl(null);
       setTitle(rackTitle);
       const sanitized = sanitizeAllBalls(balls, targetSize);
       setFrames([{ ...createEmptyFrame('Shot 1'), balls: sanitized }]);
@@ -1672,12 +1690,12 @@ export default function App() {
   const fullscreen = useFullscreen();
   const installPrompt = useInstallPrompt();
 
-  // Bottom dock: drop labels one at a time rather than let the wheel buttons slide off the screen
+  // Bottom dock: drop labels uniformly (never "active label only" which resized the bar on every mode tap!)
   const dockRowRef = useRef<HTMLDivElement>(null);
   const dockSqueeze = useFitLevel(
     dockRowRef,
-    3,
-    `${toolMode}|${isDrawToolActive}|${shotInline}|${hudHidden}|${String(activeFrame.balls.length).length}`
+    2,
+    `${shortLandscape}|${hudHidden}|${String(activeFrame.balls.length).length}`
   );
 
   // Android Back: step out of whatever is open instead of leaving the app.
@@ -1863,6 +1881,49 @@ export default function App() {
       pathMode: PATH_MODE_ORDER[(PATH_MODE_ORDER.indexOf(p.pathMode) + 1) % PATH_MODE_ORDER.length],
     }));
 
+  // Sync shot power both ways: changing the speed slider extends/retracts the transparent aim reticle
+  // along the current aim direction (clamped cleanly inside the cushions)
+  const handleSpeedSliderChange = useCallback(
+    (speed: CueSpeed, speedFine: number) => {
+      updateActiveFrame((f) => ({
+        ...f,
+        cueTip: { ...f.cueTip, speed, speedFine, enabled: true },
+      }));
+      const cue = framesRef.current[activeIdxRef.current]?.balls.find((b) => b.ballType === 'cue');
+      if (!cue) return;
+      setAimTargetFelt((prev) => {
+        if (!prev) return prev;
+        const du = prev.u - cue.u;
+        const dv = prev.v - cue.v;
+        const len = Math.hypot(du, dv * 0.5);
+        if (len < 1e-4) return prev;
+        const ux = du / len;
+        const uy = dv / len;
+        // Map power 1.0..5.0 -> reticle distance 0.12..0.62 of felt width
+        const want = 0.12 + ((Math.max(1, Math.min(5, speedFine)) - 1) / 4) * 0.5;
+        let k = want;
+        if (ux > 1e-6) k = Math.min(k, (1.0 - cue.u) / ux);
+        else if (ux < -1e-6) k = Math.min(k, (0.0 - cue.u) / ux);
+        if (uy > 1e-6) k = Math.min(k, (1.0 - cue.v) / uy);
+        else if (uy < -1e-6) k = Math.min(k, (0.0 - cue.v) / uy);
+        k = Math.max(0.05, k);
+        return { u: cue.u + ux * k, v: cue.v + uy * k };
+      });
+    },
+    [updateActiveFrame]
+  );
+
+  // When the user drags the transparent aim reticle itself, sync shot power without moving the reticle
+  const handleReticlePowerChange = useCallback(
+    (speed: CueSpeed, speedFine: number) => {
+      updateActiveFrame((f) => ({
+        ...f,
+        cueTip: { ...f.cueTip, speed, speedFine, enabled: true },
+      }));
+    },
+    [updateActiveFrame]
+  );
+
   const renderShotLab = (inline: boolean) => (
     <ShotLabBar
       inline={inline}
@@ -1880,12 +1941,7 @@ export default function App() {
       currentTime={replayTime}
       isPlaying={isReplayPlaying}
       playbackRate={playbackRate}
-      onChangeSpeed={(speed: CueSpeed, speedFine: number) =>
-        updateActiveFrame((f) => ({
-          ...f,
-          cueTip: { ...f.cueTip, speed, speedFine, enabled: true },
-        }))
-      }
+      onChangeSpeed={handleSpeedSliderChange}
       onCycleClothSpeed={handleCycleClothSpeed}
       onChangeShotMode={handleChangeShotMode}
       onPlaceCueBall={handlePlaceCueBall}
@@ -1984,6 +2040,7 @@ export default function App() {
           scanOverlayAnimated={scanOverlayAnimated}
           drillScanGrade={drillScanGrade}
           onAimChange={setAimTargetFelt}
+          onAimPowerChange={handleReticlePowerChange}
           onSelectAnnotation={setSelectedAnnotationId}
           onBallDragStart={handleBallDragStart}
           onBallMove={handleBallMove}
@@ -2008,7 +2065,7 @@ export default function App() {
           onInteractingChange={setIsTableInteracting}
         />
 
-        {/* Interactive Empty-Table Onboarding Starter Chips */}
+        {/* Intuitive Empty-Table Start Screen (replaces stranded blank Move mode!) */}
         {activeFrame.balls.length === 0 &&
           activeFrame.annotations.length === 0 &&
           !activeDrill &&
@@ -2017,22 +2074,29 @@ export default function App() {
           !onboardingDismissed && (
             <div
               data-onboarding-card
-              className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-max max-w-[92%] flex flex-col items-center gap-2.5"
+              className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-[min(340px,92%)] flex flex-col items-center gap-2.5"
             >
-              <div className="pointer-events-auto relative px-4 py-2.5 rounded-2xl bg-zinc-950/78 border border-white/12 backdrop-blur-md text-center shadow-xl">
+              <div className="pointer-events-auto relative w-full px-3.5 py-3.5 rounded-2xl bg-zinc-950/86 border border-white/15 backdrop-blur-xl text-center shadow-2xl space-y-2.5">
                 <button
                   type="button"
                   data-testid="onboard-dismiss"
                   aria-label="Dismiss starter tips"
                   onClick={() => setOnboardingDismissed(true)}
-                  className="absolute top-1.5 right-1.5 w-6 h-6 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center transition-colors"
+                  className="absolute top-2 right-2 w-7 h-7 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center transition-colors"
                 >
-                  <X className="w-3.5 h-3.5" />
+                  <X className="w-4 h-4" />
                 </button>
-                <div className="text-xs sm:text-sm font-semibold text-zinc-100 px-5">
-                  Start on the table
+                <div className="px-6">
+                  <div className="font-display text-[22px] leading-none font-semibold text-emerald-100">
+                    Start on the table
+                  </div>
+                  <p className="text-[11.5px] text-zinc-400 mt-1">
+                    Rack balls, deal a random spread, practice a drill, or scan a real table
+                  </p>
                 </div>
-                <div className="mt-2 flex items-center justify-center gap-1.5 flex-wrap">
+
+                {/* Primary 2-col Action Grid */}
+                <div className="grid grid-cols-2 gap-1.5 text-left">
                   <button
                     type="button"
                     data-testid="onboard-8ball"
@@ -2040,10 +2104,39 @@ export default function App() {
                       setOnboardingDismissed(true);
                       handleQuickRack('8-ball');
                     }}
-                    className="h-8 px-3 rounded-full bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-zinc-950 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all"
+                    className="h-11 px-3 rounded-xl bg-emerald-300 hover:bg-emerald-200 active:scale-[0.98] text-zinc-950 text-xs font-bold flex items-center gap-2 shadow-md transition-all"
                   >
-                    <LayoutGrid className="w-3.5 h-3.5" />
-                    <span>8-Ball Rack</span>
+                    <LayoutGrid className="w-4 h-4 flex-shrink-0" />
+                    <span className="truncate">8-Ball Rack</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="onboard-random"
+                    onClick={() => {
+                      setOnboardingDismissed(true);
+                      handleRandomLayout();
+                    }}
+                    className="h-11 px-3 rounded-xl bg-amber-400/22 hover:bg-amber-400/32 active:scale-[0.98] border border-amber-300/55 text-amber-100 text-xs font-bold flex items-center gap-2 shadow-md transition-all"
+                  >
+                    <Dices className="w-5 h-5 text-amber-300 flex-shrink-0" />
+                    <span className="truncate">Random Spread</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="onboard-balls"
+                    onClick={() => {
+                      setOnboardingDismissed(true);
+                      setRackOpen(true);
+                    }}
+                    className="h-10 px-3 rounded-xl bg-zinc-900/90 hover:bg-zinc-800 active:scale-[0.98] border border-white/12 text-zinc-100 text-xs font-semibold flex items-center gap-2 transition-all"
+                  >
+                    <span className="flex items-center -space-x-1 flex-shrink-0">
+                      <span className="w-3 h-3 rounded-full bg-[#faf7ef] border border-zinc-400/60 inline-block" />
+                      <span className="w-3 h-3 rounded-full bg-zinc-900 border border-white/40 text-[7px] font-extrabold text-white flex items-center justify-center">
+                        8
+                      </span>
+                    </span>
+                    <span className="truncate">Place Balls</span>
                   </button>
                   <button
                     type="button"
@@ -2052,10 +2145,10 @@ export default function App() {
                       setOnboardingDismissed(true);
                       openDrawer('drills');
                     }}
-                    className="h-8 px-3 rounded-full bg-sky-500/20 hover:bg-sky-500/32 active:scale-95 border border-sky-400/45 text-sky-100 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all"
+                    className="h-10 px-3 rounded-xl bg-sky-500/18 hover:bg-sky-500/28 active:scale-[0.98] border border-sky-400/45 text-sky-100 text-xs font-semibold flex items-center gap-2 transition-all"
                   >
-                    <Target className="w-3.5 h-3.5 text-sky-300" />
-                    <span>Try a Drill</span>
+                    <Target className="w-4 h-4 text-sky-300 flex-shrink-0" />
+                    <span className="truncate">Try a Drill</span>
                   </button>
                   <button
                     type="button"
@@ -2064,10 +2157,10 @@ export default function App() {
                       setOnboardingDismissed(true);
                       handleLaunchAr('simulate');
                     }}
-                    className="h-8 px-3 rounded-full bg-fuchsia-500/20 hover:bg-fuchsia-500/32 active:scale-95 border border-fuchsia-400/45 text-fuchsia-100 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all"
+                    className="h-10 px-3 rounded-xl bg-felt-500/20 hover:bg-felt-500/32 active:scale-[0.98] border border-felt-400/50 text-felt-100 text-xs font-semibold flex items-center gap-2 transition-all"
                   >
-                    <ScanLine className="w-3.5 h-3.5 text-fuchsia-300" />
-                    <span>Map Table</span>
+                    <ScanLine className="w-4 h-4 text-felt-300 flex-shrink-0" />
+                    <span className="truncate">AR Map Table</span>
                   </button>
                   <button
                     type="button"
@@ -2077,12 +2170,25 @@ export default function App() {
                       setScannerDrillMode(false);
                       setScannerOpen(true);
                     }}
-                    className="h-8 px-3 rounded-full bg-amber-500/20 hover:bg-amber-500/32 active:scale-95 border border-amber-400/45 text-amber-100 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all"
+                    className="h-10 px-3 rounded-xl bg-zinc-900/90 hover:bg-zinc-800 active:scale-[0.98] border border-white/12 text-zinc-100 text-xs font-semibold flex items-center gap-2 transition-all"
                   >
-                    <ImageIcon className="w-3.5 h-3.5 text-amber-300" />
-                    <span>Import Photo</span>
+                    <ImageIcon className="w-4 h-4 text-amber-300 flex-shrink-0" />
+                    <span className="truncate">Import Photo</span>
                   </button>
                 </div>
+
+                <button
+                  type="button"
+                  data-testid="onboard-draw"
+                  onClick={() => {
+                    setOnboardingDismissed(true);
+                    handleSelectTool('object-line', '#fbbf24', 'solid');
+                  }}
+                  className="w-full h-9 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white text-[11.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
+                >
+                  <Pencil className="w-3.5 h-3.5 text-sky-300" />
+                  <span>Or jump straight into Drawing Mode</span>
+                </button>
               </div>
               {installPrompt.canInstall && (
                 <button
@@ -2165,13 +2271,13 @@ export default function App() {
               <button
                 type="button"
                 data-testid="ar-spot-button"
-                onClick={() => handleLaunchAr('spot')}
-                title="Live 3D AR Ball Spotter (Virtual → Real Table)"
-                aria-label="AR Ball Spotter"
-                className="hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium text-emerald-300 hover:text-white hover:bg-emerald-500/20 transition-colors"
+                onClick={() => handleLaunchAr(activeDrill ? 'drill' : 'spot')}
+                title="Cast this table onto a real pool table in AR"
+                aria-label="Cast to AR"
+                className="hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium text-felt-300 hover:text-white hover:bg-felt-500/20 transition-colors"
               >
                 <ScanEye className="w-3.5 h-3.5" />
-                <span>AR</span>
+                <span>{hasTableContent ? 'Cast AR' : 'AR'}</span>
               </button>
 
               <button
@@ -2187,21 +2293,6 @@ export default function App() {
               >
                 <Target className="w-3.5 h-3.5" />
                 <span>Drills</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={toggleSpinPad}
-                title="Cue Ball Contact / English & Speed"
-                aria-label="Cue ball spin"
-                className={`hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium transition-colors ${
-                  spinPadOpen || activeFrame.cueTip.enabled
-                    ? 'bg-sky-500/20 text-sky-200'
-                    : 'text-zinc-300 hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Disc className="w-3.5 h-3.5" />
-                <span>Spin</span>
               </button>
 
               <button
@@ -2241,10 +2332,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={handleClearAll}
-                disabled={activeFrame.balls.length === 0 && activeFrame.annotations.length === 0}
+                disabled={activeFrame.balls.length === 0 && activeFrame.annotations.length === 0 && !scanOverlayUrl}
                 title="Clear table & markups"
                 aria-label="Clear table"
-                className="hidden lg:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-rose-300 hover:bg-rose-500/15 disabled:opacity-30 disabled:pointer-events-none"
+                className="hidden md:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-rose-300 hover:bg-rose-500/15 disabled:opacity-30 disabled:pointer-events-none"
               >
                 <Trash2 className="w-4 h-4" />
               </button>
@@ -2398,19 +2489,19 @@ export default function App() {
         </div>
       )}
 
-      {/* Real ↔ Virtual Photo Crossfade Peek Pill (auto-collapses into tiny Photo chip 2.4s after fade!) */}
+      {/* Optional Scanned Photo Backdrop Compare Pill (clearly dismissible; never locks you out of normal Move/Draw/Shoot!) */}
       {scanOverlayUrl && !hudHidden && (
         scanSliderExpanded ? (
           <div
             data-popover="scan"
-            className="fixed top-[max(0.5rem,env(safe-area-inset-top))] md:top-12 left-2.5 sm:left-4 z-30 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-950/88 border border-sky-400/40 backdrop-blur-xl shadow-lg"
+            className="fixed top-[max(0.5rem,env(safe-area-inset-top))] md:top-12 left-2.5 sm:left-4 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-zinc-950/92 border border-sky-400/45 backdrop-blur-xl shadow-xl"
           >
-            <span className="text-[11px] font-semibold text-sky-200 whitespace-nowrap">
-              Real ↔ Virtual
+            <span className="text-[10.5px] font-semibold text-zinc-400 whitespace-nowrap">
+              Virtual
             </span>
             <input
               type="range"
-              aria-label="Blend scanned real photo with virtual table"
+              aria-label="Blend scanned real photo backdrop with virtual table"
               min={0}
               max={1}
               step={0.02}
@@ -2425,19 +2516,36 @@ export default function App() {
               }}
               className="w-20 sm:w-24 accent-sky-400 cursor-pointer"
             />
+            <span className="text-[10.5px] font-semibold text-sky-200 whitespace-nowrap">
+              Photo
+            </span>
             <button
               type="button"
               onClick={() => setScanSliderExpanded(false)}
-              title="Collapse photo slider"
-              aria-label="Collapse photo slider"
-              className="w-5 h-5 rounded-md hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center"
+              title="Minimize photo compare bar"
+              aria-label="Minimize photo compare bar"
+              className="w-6 h-6 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center"
             >
-              <X className="w-3.5 h-3.5" />
+              <ChevronUp className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              data-testid="remove-photo-backdrop"
+              onClick={() => {
+                setScanOverlayUrl(null);
+                setScanOverlayOpacity(0);
+              }}
+              title="Remove photo backdrop and return to clean virtual cloth"
+              aria-label="Remove photo backdrop"
+              className="h-6 px-2 rounded-lg bg-rose-500/20 hover:bg-rose-500/35 border border-rose-400/40 text-rose-200 text-[10.5px] font-semibold flex items-center gap-1 whitespace-nowrap"
+            >
+              <X className="w-3 h-3" />
+              <span>Remove</span>
             </button>
           </div>
         ) : (
           <div
-            className={`fixed top-[max(0.5rem,env(safe-area-inset-top))] md:top-12 left-2.5 sm:left-4 z-30 flex items-center gap-1 p-1 rounded-full bg-zinc-950/85 border border-sky-400/35 backdrop-blur-xl shadow-lg transition-opacity duration-150 ${
+            className={`fixed top-[max(0.5rem,env(safe-area-inset-top))] md:top-12 left-2.5 sm:left-4 z-30 flex items-center gap-1 p-1 rounded-full bg-zinc-950/88 border border-sky-400/40 backdrop-blur-xl shadow-lg transition-opacity duration-150 ${
               hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
             }`}
           >
@@ -2445,20 +2553,24 @@ export default function App() {
               type="button"
               data-testid="photo-crossfade-chip"
               onClick={() => setScanSliderExpanded(true)}
-              title="Show Real ↔ Virtual photo crossfade slider"
-              className="h-6 px-2 rounded-full hover:bg-sky-500/20 text-[11px] font-semibold text-sky-200 flex items-center gap-1"
+              title="Compare scanned photo backdrop with virtual table"
+              className="h-7 px-2.5 rounded-full hover:bg-sky-500/20 text-[11px] font-semibold text-sky-200 flex items-center gap-1.5"
             >
-              <ImageIcon className="w-3 h-3 text-sky-300" />
-              <span>Photo</span>
+              <ImageIcon className="w-3.5 h-3.5 text-sky-300" />
+              <span>Compare Photo</span>
             </button>
             <button
               type="button"
-              onClick={() => setScanOverlayUrl(null)}
+              data-testid="remove-photo-backdrop"
+              onClick={() => {
+                setScanOverlayUrl(null);
+                setScanOverlayOpacity(0);
+              }}
               title="Remove scanned photo backdrop"
-              aria-label="Hide scanned photo backdrop"
-              className="w-5 h-5 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center"
+              aria-label="Remove scanned photo backdrop"
+              className="w-7 h-7 rounded-full hover:bg-rose-500/25 text-zinc-300 hover:text-rose-200 flex items-center justify-center"
             >
-              <X className="w-3 h-3" />
+              <X className="w-3.5 h-3.5" />
             </button>
           </div>
         )
@@ -2738,6 +2850,7 @@ export default function App() {
                 onRackHoverEnd={handleRackHoverEnd}
                 onRandomize={handleRandomLayout}
                 onQuickRack={handleQuickRack}
+                onClearAll={handleClearAll}
                 onClose={() => setRackOpen(false)}
               />
             </div>
@@ -2756,7 +2869,7 @@ export default function App() {
             </div>
           )}
 
-          {/* Phone utility strip: Save · Hide | previous / next shot | Undo · Redo.
+          {/* Phone utility strip: Save · Cast AR · Clear · Hide | previous / next shot | Undo · Redo.
               It lies over the table's end rail (never the cloth), so it costs the table no height.
               Fades with the rest of the HUD but keeps its space. */}
           {!isDraggingTableBall && !shotInline && !(shotStacked && replaySim !== null && shotPanelCollapsed) && (
@@ -2764,7 +2877,7 @@ export default function App() {
               data-popover="rack shot shots"
               data-testid="utility-strip"
               aria-hidden={undoRowHidden}
-              className={`md:hidden max-w-full px-2 flex items-center justify-center gap-1.5 transition-opacity duration-150 ${
+              className={`md:hidden max-w-full px-1.5 flex items-center justify-center gap-1 transition-opacity duration-150 ${
                 undoRowHidden ? 'opacity-0 pointer-events-none' : 'opacity-100 pointer-events-auto'
               }`}
             >
@@ -2776,9 +2889,9 @@ export default function App() {
                   tabIndex={undoRowHidden ? -1 : undefined}
                   title={hasTableContent ? 'Save, load and share' : 'Saved layouts'}
                   aria-label={hasTableContent ? 'Save this layout' : 'Saved layouts'}
-                  className="relative w-10 flex items-center justify-center text-zinc-100 active:bg-zinc-800"
+                  className="relative w-9 flex items-center justify-center text-zinc-100 active:bg-zinc-800"
                 >
-                  <Save className="w-[19px] h-[19px]" />
+                  <Save className="w-[18px] h-[18px]" />
                   {hasTableContent && (
                     <span
                       aria-hidden="true"
@@ -2786,6 +2899,32 @@ export default function App() {
                     />
                   )}
                 </button>
+                {hasTableContent && (
+                  <button
+                    type="button"
+                    data-testid="strip-ar-cast-button"
+                    onClick={() => handleLaunchAr(activeDrill ? 'drill' : 'spot')}
+                    tabIndex={undoRowHidden ? -1 : undefined}
+                    title="Cast this layout onto a real table in AR"
+                    aria-label="Cast layout to AR"
+                    className="w-9 border-l border-zinc-700 flex items-center justify-center text-felt-300 active:bg-zinc-800"
+                  >
+                    <ScanEye className="w-[18px] h-[18px]" />
+                  </button>
+                )}
+                {hasTableContent && (
+                  <button
+                    type="button"
+                    data-testid="strip-clear-button"
+                    onClick={handleClearAll}
+                    tabIndex={undoRowHidden ? -1 : undefined}
+                    title="Clear table & markups"
+                    aria-label="Clear table"
+                    className="w-9 border-l border-zinc-700 flex items-center justify-center text-rose-300 active:bg-zinc-800"
+                  >
+                    <Trash2 className="w-[17px] h-[17px]" />
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="strip-hide-button"
@@ -2799,7 +2938,7 @@ export default function App() {
                   aria-label="Hide the controls"
                   className="w-9 border-l border-zinc-700 flex items-center justify-center text-zinc-300 active:bg-zinc-800"
                 >
-                  <EyeOff className="w-[18px] h-[18px]" />
+                  <EyeOff className="w-[17px] h-[17px]" />
                 </button>
               </div>
 
@@ -2825,9 +2964,9 @@ export default function App() {
                   tabIndex={undoRowHidden ? -1 : undefined}
                   title="Undo"
                   aria-label="Undo"
-                  className="w-11 flex items-center justify-center text-zinc-100 active:bg-zinc-800 disabled:text-zinc-600"
+                  className="w-10 flex items-center justify-center text-zinc-100 active:bg-zinc-800 disabled:text-zinc-600"
                 >
-                  <Undo2 className="w-5 h-5 stroke-[2.3]" />
+                  <Undo2 className="w-[19px] h-[19px] stroke-[2.3]" />
                 </button>
                 <button
                   type="button"
@@ -2837,9 +2976,9 @@ export default function App() {
                   tabIndex={undoRowHidden ? -1 : undefined}
                   title="Redo"
                   aria-label="Redo"
-                  className="w-11 border-l border-zinc-700 flex items-center justify-center text-zinc-100 active:bg-zinc-800 disabled:text-zinc-600"
+                  className="w-10 border-l border-zinc-700 flex items-center justify-center text-zinc-100 active:bg-zinc-800 disabled:text-zinc-600"
                 >
-                  <Redo2 className="w-5 h-5 stroke-[2.3]" />
+                  <Redo2 className="w-[19px] h-[19px] stroke-[2.3]" />
                 </button>
               </div>
             </div>
@@ -2851,7 +2990,7 @@ export default function App() {
             data-testid="thumb-dock"
             data-popover="rack shot"
             className={`w-full flex items-center justify-between gap-1.5 sm:gap-2 ${
-              shotInline
+              shortLandscape
                 ? 'pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))]'
                 : 'max-w-xl px-2 sm:px-4'
             }`}
@@ -2948,22 +3087,16 @@ export default function App() {
                   handleSelectTool('move');
                   setToolDiscOpen(false);
                 }}
-                className={`h-9 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
+                className={`h-9 rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors ${
+                  shortLandscape || dockSqueeze >= 2 ? 'w-9 px-0' : 'w-[66px] sm:w-[74px] px-1.5'
+                } ${
                   toolMode === 'move'
                     ? 'bg-emerald-500 text-zinc-950 shadow-sm'
                     : 'text-zinc-300 hover:text-white hover:bg-white/10'
                 }`}
               >
                 <MousePointer2 className="w-3.5 h-3.5 flex-shrink-0" />
-                <span
-                  className={
-                    shotInline || dockSqueeze >= 3 || (dockSqueeze >= 2 && toolMode !== 'move')
-                      ? 'hidden'
-                      : ''
-                  }
-                >
-                  Move
-                </span>
+                <span className={shortLandscape || dockSqueeze >= 2 ? 'hidden' : ''}>Move</span>
               </button>
 
               <button
@@ -2978,22 +3111,16 @@ export default function App() {
                   setToolDiscOpen(false);
                   setRackOpen(false);
                 }}
-                className={`h-9 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
+                className={`h-9 rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors ${
+                  shortLandscape || dockSqueeze >= 2 ? 'w-9 px-0' : 'w-[66px] sm:w-[74px] px-1.5'
+                } ${
                   toolMode === 'shoot'
                     ? 'bg-amber-400 text-zinc-950 shadow-sm'
                     : 'text-zinc-300 hover:text-amber-200 hover:bg-white/10'
                 }`}
               >
                 <CueIcon className="w-3.5 h-3.5 flex-shrink-0" />
-                <span
-                  className={
-                    shotInline || dockSqueeze >= 3 || (dockSqueeze >= 2 && toolMode !== 'shoot')
-                      ? 'hidden'
-                      : ''
-                  }
-                >
-                  Shoot
-                </span>
+                <span className={shortLandscape || dockSqueeze >= 2 ? 'hidden' : ''}>Shoot</span>
               </button>
 
               <button
@@ -3015,24 +3142,16 @@ export default function App() {
                     });
                   }
                 }}
-                className={`h-9 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
+                className={`h-9 rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors ${
+                  shortLandscape || dockSqueeze >= 2 ? 'w-9 px-0' : 'w-[66px] sm:w-[74px] px-1.5'
+                } ${
                   isDrawToolActive || toolDiscOpen
                     ? 'bg-sky-500 text-zinc-950 shadow-sm'
                     : 'text-zinc-300 hover:text-sky-200 hover:bg-white/10'
                 }`}
               >
                 <Pencil className="w-3.5 h-3.5 flex-shrink-0" />
-                <span
-                  className={
-                    shotInline ||
-                    dockSqueeze >= 3 ||
-                    (dockSqueeze >= 2 && !(isDrawToolActive || toolDiscOpen))
-                      ? 'hidden'
-                      : ''
-                  }
-                >
-                  Draw
-                </span>
+                <span className={shortLandscape || dockSqueeze >= 2 ? 'hidden' : ''}>Draw</span>
               </button>
             </div>
 
@@ -3064,17 +3183,15 @@ export default function App() {
                 hidden={hudAutoFaded}
                 compact={shortLandscape}
                 activeDrill={Boolean(activeDrill)}
-                spinEnabled={activeFrame.cueTip.enabled || spinPadOpen}
                 showDiamondGrid={prefs.showDiamondGrid}
                 isPortrait={isPortrait}
-                canClear={activeFrame.balls.length > 0 || activeFrame.annotations.length > 0}
+                canClear={activeFrame.balls.length > 0 || activeFrame.annotations.length > 0 || Boolean(scanOverlayUrl)}
                 onLaunchAr={handleLaunchAr}
                 onOpenPhotoScanner={() => {
                   setScannerDrillMode(false);
                   setScannerOpen(true);
                 }}
                 onOpenDrills={() => openDrawer('drills')}
-                onToggleSpin={toggleSpinPad}
                 onOpenTableStyle={() => openDrawer('table')}
                 onOpenSaveShare={() => openDrawer('saved')}
                 onAddShotFrame={handleAddNextFrame}

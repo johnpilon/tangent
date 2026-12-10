@@ -14,6 +14,7 @@ import type {
   Annotation,
   BallStyleId,
   ClothColorId,
+  CueSpeed,
   CueTipState,
   FeltPoint,
   PlacedBall,
@@ -97,6 +98,8 @@ interface TableCanvasProps {
   scanOverlayAnimated?: boolean;
   drillScanGrade?: DrillScanGrade | null;
   onAimChange: (felt: FeltPoint) => void;
+  /** Sync shot power when dragging the transparent aim reticle closer/farther from the cue ball */
+  onAimPowerChange?: (speed: CueSpeed, speedFine: number) => void;
   onSelectAnnotation: (id: string | null) => void;
   onBallDragStart: () => void;
   onBallMove: (ballId: string, felt: FeltPoint) => void;
@@ -119,16 +122,10 @@ interface BallDragState {
   lastPx: TablePoint;
   /** Lifted by a long press in a draw / shoot mode: the stage (not the ball) follows the finger */
   viaStage?: boolean;
-  /** Touch drags carry the ball above the fingertip so it is never hidden under the thumb */
   isTouch?: boolean;
   startClient?: { x: number; y: number };
   maxTravel?: number;
 }
-
-/** How far above the fingertip (CSS px) a touch-dragged ball rides once it is under way */
-const TOUCH_CARRY_PX = 46;
-/** Finger travel over which the ball eases up from under the thumb */
-const TOUCH_CARRY_RAMP_PX = 30;
 
 /** Press-and-hold on a ball or markup item, waiting to see if it becomes a "lift and drag" */
 interface HoldState {
@@ -171,15 +168,34 @@ const HOLD_MS_SHOOT = 560;
 /** Finger travel (CSS px) that turns a press into a drag instead of a hold */
 const HOLD_SLOP_CSS = 9;
 
-/** Clamp aim target near the playable cloth (allowing pocket centers just past the cushion nose) */
-/** Finger speeds (CSS px per ms) between which cue steering goes from geared-down to 1:1 */
-const STEER_FINE_SPEED = 0.07;
-const STEER_FAST_SPEED = 0.55;
-/** Share of the finger's swing the stick follows while creeping */
-const STEER_FINE_GAIN = 0.22;
+/**
+ * FPS-style dynamic DPI curve for cue-butt steering (finger speed in CSS px/ms):
+ * - <= STEER_FINE_SPEED: low-DPI sniper mode (STEER_FINE_GAIN) for sub-degree aiming
+ * - STEER_FINE_SPEED .. STEER_NATURAL_SPEED: smooth ramp up to 1:1 tracking
+ * - STEER_NATURAL_SPEED .. STEER_FLICK_SPEED: accelerates up to STEER_FLICK_GAIN for fast swings
+ */
+const STEER_FINE_SPEED = 0.06;
+const STEER_NATURAL_SPEED = 0.30;
+const STEER_FLICK_SPEED = 0.95;
+const STEER_FINE_GAIN = 0.18;
+const STEER_FLICK_GAIN = 1.65;
 /** A finger that moved no further than this in its last moments was resting, not aiming */
 const LIFT_SETTLE_MS = 110;
 const LIFT_WOBBLE_PX = 10;
+
+/** Map aim-reticle distance from cue ball (fraction of felt width) -> shot power [1.0 .. 5.0] */
+const RETICLE_POWER_MIN_DIST = 0.12;
+const RETICLE_POWER_MAX_DIST = 0.62;
+
+function reticleDistToPower(distFrac: number): { speed: CueSpeed; speedFine: number } {
+  const t = Math.max(
+    0,
+    Math.min(1, (distFrac - RETICLE_POWER_MIN_DIST) / (RETICLE_POWER_MAX_DIST - RETICLE_POWER_MIN_DIST))
+  );
+  const speedFine = Number((1 + t * 4).toFixed(2));
+  const speed = Math.max(1, Math.min(5, Math.round(speedFine))) as CueSpeed;
+  return { speed, speedFine };
+}
 
 function clampAimFelt(pt: FeltPoint): FeltPoint {
   return {
@@ -285,6 +301,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     scanOverlayAnimated = false,
     drillScanGrade,
     onAimChange,
+    onAimPowerChange,
     onSelectAnnotation,
     onBallDragStart,
     onBallMove,
@@ -356,7 +373,11 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     lastFingerAngle: number;
     lastClient: { x: number; y: number };
     lastT: number;
+    smoothSpeed: number;
   } | null>(null);
+  /** True when the user specifically grabbed the transparent aim reticle to adjust aim + power */
+  const aimReticleDragRef = useRef<number | null>(null);
+  const [draggingReticle, setDraggingReticle] = useState(false);
   /** Recent aim samples of the drag in progress, for undoing the wobble of a lifting thumb */
   const aimTrailRef = useRef<Array<{ t: number; x: number; y: number; aim: FeltPoint }>>([]);
   const nodeDragRef = useRef<NodeDragState | null>(null);
@@ -557,26 +578,14 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const applyBallDragMove = useCallback(
     (drag: BallDragState, clientX: number, clientY: number) => {
       onBallDragMoveClient(clientX, clientY);
-      // Under a thumb the ball cannot be seen, so a touch drag carries it just above the
-      // fingertip: what you see is exactly where it lands. The carry eases in as the drag
-      // starts and eases back out toward the near end of the table, so the ball can still be
-      // set against that cushion (and dropped on the "remove" tray below it).
-      let carry = 0;
-      if (drag.isTouch && drag.startClient) {
-        drag.maxTravel = Math.max(
-          drag.maxTravel ?? 0,
-          Math.hypot(clientX - drag.startClient.x, clientY - drag.startClient.y)
-        );
-        const ramp = Math.min(1, drag.maxTravel / TOUCH_CARRY_RAMP_PX);
-        const feltBox = feltBoxRef.current?.getBoundingClientRect();
-        const room = feltBox ? (feltBox.bottom - clientY) / (TOUCH_CARRY_PX * 2) : 1;
-        carry = TOUCH_CARRY_PX * ramp * Math.max(0, Math.min(1, room));
-      }
+      // Track 1:1 with the finger with zero artificial upward shift (so dragging downward
+      // NEVER jumps upward first!). The 2.5x magnifier loupe floats cleanly above the fingertip
+      // showing the exact landing spot underneath, paired with an outer halo around the ball.
       const stageRect = stageRef.current?.getBoundingClientRect();
       if (stageRect) {
-        setDragStagePos({ x: clientX - stageRect.left, y: clientY - carry - stageRect.top });
+        setDragStagePos({ x: clientX - stageRect.left, y: clientY - stageRect.top });
       }
-      const pointerPx = clientToTablePx(clientX, clientY - carry);
+      const pointerPx = clientToTablePx(clientX, clientY);
       const desiredPx: TablePoint = {
         x: pointerPx.x + drag.grabOffsetPx.x,
         y: pointerPx.y + drag.grabOffsetPx.y,
@@ -958,14 +967,18 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         } catch {
           // ignore
         }
-        // Touching the stick itself grabs it; anywhere else on the cloth means "aim here"
+        // Touching the stick itself grabs it; touching the aim reticle adjusts aim + power;
+        // anywhere else on the cloth means "aim here" without changing shot power.
         aimSteerRef.current = null;
+        aimReticleDragRef.current = null;
+        setDraggingReticle(false);
         const grab = cueGrabInfoRef.current;
         const stage = tableRef.current?.getBoundingClientRect();
         if (grab && stage && stage.width > 0) {
           const cssPerTablePx =
             (isPortrait ? stage.height : stage.width) / TABLE_ARTWORK.width;
           const reach = 26 / Math.max(0.05, cssPerTablePx); // a thumb's width either side
+          const reticleReach = 34 / Math.max(0.05, cssPerTablePx);
           const aimDx = grab.tPx.x - grab.cPx.x;
           const aimDy = grab.tPx.y - grab.cPx.y;
           const aimLen = Math.hypot(aimDx, aimDy);
@@ -979,6 +992,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           const buttEnd = Math.hypot(grab.tip.x - grab.cPx.x, grab.tip.y - grab.cPx.y) + grab.stickLen;
           const onStick =
             offLine <= reach && behind >= grab.ballRadiusPx * 1.6 && behind <= buttEnd + reach;
+          const onReticle =
+            Math.hypot(rawPx.x - grab.tPx.x, rawPx.y - grab.tPx.y) <= reticleReach;
           // A ball lying under the stick is still a ball to aim at
           const onABall = ballsRef.current.some((b) => {
             if (b.ballType === 'cue') return false;
@@ -996,9 +1011,18 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               lastFingerAngle: Math.atan2(-relY, -relX),
               lastClient: { x: e.clientX, y: e.clientY },
               lastT: e.timeStamp,
+              smoothSpeed: 0,
             };
             // Seed the lift-off filter with the aim as it stands: a thumb that rests on the
             // stick and rolls off it must leave the shot exactly where it was
+            aimTrailRef.current = [
+              { t: e.timeStamp, x: e.clientX, y: e.clientY, aim: tablePxToFelt(grab.tPx) },
+            ];
+            return;
+          }
+          if (onReticle && onAimPowerChange) {
+            aimReticleDragRef.current = e.pointerId;
+            setDraggingReticle(true);
             aimTrailRef.current = [
               { t: e.timeStamp, x: e.clientX, y: e.clientY, aim: tablePxToFelt(grab.tPx) },
             ];
@@ -1127,6 +1151,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       cueChainPoints.length,
       isPortrait,
       onAimChange,
+      onAimPowerChange,
       onDeleteAnnotation,
       onInteractingChange,
       onSelectAnnotation,
@@ -1266,17 +1291,31 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           }
           // Right on top of the cue ball there is no direction to read
           if (Math.hypot(relX, relY) < grab.ballRadiusPx * 1.2) return;
-          // Geared steering: a quick sweep turns the stick with the finger, a slow creep turns
-          // it at a fraction of that, so the last half-degree is easy to find.
+          // FPS-style dynamic DPI steering:
+          // - Slow deliberate slide -> low-DPI sniper precision (0.18x)
+          // - Moderate drag -> natural 1:1 tracking (1.0x)
+          // - Quick swipe -> high-DPI flick acceleration (up to 1.65x)
           const fingerAngle = Math.atan2(-relY, -relX);
           let dA = fingerAngle - steer.lastFingerAngle;
           if (dA > Math.PI) dA -= Math.PI * 2;
           else if (dA < -Math.PI) dA += Math.PI * 2;
           const dt = Math.max(1, e.timeStamp - steer.lastT);
-          const fingerSpeed =
+          const rawSpeed =
             Math.hypot(e.clientX - steer.lastClient.x, e.clientY - steer.lastClient.y) / dt;
-          const k = Math.max(0, Math.min(1, (fingerSpeed - STEER_FINE_SPEED) / (STEER_FAST_SPEED - STEER_FINE_SPEED)));
-          steer.stickAngle += dA * (STEER_FINE_GAIN + (1 - STEER_FINE_GAIN) * k);
+          steer.smoothSpeed =
+            steer.smoothSpeed === 0 ? rawSpeed : steer.smoothSpeed * 0.58 + rawSpeed * 0.42;
+          const spd = steer.smoothSpeed;
+          let gain: number;
+          if (spd <= STEER_FINE_SPEED) {
+            gain = STEER_FINE_GAIN;
+          } else if (spd <= STEER_NATURAL_SPEED) {
+            const k = (spd - STEER_FINE_SPEED) / (STEER_NATURAL_SPEED - STEER_FINE_SPEED);
+            gain = STEER_FINE_GAIN + (1 - STEER_FINE_GAIN) * Math.pow(k, 1.35);
+          } else {
+            const k = Math.min(1, (spd - STEER_NATURAL_SPEED) / (STEER_FLICK_SPEED - STEER_NATURAL_SPEED));
+            gain = 1 + (STEER_FLICK_GAIN - 1) * k;
+          }
+          steer.stickAngle += dA * gain;
           steer.lastFingerAngle = fingerAngle;
           steer.lastClient = { x: e.clientX, y: e.clientY };
           steer.lastT = e.timeStamp;
@@ -1295,7 +1334,14 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           recordAim(e, tablePxToFelt({ x: grab.cPx.x + dirX * len, y: grab.cPx.y + dirY * len }));
           return;
         }
-        recordAim(e, clampAimFelt(tablePxToFelt(rawPx)));
+        const nextAim = clampAimFelt(tablePxToFelt(rawPx));
+        recordAim(e, nextAim);
+        // When dragging the transparent aim reticle itself, sync distance from cue ball -> power slider
+        if (aimReticleDragRef.current === e.pointerId && grab && onAimPowerChange) {
+          const distPx = Math.hypot(rawPx.x - grab.cPx.x, rawPx.y - grab.cPx.y);
+          const { speed, speedFine } = reticleDistToPower(distPx / TABLE_ARTWORK.felt.width);
+          onAimPowerChange(speed, speedFine);
+        }
         return;
       }
 
@@ -1366,6 +1412,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       clientToTablePx,
       cueChainPoints.length,
       onAimChange,
+      onAimPowerChange,
       recordAim,
       onDeleteAnnotation,
       onUpdateAnnotation,
@@ -1450,6 +1497,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         }
         // The stick is a handle: touching it without dragging leaves the aim alone
         aimSteerRef.current = null;
+        if (aimReticleDragRef.current === e.pointerId) {
+          aimReticleDragRef.current = null;
+          setDraggingReticle(false);
+        }
         onInteractingChange?.(false);
         try {
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -1625,6 +1676,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       if (aimDraggingRef.current === e.pointerId) {
         aimDraggingRef.current = null;
         aimSteerRef.current = null;
+        if (aimReticleDragRef.current === e.pointerId) {
+          aimReticleDragRef.current = null;
+          setDraggingReticle(false);
+        }
         onInteractingChange?.(false);
       }
       if (eraserDraggingRef.current === e.pointerId) {
@@ -2169,6 +2224,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
                 {pathMode === 'full' && activeSimToRender.trails.map((tr) => {
                   const isCue = tr.ballType === 'cue';
+                  const isPrimaryTarget = tr.ballId === activeSimToRender.firstContactBallId;
+                  // While aiming, keep the table clean and focused: show ONLY the cue ball path
+                  // (subtle) and the struck primary object ball path — never a noisy web of
+                  // secondary cluster/rack collisions & resting circles!
+                  if (!replaySimulation && !isCue && !isPrimaryTarget) return null;
+
                   const willPocket = pocketedIdSet.has(tr.ballId);
                   const hasAirborne = tr.points.some((p) => (p.z ?? 0) > 0.0015);
                   const ptsStr = tr.points
@@ -2185,16 +2246,17 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                       ? '#34d399'
                       : '#fbbf24';
                   const lastPt = feltToTablePx(tr.points[tr.points.length - 1]);
+                  const trailOpacity = replaySimulation ? 0.44 : isPrimaryTarget ? 0.78 : 0.56;
 
                   return (
-                    <g key={tr.ballId} opacity={replaySimulation ? 0.52 : 0.92}>
+                    <g key={tr.ballId} opacity={trailOpacity}>
                       {hasAirborne ? (
                         /* Subtle dark dashed ground shadow projection along the cloth for 3D jump paths */
                         <polyline
                           points={ptsStr}
                           fill="none"
-                          stroke="rgba(0, 0, 0, 0.48)"
-                          strokeWidth={2.6 * (isPortrait ? 1.18 : 1)}
+                          stroke="rgba(0, 0, 0, 0.42)"
+                          strokeWidth={2.2 * (isPortrait ? 1.15 : 1)}
                           strokeDasharray="6 6"
                           strokeLinecap="round"
                           strokeLinejoin="round"
@@ -2204,8 +2266,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                           <polyline
                             points={ptsStr}
                             fill="none"
-                            stroke="rgba(0,0,0,0.45)"
-                            strokeWidth={(isCue ? 5.2 : 5.6) * (isPortrait ? 1.18 : 1)}
+                            stroke="rgba(0,0,0,0.28)"
+                            strokeWidth={(isCue ? 3.8 : 4.2) * (isPortrait ? 1.15 : 1)}
                             strokeLinecap="round"
                             strokeLinejoin="round"
                           />
@@ -2213,23 +2275,24 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                             points={ptsStr}
                             fill="none"
                             stroke={strokeColor}
-                            strokeWidth={(isCue ? 3.2 : 3.6) * (isPortrait ? 1.18 : 1)}
-                            strokeDasharray={isCue ? '9 6' : undefined}
+                            strokeWidth={(isCue ? 2.2 : 2.6) * (isPortrait ? 1.15 : 1)}
+                            strokeDasharray={isCue ? '8 6' : undefined}
                             strokeLinecap="round"
                             strokeLinejoin="round"
                           />
                         </>
                       )}
-                      {/* Final predicted resting ghost ring while aiming */}
-                      {!replaySimulation && !willPocket && !(isCue && activeSimToRender.jumpedOffTable) && (
+                      {/* Subtle predicted cue-ball resting ring only (keeps object balls & clusters clutter-free) */}
+                      {!replaySimulation && isCue && !willPocket && !activeSimToRender.jumpedOffTable && (
                         <circle
                           cx={lastPt.x}
                           cy={lastPt.y}
                           r={ballRadiusPx}
-                          fill={isCue ? 'rgba(56, 189, 248, 0.14)' : 'rgba(251, 191, 36, 0.14)'}
+                          fill="rgba(56, 189, 248, 0.08)"
                           stroke={strokeColor}
-                          strokeWidth={2.2}
-                          strokeDasharray="5 4"
+                          strokeOpacity={0.62}
+                          strokeWidth={1.8}
+                          strokeDasharray="4 4"
                         />
                       )}
                     </g>
@@ -2386,6 +2449,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 const px = feltToTablePx({ u: ball.u, v: ball.v });
                 const isDragging = draggedBallId === ball.id;
                 const fadeRemove = isDragging && isOverRemoveZone;
+                const photoFade =
+                  scanOverlayUrl && scanOverlayOpacity > 0.2
+                    ? Math.max(0.16, 1 - scanOverlayOpacity * 0.84)
+                    : 1;
                 const canInteractInShoot = toolMode === 'shoot' && ball.ballType === 'cue';
                 const ballPointerEvents =
                   !replaySimulation &&
@@ -2410,7 +2477,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                             : 'grab',
                       pointerEvents: ballPointerEvents,
                       touchAction: 'none',
-                      opacity: fadeRemove ? 0.36 : 1,
+                      opacity: fadeRemove ? 0.36 : photoFade,
                       transition: 'opacity 120ms ease',
                     }}
                     onPointerDown={(e) => handleBallPointerDown(e, ball)}
@@ -2424,6 +2491,19 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     }}
                   >
                     <circle cx="0" cy="0" r={hitRadius} fill="transparent" />
+                    {isDragging && !isOverRemoveZone && (
+                      <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
+                        <circle
+                          cx="0"
+                          cy="0"
+                          r={ballRadiusPx + 14}
+                          fill="rgba(56, 189, 248, 0.12)"
+                          stroke="#e6dcc0"
+                          strokeWidth={2}
+                          strokeDasharray="6 4"
+                        />
+                      </g>
+                    )}
                     <Ball
                       ballType={ball.ballType}
                       radius={ballRadiusPx}
@@ -2810,16 +2890,66 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     strokeDasharray="5 5"
                   />
                 </g>
-                {/* Draggable Aim Reticle */}
-                <circle
-                  cx={cueStickGeom.tPx.x}
-                  cy={cueStickGeom.tPx.y}
-                  r={18 * visualScale}
-                  fill={`${cueStickGeom.speedColor}22`}
-                  stroke={cueStickGeom.speedColor}
-                  strokeWidth={2.4}
-                />
-                <circle cx={cueStickGeom.tPx.x} cy={cueStickGeom.tPx.y} r={4.2} fill={cueStickGeom.speedColor} />
+                {/* Transparent Draggable Aim & Power Reticle (never blocks balls underneath!) */}
+                <g>
+                  <circle
+                    cx={cueStickGeom.tPx.x}
+                    cy={cueStickGeom.tPx.y}
+                    r={18 * visualScale}
+                    fill={cueStickGeom.speedColor}
+                    fillOpacity={draggingReticle ? 0.16 : 0.08}
+                    stroke={cueStickGeom.speedColor}
+                    strokeOpacity={draggingReticle ? 0.95 : 0.8}
+                    strokeWidth={draggingReticle ? 2.6 : 2.1}
+                  />
+                  {/* Open crosshair ticks leaving the center crystal-clear over any ball */}
+                  {[
+                    [1, 0],
+                    [-1, 0],
+                    [0, 1],
+                    [0, -1],
+                  ].map(([dx, dy], i) => (
+                    <line
+                      key={i}
+                      x1={cueStickGeom.tPx.x + dx * 6.5 * visualScale}
+                      y1={cueStickGeom.tPx.y + dy * 6.5 * visualScale}
+                      x2={cueStickGeom.tPx.x + dx * 13 * visualScale}
+                      y2={cueStickGeom.tPx.y + dy * 13 * visualScale}
+                      stroke={cueStickGeom.speedColor}
+                      strokeOpacity={0.85}
+                      strokeWidth={1.8}
+                      strokeLinecap="round"
+                    />
+                  ))}
+                  {draggingReticle && (
+                    <g
+                      transform={`translate(${(cueStickGeom.tPx.x + screenUpSvg.x * (28 * visualScale)).toFixed(1)}, ${(cueStickGeom.tPx.y + screenUpSvg.y * (28 * visualScale)).toFixed(1)}) rotate(${counterRotateDeg})`}
+                    >
+                      <rect
+                        x={-28 * visualScale}
+                        y={-10 * visualScale}
+                        width={56 * visualScale}
+                        height={20 * visualScale}
+                        rx={10 * visualScale}
+                        fill="rgba(14, 13, 11, 0.92)"
+                        stroke={cueStickGeom.speedColor}
+                        strokeWidth={1.4}
+                      />
+                      <text
+                        x="0"
+                        y="0.5"
+                        textAnchor="middle"
+                        dominantBaseline="central"
+                        fontSize={10.5 * visualScale}
+                        fontWeight="800"
+                        fill={cueStickGeom.speedColor}
+                        fontFamily="Barlow, -apple-system, sans-serif"
+                      >
+                        PWR {cueStickGeom.speedFine.toFixed(1)}
+                      </text>
+                    </g>
+                  )}
+                </g>
 
                 {/* Detailed Tapered Tournament Pool Cue Stick */}
                 {(() => {
@@ -3235,7 +3365,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               </svg>
             </div>
 
-            {/* Live Diamond Coordinate Readout Chip */}
+            {/* Live Diamond Coordinate Readout Chip + Downward Pointer showing it magnifies under finger */}
             <div
               className={`-mt-2.5 px-2 py-0.5 rounded-full text-[10px] font-bold tabular-nums shadow-lg border backdrop-blur-md ${
                 nearDiamond
@@ -3245,6 +3375,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             >
               D {dX.toFixed(1)} × {dY.toFixed(1)}
             </div>
+            {above && (
+              <div
+                aria-hidden="true"
+                className="w-0 h-0 border-l-[6px] border-r-[6px] border-t-[7px] border-l-transparent border-r-transparent border-t-sky-300/80 mt-0.5 drop-shadow"
+              />
+            )}
           </div>
         );
       })()}

@@ -1151,4 +1151,51 @@ describe('AR vision: pictures whose balls are not regulation size', () => {
     expect(typeNear(found, eight, spec.ballDiameterM * 1.5)).toBe('8');
     expect(typeNear(found, balls[0], spec.ballDiameterM * 1.5)).toBe('cue');
   });
+
+  it('ignores pool cue sticks lying across the table instead of turning them into fake balls', () => {
+    const pixels = renderTableScene(pose, W, H, balls);
+    // Draw a realistic tapered cue stick (bright maple shaft + dark ebony butt) across open cloth
+    const p0 = projectTable3D(pose, 0.54, 0.12, 0);
+    const p1 = projectTable3D(pose, 0.96, 0.18, 0);
+    const dx = p1.x - p0.x;
+    const dy = p1.y - p0.y;
+    const len = Math.hypot(dx, dy);
+    const ux = dx / len;
+    const uy = dy / len;
+    const nx = -uy;
+    const ny = ux;
+    for (let s = 0; s <= len; s += 0.5) {
+      const t = s / len;
+      const halfW = 1.8 + t * 3.8; // tapers from slim tip to thick butt
+      const rgb: Rgb = t < 0.65 ? [232, 212, 168] : [36, 22, 18];
+      for (let off = -halfW; off <= halfW; off += 0.5) {
+        const x = Math.round(p0.x + ux * s + nx * off);
+        const y = Math.round(p0.y + uy * s + ny * off);
+        if (x < 0 || y < 0 || x >= W || y >= H) continue;
+        const i = (y * W + x) * 4;
+        pixels[i] = rgb[0];
+        pixels[i + 1] = rgb[1];
+        pixels[i + 2] = rgb[2];
+      }
+    }
+    const found = detectBallsInCameraFrame(pixels, W, H, pose);
+    // Exactly the real balls — zero fake balls detected along the cue stick!
+    expect(found.length).toBe(balls.length);
+  });
+
+  it('distinguishes solid green 6 from stripe green 14 on green cloth', () => {
+    const greenCloth: Rgb = [52, 148, 72];
+    const greenSet: SceneBall[] = [
+      { u: 0.18, v: 0.5, rgb: [242, 240, 232] }, // cue
+      { u: 0.34, v: 0.32, rgb: [232, 198, 36] }, // 1 yellow
+      { u: 0.48, v: 0.62, rgb: [12, 126, 98], numberDir: [0, 0, 1] }, // 6 solid emerald green
+      { u: 0.66, v: 0.42, rgb: [12, 126, 98], capRgb: [242, 240, 232] }, // 14 stripe emerald green
+      { u: 0.8, v: 0.7, rgb: [204, 38, 42] }, // 3 red
+    ];
+    const pixels = renderTableScene(pose, W, H, greenSet, { cloth: greenCloth });
+    const found = detectBallsInCameraFrame(pixels, W, H, pose);
+    expect(found.length).toBe(greenSet.length);
+    expect(typeNear(found, greenSet[2], spec.ballDiameterM * 1.4)).toBe('6');
+    expect(typeNear(found, greenSet[3], spec.ballDiameterM * 1.4)).toBe('14');
+  });
 });

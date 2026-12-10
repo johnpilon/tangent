@@ -331,7 +331,7 @@ export default function StudioDrawer({
       <div
         role="dialog"
         aria-label="Tangent Library"
-        className="w-full md:w-[430px] max-h-[88dvh] md:max-h-full bg-zinc-950 border-t md:border-t-0 md:border-l border-zinc-700 rounded-t-2xl md:rounded-none shadow-2xl flex flex-col overflow-hidden"
+        className="w-full md:w-[430px] h-[84dvh] md:h-full bg-zinc-950 border-t md:border-t-0 md:border-l border-zinc-700 rounded-t-2xl md:rounded-none shadow-2xl flex flex-col overflow-hidden"
       >
         <div className="md:hidden flex justify-center pt-2">
           <div className="w-9 h-[3px] rounded-full bg-zinc-700" />
