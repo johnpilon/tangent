@@ -1328,6 +1328,15 @@ export interface BallTone {
    * pale tan or pink band seen cap-on shows here; a cue ball barely registers.
    */
   colourFrac: number;
+  /**
+   * The ball without its white: share of the disc that is neither white (number circle, stripe
+   * cap, highlight) nor cloth, and the median brightness of that part. On an 8-ball drawn with a
+   * big number circle the whole-disc median lands on grey; its body is still black.
+   */
+  bodyFrac: number;
+  vBody: number;
+  /** The same share over the upper part of the ball only, where a lamp leaves no shadow */
+  bodyTopFrac: number;
   /** Raw samples laid out around the ball, for the stripe test (which needs the cue ball's white first) */
   px: {
     h: Float32Array;
@@ -1563,6 +1572,29 @@ function summariseBallColour(
     litS.push(ss[i]);
   }
   const darkTopFrac = topCount >= 8 ? topDark / topCount : 0;
+  // The ball without its white (see BallTone.bodyFrac)
+  const bodyVs: number[] = [];
+  let ballCount = 0;
+  let ballTop = 0;
+  let bodyTop = 0;
+  for (let i = 0; i < n; i++) {
+    const clothLike =
+      clothHue !== undefined &&
+      ss[i] > 0.22 &&
+      hueDiff(hs[i], clothHue) < 24 &&
+      vs[i] >= (clothV ?? 0) * 0.6;
+    if (clothLike) continue;
+    const upper = offs[i * 2 + 1] <= rWide * 0.05;
+    ballCount++;
+    if (upper) ballTop++;
+    if (vs[i] >= vHi * 0.6 && ss[i] <= 0.3) continue;
+    bodyVs.push(vs[i]);
+    if (upper) bodyTop++;
+  }
+  const bodyTopFrac = ballTop >= 8 ? bodyTop / ballTop : 0;
+  bodyVs.sort((a, b) => a - b);
+  const bodyFrac = ballCount >= 8 ? bodyVs.length / ballCount : 0;
+  const vBody = bodyVs.length > 0 ? bodyVs[bodyVs.length >> 1] : vMed;
   for (let i = 0; i + 4 < ring.length; i += 5) {
     // Outside the colour disc only lit samples: down here dark means shadow on the cloth
     if (ring[i + 2] < vHi * 0.6) continue;
@@ -1701,6 +1733,9 @@ function summariseBallColour(
     vHi,
     darkTopFrac,
     colourFrac,
+    bodyFrac,
+    vBody,
+    bodyTopFrac,
     px: {
       h: Float32Array.from(pxH),
       s: Float32Array.from(pxS),
@@ -1916,9 +1951,22 @@ function namePoolBallsByTone(
     const dark = clothV !== undefined ? t.vMed < clothV * 0.45 && t.vMed < 0.42 : t.vMed < 0.2;
     if (dark && (eight < 0 || t.vMed < tones[eight].vMed)) eight = i;
   }
+  // Or a ball that is colourless wherever it is lit yet mostly not white, and black there: an
+  // 8-ball whose number circle and gloss cover so much of it that the disc as a whole reads grey
+  // (game graphics, a table photographed off a screen).
+  const darkLimit = clothV !== undefined ? Math.min(clothV * 0.45, 0.42) : 0.2;
+  const blackBodied = (t: BallTone) =>
+    t.sHi < 0.34 && t.bodyFrac >= 0.4 && t.bodyTopFrac >= 0.25 && t.vBody < darkLimit;
+  let eightByBody = false;
+  if (eight < 0) {
+    for (let i = 0; i < n; i++) {
+      if (blackBodied(tones[i]) && (eight < 0 || tones[i].vBody < tones[eight].vBody)) eight = i;
+    }
+    eightByBody = eight >= 0;
+  }
   if (eight >= 0) {
     types[eight] = '8';
-    conf[eight] = 0.92;
+    conf[eight] = eightByBody ? 0.8 : 0.92;
   }
 
   // Cue ball: the least colourful ball (white, or cream under warm light)
@@ -1969,16 +2017,23 @@ function namePoolBallsByTone(
         ? Math.max(0.35, Math.min(1.05, clothV * 1.85))
         : 0.92;
 
+  // The same for saturation: a washed-out picture (a screen filmed by a phone, haze, glare) pales
+  // every ball alike, and a red that has lost a fifth of its colour must not turn into TV pink.
+  // The most colourful ball on the table says how much was lost.
+  const sMax = rest.reduce((m, i) => Math.max(m, tones[i].sTop), 0);
+  const sGain = rest.length >= 3 && sMax < 0.8 ? Math.min(1.3, 0.86 / Math.max(0.5, sMax)) : 1;
+
   const stripe = tones.map((t) => stripeScore(t, white));
   const numberedCosts = (i: number): number[] => {
     const t = tones[i];
     const stripey = stripe[i];
     const vRel = t.vTop / vRef;
+    const sRel = t.sTop * sGain;
     return labels.map((lab) => {
       let best = Infinity;
       for (const look of POOL_TONE_PROTOS[lab.proto].looks) {
         const d =
-          hueDiff(t.hue, look.h) * 1.3 + Math.abs(t.sTop - look.s) * 26 + Math.abs(vRel - look.v) * 22;
+          hueDiff(t.hue, look.h) * 1.3 + Math.abs(sRel - look.s) * 26 + Math.abs(vRel - look.v) * 22;
         if (d < best) best = d;
       }
       // Soft, so two balls of one colour sort themselves: the whiter one takes the stripe
@@ -2009,6 +2064,53 @@ function namePoolBallsByTone(
     }
   }
 
+  // No set has two bodies of one colour except a solid and its stripe. Two balls that measure the
+  // same colour are that pair, even when the picture is too small to show the stripe's caps;
+  // left alone, the second one is pushed onto the nearest other colour (a red named "4").
+  const sameBody = (a: BallTone, b: BallTone) =>
+    hueDiff(a.hue, b.hue) <= 4 &&
+    Math.abs(a.sTop - b.sTop) <= 0.05 &&
+    Math.abs(a.vTop - b.vTop) <= 0.07 * Math.max(a.vTop, b.vTop);
+  const protoOf = (type: BallType | null) => labels.find((l) => l.type === type)?.proto ?? -1;
+  for (let a = 0; a < rest.length; a++) {
+    for (let b = a + 1; b < rest.length; b++) {
+      const i = rest[a];
+      const j = rest[b];
+      if (!types[i] || !types[j] || protoOf(types[i]) === protoOf(types[j])) continue;
+      if (!sameBody(tones[i], tones[j])) continue;
+      // Only a clean pair: three alike say the colours cannot be told apart at all
+      if (
+        rest.some(
+          (m) => m !== i && m !== j && (sameBody(tones[m], tones[i]) || sameBody(tones[m], tones[j]))
+        )
+      ) {
+        continue;
+      }
+      const taken = new Set(types.filter((t, m) => t !== null && m !== i && m !== j));
+      let bestK = -1;
+      let bestCost = Infinity;
+      POOL_TONE_PROTOS.forEach((pr, k) => {
+        if (taken.has(pr.solid) || taken.has(pr.stripe)) return;
+        const c = Math.min(
+          allCosts[i][2 * k] + allCosts[j][2 * k + 1],
+          allCosts[i][2 * k + 1] + allCosts[j][2 * k]
+        );
+        if (c < bestCost) {
+          bestCost = c;
+          bestK = k;
+        }
+      });
+      if (bestK < 0) continue;
+      // The whiter of the two is the stripe
+      const lead = stripe[i] - stripe[j];
+      const iIsStripe = Math.abs(lead) > 0.1 ? lead > 0 : cands[i].whiteRatio > cands[j].whiteRatio;
+      const pr = POOL_TONE_PROTOS[bestK];
+      types[i] = iIsStripe ? pr.stripe : pr.solid;
+      types[j] = iIsStripe ? pr.solid : pr.stripe;
+      conf[i] = conf[j] = Math.max(0.5, Math.min(0.85, 1 - bestCost / 300));
+    }
+  }
+
   // Full identity costs for every detection (relative: the best-fitting identity scores 0)
   const typeCosts = tones.map((t, i) => {
     const raw: Partial<Record<BallType, number>> = {};
@@ -2023,7 +2125,8 @@ function namePoolBallsByTone(
       t.darkTopFrac * 320 +
       (cueExcluded(t) ? 30 : 0);
     // 8: far darker than the cloth, and not a coloured body
-    const darkness = clothV !== undefined ? t.vMed / Math.max(0.08, clothV) : t.vMed / 0.45;
+    const vDark = blackBodied(t) ? Math.min(t.vMed, t.vBody) : t.vMed;
+    const darkness = clothV !== undefined ? vDark / Math.max(0.08, clothV) : vDark / 0.45;
     raw['8'] =
       Math.max(0, darkness - 0.4) * 95 + Math.max(0, t.colourFrac - 0.2) * 60 + stripe[i] * 20;
     // The identity actually given gets the benefit of the doubt

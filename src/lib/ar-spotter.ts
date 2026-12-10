@@ -1247,7 +1247,13 @@ export function detectBallsInCameraFrame(
   h: number,
   pose: TableCameraPose,
   sensitivity: number = 0.52,
-  debug?: { mask?: Uint8Array; roi?: [number, number, number, number] }
+  debug?: {
+    mask?: Uint8Array;
+    roi?: [number, number, number, number];
+    /** Measured ball size over regulation size (1 unless the picture's balls are off-scale) */
+    ballScale?: number;
+    ballScaleSamples?: number[];
+  }
 ): DetectedBall[] {
   const spec = TABLE_SIZES[pose.tableSizeId];
   const R = pose.ballRadiusM;
@@ -1392,8 +1398,8 @@ export function detectBallsInCameraFrame(
     debug.roi = [x0, y0, rw, rh];
   }
 
-  /** Expected on-screen ball radius (px) for a ball whose centre projects at this pixel */
-  const expectedRadiusAt = (px: number, py: number): { r: number; u: number; v: number } | null => {
+  /** On-screen radius (px) of a regulation ball whose centre projects at this pixel */
+  const regulationRadiusAt = (px: number, py: number): { r: number; u: number; v: number } | null => {
     const uv = unprojectPixelToHeight(pose, px, py, R);
     if (!uv) return null;
     const c = projectTable3D(pose, uv.u, uv.v, R);
@@ -1408,6 +1414,80 @@ export function detectBallsInCameraFrame(
       (pose.K.fx * R) / Math.max(0.1, c.zCam)
     );
     return { r, u: uv.u, v: uv.v };
+  };
+
+  // 3b. How big the balls really are in this picture. The pose gives the size of a regulation
+  //     ball on a table of the chosen size, which is right for a real table. A diagram, a game
+  //     screenshot or a table mapped as the wrong size shows balls that are all too big or all
+  //     too small by the same factor; measured at regulation size, each oversized ball then
+  //     reads as two or three. Lone round blobs say what the size is, when enough of them agree.
+  const ballScale = (() => {
+    const seen = new Uint8Array(rw * rh);
+    const stack = new Int32Array(rw * rh);
+    const ratios: number[] = [];
+    for (let sy = 1; sy < rh - 1; sy++) {
+      for (let sx = 1; sx < rw - 1; sx++) {
+        const start = sy * rw + sx;
+        if (!clean[start] || seen[start]) continue;
+        let top = 0;
+        stack[top++] = start;
+        seen[start] = 1;
+        let n = 0;
+        let sumX = 0;
+        let sumY = 0;
+        let bx0 = sx;
+        let bx1 = sx;
+        let by0 = sy;
+        let by1 = sy;
+        while (top > 0) {
+          const cur = stack[--top];
+          const cx = cur % rw;
+          const cy = (cur - cx) / rw;
+          n++;
+          sumX += cx;
+          sumY += cy;
+          if (cx < bx0) bx0 = cx;
+          if (cx > bx1) bx1 = cx;
+          if (cy < by0) by0 = cy;
+          if (cy > by1) by1 = cy;
+          if (cx > 0 && clean[cur - 1] && !seen[cur - 1]) { seen[cur - 1] = 1; stack[top++] = cur - 1; }
+          if (cx < rw - 1 && clean[cur + 1] && !seen[cur + 1]) { seen[cur + 1] = 1; stack[top++] = cur + 1; }
+          if (cy > 0 && clean[cur - rw] && !seen[cur - rw]) { seen[cur - rw] = 1; stack[top++] = cur - rw; }
+          if (cy < rh - 1 && clean[cur + rw] && !seen[cur + rw]) { seen[cur + rw] = 1; stack[top++] = cur + rw; }
+        }
+        const reg = regulationRadiusAt(sumX / n + x0, sumY / n + y0);
+        if (!reg || reg.r < 1.6) continue;
+        const regArea = Math.PI * reg.r * reg.r;
+        if (n < regArea * 0.3 || n > regArea * 22) continue;
+        const bw = bx1 - bx0 + 1;
+        const bh = by1 - by0 + 1;
+        const aspect = Math.max(bw, bh) / Math.min(bw, bh);
+        const fill = n / (bw * bh);
+        // A lone ball is a filled circle: square bounding box, pi/4 of it covered
+        if (aspect > 1.28 || fill < 0.68 || fill > 0.88) continue;
+        if (reg.u < 0.02 || reg.u > 0.98 || reg.v < 0.03 || reg.v > 0.97) continue;
+        ratios.push(Math.sqrt(n / Math.PI) / reg.r);
+      }
+    }
+    ratios.sort((a, b) => a - b);
+    if (debug) debug.ballScaleSamples = ratios.slice();
+    if (ratios.length < 2) return 1;
+    const mid = ratios[ratios.length >> 1];
+    // Regulation-sized balls measure near 1 (a little over, with their shadow): leave those alone
+    if (mid > 0.77 && mid < 1.3) return 1;
+    // Three or more lone balls telling the same story, or two that match closely
+    const tol = ratios.length >= 3 ? 0.16 : 0.1;
+    const agree = ratios.filter((r) => Math.abs(r / mid - 1) <= tol).length;
+    if (agree < 2 || agree < ratios.length * 0.7) return 1;
+    return Math.max(0.55, Math.min(2.6, mid));
+  })();
+
+  if (debug) debug.ballScale = ballScale;
+
+  /** Expected on-screen ball radius (px) for a ball whose centre projects at this pixel */
+  const expectedRadiusAt = (px: number, py: number): { r: number; u: number; v: number } | null => {
+    const reg = regulationRadiusAt(px, py);
+    return reg ? { r: reg.r * ballScale, u: reg.u, v: reg.v } : null;
   };
 
   // 4. Connected components (+ greedy disc extraction for touching / overlapping balls)
@@ -1632,7 +1712,31 @@ export function detectBallsInCameraFrame(
       if (area <= expArea * 1.9 && bw <= expR * 3 && bh <= expR * 3 && aspect < 1.9) {
         const cx = centX * 0.55 + ((bx0 + bx1) * 0.5 + x0) * 0.45;
         const cy = centY * 0.55 + ((by0 + by1) * 0.5 + y0) * 0.45;
-        const estR = Math.max(expR * 0.65, Math.min(expR * 1.4, Math.sqrt(area / Math.PI)));
+        let estR = Math.max(expR * 0.65, Math.min(expR * 1.4, Math.sqrt(area / Math.PI)));
+        // A pale blob well short of a ball with dark filling the rest of the ball's outline: the
+        // number circle and gloss of a black ball. Its body mirrors the cloth, so the mask took
+        // it for shadow; the colour has to be read over the whole ball, not just its white.
+        if (estR < expR * 0.9) {
+          const rOut = expR * 0.9;
+          const rOutInt = Math.ceil(rOut);
+          const darkBelow = 255 * globalCloth.v * 0.45;
+          let ring = 0;
+          let ringDark = 0;
+          for (let dy = -rOutInt; dy <= rOutInt; dy++) {
+            const yy = Math.round(cy + dy);
+            if (yy < 0 || yy >= h) continue;
+            for (let dx = -rOutInt; dx <= rOutInt; dx++) {
+              const d2 = dx * dx + dy * dy;
+              if (d2 <= estR * estR || d2 > rOut * rOut) continue;
+              const xx = Math.round(cx + dx);
+              if (xx < 0 || xx >= w) continue;
+              const i = (yy * w + xx) * 4;
+              ring++;
+              if (Math.max(pixels[i], pixels[i + 1], pixels[i + 2]) < darkBelow) ringDark++;
+            }
+          }
+          if (ring >= 8 && ringDark >= ring * 0.3) estR = expR;
+        }
         pushCandidate(cx, cy, estR, area, expArea);
       } else {
         // Several balls touching or overlapping in the image: peel off best-filled discs
@@ -1680,7 +1784,7 @@ export function detectBallsInCameraFrame(
   // 6. No two balls can sit closer than a ball width (allow slack for touching balls)
   realBalls.sort((a, b) => b.cand.score - a.cand.score);
   const kept: Found[] = [];
-  const minSepM = R * 1.6;
+  const minSepM = R * 1.6 * ballScale;
   for (const f of realBalls) {
     if (
       kept.every(

@@ -1049,3 +1049,106 @@ describe('AR vision: a lone 15-ball and identity-aware homing', () => {
     expect(legacy.balls[0].status).toBe('locked');
   });
 });
+
+describe('AR vision: pictures whose balls are not regulation size', () => {
+  const W = 960;
+  const H = 540;
+  const size: TableSizeId = '7ft';
+  const pose = createOrbitTablePose(size, W, H, {
+    azimuthDeg: 16,
+    elevationDeg: 30,
+    distanceM: 2.9,
+  });
+  const spec = TABLE_SIZES[size];
+
+  const balls: Array<SceneBall & { name: string }> = [
+    { name: 'cue', u: 0.24, v: 0.62, rgb: [238, 234, 220] },
+    { name: '8', u: 0.52, v: 0.44, rgb: [22, 22, 24] },
+    { name: 'yellow', u: 0.71, v: 0.3, rgb: [240, 196, 28] },
+    { name: 'red', u: 0.8, v: 0.72, rgb: [206, 36, 40] },
+    { name: 'blue', u: 0.4, v: 0.2, rgb: [36, 70, 190] },
+    { name: 'orange', u: 0.14, v: 0.24, rgb: [236, 118, 26] },
+    { name: 'purple', u: 0.6, v: 0.78, rgb: [104, 48, 150] },
+  ];
+
+  function typeNear(found: ReturnType<typeof detectBallsInCameraFrame>, b: SceneBall, reachM: number) {
+    let best: { d: number; type: string | null } = { d: reachM, type: null };
+    for (const f of found) {
+      const d = Math.hypot((f.u - b.u) * spec.bedWidthM, (f.v - b.v) * spec.bedHeightM);
+      if (d < best.d) best = { d, type: f.ballType };
+    }
+    return best.type;
+  }
+
+  it('finds each ball once when a game screenshot draws them far bigger than real balls', () => {
+    // The same table with balls 1.7x too big, as pool games and diagrams draw them. Sized as
+    // regulation balls every one of them used to come back as two or three.
+    const drawn = { ...pose, ballRadiusM: pose.ballRadiusM * 1.7 };
+    const pixels = renderTableScene(drawn, W, H, balls);
+    const debug: { ballScale?: number } = {};
+    const found = detectBallsInCameraFrame(pixels, W, H, pose, 0.52, debug);
+
+    expect(debug.ballScale).toBeGreaterThan(1.4);
+    expect(debug.ballScale).toBeLessThan(2);
+    expect(found.length).toBe(balls.length);
+    for (const b of balls) {
+      expect(typeNear(found, b, spec.ballDiameterM * 1.5), b.name).not.toBeNull();
+    }
+    expect(typeNear(found, balls[0], spec.ballDiameterM * 1.5)).toBe('cue');
+    expect(typeNear(found, balls[1], spec.ballDiameterM * 1.5)).toBe('8');
+  });
+
+  it('leaves real, regulation-size balls measured exactly as before', () => {
+    const pixels = renderTableScene(pose, W, H, balls);
+    const debug: { ballScale?: number } = {};
+    const found = detectBallsInCameraFrame(pixels, W, H, pose, 0.52, debug);
+    expect(debug.ballScale).toBe(1);
+    expect(found.length).toBe(balls.length);
+  });
+
+  it('names two balls of one colour as a solid and its stripe, not as two different colours', () => {
+    // Too small in the picture to show which red has the white caps: still a 3 and an 11,
+    // never a red and "the nearest other colour".
+    const set: SceneBall[] = [
+      balls[0],
+      balls[2],
+      balls[4],
+      balls[5],
+      { u: 0.8, v: 0.72, rgb: [206, 36, 40] },
+      { u: 0.3, v: 0.3, rgb: [206, 36, 40] },
+    ];
+    const found = detectBallsInCameraFrame(renderTableScene(pose, W, H, set), W, H, pose);
+    expect(found.length).toBe(set.length);
+    const reds = [typeNear(found, set[4], spec.ballDiameterM), typeNear(found, set[5], spec.ballDiameterM)];
+    expect(reds.sort()).toEqual(['11', '3']);
+  });
+
+  it('knows an 8-ball whose number circle and gloss hide most of its black', () => {
+    // Game graphics: a black ball that mirrors the cloth (so it is dark cloth colour, like a
+    // shadow), a white number circle half the ball wide and a grey sheen over its top left.
+    const mirror: Rgb = [CLOTH[0] * 0.36, CLOTH[1] * 0.36, CLOTH[2] * 0.36];
+    const eight: SceneBall = { u: 0.52, v: 0.44, rgb: mirror };
+    const set: SceneBall[] = [balls[0], eight, balls[2], balls[3], balls[4], balls[5]];
+    const drawn = { ...pose, ballRadiusM: pose.ballRadiusM * 1.7 };
+    const pixels = renderTableScene(drawn, W, H, set);
+    const c = projectTable3D(drawn, eight.u, eight.v, drawn.ballRadiusM);
+    const r = (drawn.K.fx * drawn.ballRadiusM) / c.zCam;
+    for (let y = Math.floor(c.y - r); y <= Math.ceil(c.y + r); y++) {
+      for (let x = Math.floor(c.x - r); x <= Math.ceil(c.x + r); x++) {
+        const d = Math.hypot(x - c.x, y - c.y);
+        if (d > r * 0.92) continue;
+        const onPlate = d <= r * 0.5;
+        const onSheen = Math.hypot(x - (c.x - r * 0.4), y - (c.y - r * 0.4)) <= r * 0.45;
+        if (!onPlate && !onSheen) continue;
+        const i = (y * W + x) * 4;
+        pixels[i] = onPlate ? 232 : 118;
+        pixels[i + 1] = onPlate ? 232 : 122;
+        pixels[i + 2] = onPlate ? 236 : 130;
+      }
+    }
+    const found = detectBallsInCameraFrame(pixels, W, H, pose);
+    expect(found.length).toBe(set.length);
+    expect(typeNear(found, eight, spec.ballDiameterM * 1.5)).toBe('8');
+    expect(typeNear(found, balls[0], spec.ballDiameterM * 1.5)).toBe('cue');
+  });
+});
