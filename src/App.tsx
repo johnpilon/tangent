@@ -67,7 +67,13 @@ import {
 import { exportDiagramToPng } from '@/lib/export-png';
 import { describeCueTip } from '@/lib/geometry';
 import { BACK_PRIORITY, useBackDismiss } from '@/lib/back-stack';
-import { SHORT_LANDSCAPE_QUERY, useFitLevel, useFullscreen, useMediaQuery } from '@/lib/app-shell';
+import {
+  SHORT_LANDSCAPE_QUERY,
+  useFitLevel,
+  useFullscreen,
+  useInstallPrompt,
+  useMediaQuery,
+} from '@/lib/app-shell';
 import TableCanvas, {
   TABLE_ASSET_SRCS,
   type TableCanvasHandle,
@@ -1162,6 +1168,7 @@ export default function App() {
   const shotInline = toolMode === 'shoot' && shortLandscape;
   const shotStacked = toolMode === 'shoot' && !shortLandscape;
   const fullscreen = useFullscreen();
+  const installPrompt = useInstallPrompt();
 
   // Bottom dock: drop labels one at a time rather than let the wheel button slide off the screen
   const dockRowRef = useRef<HTMLDivElement>(null);
@@ -1296,11 +1303,24 @@ export default function App() {
           !activeDrill &&
           toolMode !== 'shoot' &&
           !hudHidden && (
-            <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 px-4 py-2 rounded-full bg-zinc-950/72 border border-white/10 backdrop-blur-md text-center max-w-[82%] shadow-xl">
+            <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-max max-w-[82%] flex flex-col items-center gap-2.5">
+            <div className="px-4 py-2 rounded-full bg-zinc-950/72 border border-white/10 backdrop-blur-md text-center shadow-xl">
               <span className="text-xs sm:text-sm font-medium text-zinc-200">
                 Tap <strong className="text-emerald-300">Balls</strong> to rack — or open the{' '}
                 <strong className="text-emerald-300">✦ Wheel</strong> for AR, Scan &amp; Drills
               </span>
+            </div>
+              {installPrompt.canInstall && (
+                <button
+                  type="button"
+                  data-testid="install-app-button"
+                  onClick={installPrompt.install}
+                  className="pointer-events-auto h-9 px-3.5 rounded-full bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-zinc-950 text-xs font-bold flex items-center gap-1.5 shadow-xl transition-all"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Install: always full screen
+                </button>
+              )}
             </div>
           )}
       </main>

@@ -97,8 +97,11 @@ export function useFullscreen(): {
     if (!available || !isTouchFirstDevice() || fullscreenOptedOut()) return;
     let triesLeft = 3;
     const stop = () => window.removeEventListener('pointerup', onFirstTouch, true);
-    const onFirstTouch = () => {
-      if (document.fullscreenElement || fullscreenOptedOut()) {
+    const onFirstTouch = (e: Event) => {
+      // A first touch on the full screen button itself is the button's to handle
+      const onButton =
+        e.target instanceof Element && e.target.closest('[data-testid="fullscreen-button"]');
+      if (onButton || document.fullscreenElement || fullscreenOptedOut()) {
         stop();
         return;
       }
@@ -126,6 +129,51 @@ export function useFullscreen(): {
   }, []);
 
   return { available, active, toggle };
+}
+
+interface InstallPromptEvent extends Event {
+  prompt: () => Promise<unknown>;
+}
+
+// The browser offers "install" once, early, often before the app has drawn: keep hold of it
+let installOffer: InstallPromptEvent | null = null;
+const installWatchers = new Set<() => void>();
+if (typeof window !== 'undefined') {
+  window.addEventListener('beforeinstallprompt', (e) => {
+    e.preventDefault();
+    installOffer = e as InstallPromptEvent;
+    installWatchers.forEach((notify) => notify());
+  });
+  window.addEventListener('appinstalled', () => {
+    installOffer = null;
+    installWatchers.forEach((notify) => notify());
+  });
+}
+
+/**
+ * Putting the app on the home screen is the only way to have it open full screen
+ * before the first touch (a browser tab is not allowed to). `canInstall` is true
+ * while the browser is offering that and the app is not installed yet.
+ */
+export function useInstallPrompt(): { canInstall: boolean; install: () => void } {
+  const [canInstall, setCanInstall] = useState<boolean>(() => installOffer !== null);
+  useEffect(() => {
+    const sync = () => setCanInstall(installOffer !== null);
+    installWatchers.add(sync);
+    sync();
+    return () => {
+      installWatchers.delete(sync);
+    };
+  }, []);
+  const install = useCallback(() => {
+    const offer = installOffer;
+    if (!offer) return;
+    // An offer can be used once
+    installOffer = null;
+    installWatchers.forEach((notify) => notify());
+    void offer.prompt().catch(() => {});
+  }, []);
+  return { canInstall, install };
 }
 
 /**
