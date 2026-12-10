@@ -8,6 +8,8 @@ interface CueSpinPadProps {
   cueTip: CueTipState;
   onChange: (next: CueTipState) => void;
   onClose: () => void;
+  /** Short landscape phones: lay the pad out in two columns so it fits without scrolling */
+  wide?: boolean;
 }
 
 const MAX_TIP_RADIUS = 0.72; // Realistic miscue limit on cue ball face
@@ -18,7 +20,7 @@ const ELEVATION_PRESETS = [
   { deg: 65, label: '65° Massé' },
 ] as const;
 
-export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProps) {
+export default function CueSpinPad({ cueTip, onChange, onClose, wide = false }: CueSpinPadProps) {
   const padRef = useRef<SVGSVGElement>(null);
   const draggingRef = useRef(false);
 
@@ -70,7 +72,9 @@ export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProp
 
   return (
     <div
-      className="w-[244px] max-h-[calc(100vh-115px)] overflow-y-auto no-scrollbar rounded-2xl bg-zinc-950/95 border border-white/15 backdrop-blur-xl shadow-2xl p-3 space-y-2.5 text-zinc-100"
+      className={`${
+        wide ? 'w-[452px] max-w-[calc(100vw-20px)] max-h-[calc(100dvh-58px)]' : 'w-[244px] max-h-[calc(100dvh-115px)]'
+      } overflow-y-auto no-scrollbar rounded-2xl bg-zinc-950/95 border border-white/15 backdrop-blur-xl shadow-2xl p-3 space-y-2.5 text-zinc-100`}
       onPointerDown={(e) => e.stopPropagation()}
     >
       <div className="flex items-center justify-between">
@@ -108,8 +112,9 @@ export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProp
         </div>
       </div>
 
+      <div className={wide ? 'flex items-start gap-3' : 'space-y-2.5'}>
       {/* Interactive Cue Ball Face */}
-      <div className="flex justify-center">
+      <div className="flex justify-center flex-shrink-0">
         <svg
           ref={padRef}
           width="132"
@@ -177,8 +182,9 @@ export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProp
         </svg>
       </div>
 
+      <div className={wide ? 'flex-1 min-w-0 space-y-2' : 'space-y-2.5'}>
       {/* Cue Elevation (0°–80°, default 5° normal level) with Live Side-View Cue Angle Schematic */}
-      <div className="pt-2 border-t border-white/10 space-y-1.5">
+      <div className={`${wide ? '' : 'pt-2 border-t border-white/10'} space-y-1.5`}>
         <div className="flex items-center justify-between gap-2">
           <div>
             <div className="text-[11px] text-zinc-400">Cue Elevation</div>
@@ -290,6 +296,7 @@ export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProp
       {/* Upgraded Color-Coded Continuous Fine Speed Slider */}
       <div className="pt-2 border-t border-white/10">
         <SpeedSlider
+          compact={wide}
           speedFine={speedFine}
           onChange={(speed: CueSpeed, nextFine: number) =>
             onChange({ ...cueTip, speed, speedFine: nextFine, enabled: true })
@@ -297,7 +304,14 @@ export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProp
         />
       </div>
 
-      <label className="flex items-center justify-between pt-1.5 border-t border-white/10 text-[11px] text-zinc-400 cursor-pointer">
+      </div>
+      </div>
+
+      <label
+        className={`${
+          wide ? 'hidden' : 'flex'
+        } items-center justify-between pt-1.5 border-t border-white/10 text-[11px] text-zinc-400 cursor-pointer`}
+      >
         <span>Show tip badge on exports</span>
         <input
           type="checkbox"

@@ -9,6 +9,8 @@ interface SpeedSliderProps {
   speedFine: number;
   onChange: (speed: CueSpeed, speedFine: number) => void;
   compact?: boolean;
+  /** Just the colour track, for single-row layouts */
+  trackOnly?: boolean;
 }
 
 const DETENT_COLORS: Record<CueSpeed, string> = {
@@ -29,6 +31,7 @@ export default function SpeedSlider({
   speedFine,
   onChange,
   compact = false,
+  trackOnly = false,
 }: SpeedSliderProps) {
   const clamped = Math.max(1, Math.min(5, speedFine));
   const pct = ((clamped - 1) / 4) * 100;
@@ -48,7 +51,7 @@ export default function SpeedSlider({
   return (
     <div className={`w-full select-none ${compact ? 'space-y-1' : 'space-y-1.5'}`}>
       {/* Live Color-Coded Speed Readout */}
-      <div className="flex items-center justify-between text-[11px] leading-none">
+      <div className={`${trackOnly ? 'hidden' : 'flex'} items-center justify-between text-[11px] leading-none`}>
         {!compact && <span className="text-zinc-400">Shot Speed</span>}
         <span
           className="font-bold tabular-nums flex items-center gap-1.5"
@@ -74,7 +77,7 @@ export default function SpeedSlider({
       </div>
 
       {/* Glowing 5-Color Spectrum Slider Track */}
-      <div className="relative h-6 flex items-center">
+      <div className={`relative flex items-center ${trackOnly ? 'h-10' : 'h-6'}`}>
         {/* Background full-spectrum power gradient bar */}
         <div
           className="w-full h-2 rounded-full relative overflow-hidden border border-white/15 shadow-inner"
@@ -126,7 +129,7 @@ export default function SpeedSlider({
       </div>
 
       {/* 5 Tappable Calibrated Detent Pills */}
-      <div className="grid grid-cols-5 gap-1">
+      <div className={`${trackOnly ? 'hidden' : 'grid'} grid-cols-5 gap-1`}>
         {([1, 2, 3, 4, 5] as CueSpeed[]).map((spd) => {
           const isExact = Math.abs(clamped - spd) < 0.05;
           const isNearest = nearestInt === spd;

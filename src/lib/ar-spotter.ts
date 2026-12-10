@@ -1415,7 +1415,10 @@ export function detectBallsInCameraFrame(
     const uv = unprojectPixelToHeight(pose, cx, cy, R);
     if (!uv) return;
     if (uv.u < -0.012 || uv.u > 1.012 || uv.v < -0.02 || uv.v > 1.02) return;
-    const cand = inspectBallDisc(pixels, w, h, cx, cy, radius, area, expArea);
+    const tu = Math.min(tilesU - 1, Math.max(0, Math.floor(uv.u * tilesU)));
+    const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(uv.v * tilesV)));
+    const clothHere = tileCloth[tv * tilesU + tu];
+    const cand = inspectBallDisc(pixels, w, h, cx, cy, radius, area, expArea, clothHere?.h);
     if (!cand) return;
     found.push({
       cand,
@@ -1549,7 +1552,8 @@ export function detectBallsInCameraFrame(
   return classifyBallCandidates(
     kept.map((f) => f.cand),
     Boolean(spec.isSnooker),
-    (c) => uvOf.get(c) ?? { u: 0.5, v: 0.5 }
+    (c) => uvOf.get(c) ?? { u: 0.5, v: 0.5 },
+    globalCloth.v
   );
 }
 
@@ -1591,6 +1595,9 @@ export function snapshotTableFromCameraPixels(
       ? detectBallsInCameraFrame(srcPixels, srcW, srcH, pose, 0.52)
       : detectBallsFromWarpedPixels(warped, WARP_WIDTH, WARP_HEIGHT, tableSizeId, 0.52);
   const detectedClothColor = detectClothColorPreset(warped, WARP_WIDTH, WARP_HEIGHT);
+  if (pose && ballPlaneQuad) {
+    squareUpWarpedPhoto(srcPixels, srcW, srcH, pose, warped, WARP_WIDTH, WARP_HEIGHT, detected);
+  }
 
   const balls: PlacedBall[] = detected.map((d, idx) => ({
     id: `ar-snap-${Date.now()}-${idx}`,
@@ -1613,6 +1620,347 @@ export function snapshotTableFromCameraPixels(
   }
 
   return { balls, warpedPhotoUrl, detectedClothColor };
+}
+
+// ---------- Squared-up "real" photo ----------
+
+/**
+ * A flattened photo smears every ball into a tall streak (the ball stands above the cloth, the
+ * flattening only knows about the cloth). Clean that up in place: paint cloth over each streak,
+ * then put the ball back as a round cut-out of how it really looks, exactly where it sits.
+ * `warped` must be the top-down warp of the ball-centre plane (tableQuadAtHeight at one radius).
+ */
+export function squareUpWarpedPhoto(
+  srcPixels: Uint8ClampedArray,
+  srcW: number,
+  srcH: number,
+  pose: TableCameraPose,
+  warped: Uint8ClampedArray,
+  ww: number,
+  wh: number,
+  balls: ReadonlyArray<{ u: number; v: number }>
+): void {
+  if (balls.length === 0) return;
+  const R = pose.ballRadiusM;
+  const quad = tableQuadAtHeight(pose, R);
+  if (!quad) return;
+  const toCam = computeHomography(
+    [
+      { x: 0, y: 0 },
+      { x: ww, y: 0 },
+      { x: ww, y: wh },
+      { x: 0, y: wh },
+    ],
+    quad
+  );
+  if (!toCam) return;
+
+  const discs = balls
+    .map((b) => {
+      const c = projectTable3D(pose, b.u, b.v, R);
+      const rPx = (pose.K.fx * R) / Math.max(0.1, c.zCam);
+      return { cx: c.x, cy: c.y, r: rPx, u: b.u, v: b.v, ok: c.visible && rPx > 1.5 };
+    })
+    .filter((d) => d.ok);
+  if (discs.length === 0) return;
+
+  // 1. Which flattened pixels are looking at a ball (or its dark contact shadow)?
+  const mask = new Uint8Array(ww * wh);
+  const m = toCam;
+  for (let y = 0; y < wh; y++) {
+    for (let x = 0; x < ww; x++) {
+      const wq = m[6] * (x + 0.5) + m[7] * (y + 0.5) + m[8];
+      const px = (m[0] * (x + 0.5) + m[1] * (y + 0.5) + m[2]) / wq;
+      const py = (m[3] * (x + 0.5) + m[4] * (y + 0.5) + m[5]) / wq;
+      for (let i = 0; i < discs.length; i++) {
+        const d = discs[i];
+        const dx = px - d.cx;
+        const dy = py - d.cy;
+        const lim = d.r * 1.42;
+        if (dx * dx + dy * dy <= lim * lim) {
+          mask[y * ww + x] = 1;
+          break;
+        }
+      }
+    }
+  }
+
+  // 2. Fill the streaks from the cloth on either side (row-wise and column-wise blend)
+  const acc = new Float32Array(ww * wh * 3);
+  const wsum = new Float32Array(ww * wh);
+  const sweep = (horizontal: boolean, forward: boolean) => {
+    const outer = horizontal ? wh : ww;
+    const inner = horizontal ? ww : wh;
+    for (let o = 0; o < outer; o++) {
+      let have = false;
+      let r = 0, g = 0, b = 0, dist = 0;
+      for (let k = 0; k < inner; k++) {
+        const i = forward ? k : inner - 1 - k;
+        const x = horizontal ? i : o;
+        const y = horizontal ? o : i;
+        const idx = y * ww + x;
+        if (!mask[idx]) {
+          r = warped[idx * 4];
+          g = warped[idx * 4 + 1];
+          b = warped[idx * 4 + 2];
+          have = true;
+          dist = 0;
+        } else if (have) {
+          dist++;
+          const wgt = 1 / dist;
+          acc[idx * 3] += r * wgt;
+          acc[idx * 3 + 1] += g * wgt;
+          acc[idx * 3 + 2] += b * wgt;
+          wsum[idx] += wgt;
+        }
+      }
+    }
+  };
+  sweep(true, true);
+  sweep(true, false);
+  sweep(false, true);
+  sweep(false, false);
+  for (let idx = 0; idx < ww * wh; idx++) {
+    if (!mask[idx] || wsum[idx] <= 0) continue;
+    warped[idx * 4] = acc[idx * 3] / wsum[idx];
+    warped[idx * 4 + 1] = acc[idx * 3 + 1] / wsum[idx];
+    warped[idx * 4 + 2] = acc[idx * 3 + 2] / wsum[idx];
+  }
+
+  // 3. Put each ball back, round, with a soft contact shadow under it
+  const rOut = (R / pose.bedWidthM) * ww;
+  for (const d of discs) {
+    const ox = d.u * ww;
+    const oy = d.v * wh;
+    const reach = Math.ceil(rOut * 1.35);
+    for (let dy = -reach; dy <= reach; dy++) {
+      const y = Math.round(oy + dy);
+      if (y < 0 || y >= wh) continue;
+      for (let dx = -reach; dx <= reach; dx++) {
+        const x = Math.round(ox + dx);
+        if (x < 0 || x >= ww) continue;
+        const fx = x - ox;
+        const fy = y - oy;
+        const rr = Math.hypot(fx, fy) / rOut;
+        const idx = (y * ww + x) * 4;
+        if (rr > 1) {
+          if (rr < 1.3) {
+            const shade = 1 - 0.28 * (1 - (rr - 1) / 0.3);
+            warped[idx] *= shade;
+            warped[idx + 1] *= shade;
+            warped[idx + 2] *= shade;
+          }
+          continue;
+        }
+        const sx = Math.round(d.cx + (fx / rOut) * d.r * 0.98);
+        const sy = Math.round(d.cy + (fy / rOut) * d.r * 0.98);
+        if (sx < 0 || sy < 0 || sx >= srcW || sy >= srcH) continue;
+        const si = (sy * srcW + sx) * 4;
+        const a = rr > 0.9 ? (1 - rr) / 0.1 : 1; // feathered rim
+        warped[idx] = warped[idx] * (1 - a) + srcPixels[si] * a;
+        warped[idx + 1] = warped[idx + 1] * (1 - a) + srcPixels[si + 1] * a;
+        warped[idx + 2] = warped[idx + 2] * (1 - a) + srcPixels[si + 2] * a;
+      }
+    }
+  }
+}
+
+// ---------- Live placement check from whole-table detection ----------
+
+/** A ball within this distance of an empty target is treated as "on its way" to it */
+export const AR_HOMING_RANGE_M = 0.42;
+
+/**
+ * Finds every ball on the table, then pairs balls with targets (each ball to one target, nearest
+ * first). Unlike a search around each ring, a ball anywhere near a target is seen and measured,
+ * which is what drives the homing ring while a ball is being rolled into place.
+ */
+export function verifyTargetsByDetection(
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number,
+  pose: TableCameraPose,
+  targetBalls: readonly PlacedBall[],
+  options: {
+    toleranceId?: ArToleranceId;
+    previousMemory?: ReadonlyMap<string, BallSpotTrackMemory>;
+    requiredLockFrames?: number;
+    /** Reuse balls already found on this frame */
+    detections?: ReadonlyArray<{ u: number; v: number }>;
+  } = {}
+): ArFrameVerificationResult & { detections: ReadonlyArray<{ u: number; v: number }> } {
+  const toleranceMm = AR_TOLERANCES[options.toleranceId ?? 'league'].maxErrorMm;
+  const needFrames = options.requiredLockFrames ?? 2;
+  const detections = options.detections ?? detectBallsInCameraFrame(pixels, w, h, pose);
+  const bedW = pose.bedWidthM;
+  const bedH = pose.bedHeightM;
+  const diameterMm = pose.ballRadiusM * 2000;
+
+  const pairs: Array<{ t: number; d: number; mm: number }> = [];
+  targetBalls.forEach((target, t) => {
+    detections.forEach((det, d) => {
+      const mm = Math.hypot((det.u - target.u) * bedW, (det.v - target.v) * bedH) * 1000;
+      if (mm <= AR_HOMING_RANGE_M * 1000) pairs.push({ t, d, mm });
+    });
+  });
+  pairs.sort((a, b) => a.mm - b.mm);
+  const detOfTarget = new Array<number>(targetBalls.length).fill(-1);
+  const mmOfTarget = new Array<number>(targetBalls.length).fill(0);
+  const usedDet = new Set<number>();
+  for (const pr of pairs) {
+    if (detOfTarget[pr.t] >= 0 || usedDet.has(pr.d)) continue;
+    detOfTarget[pr.t] = pr.d;
+    mmOfTarget[pr.t] = pr.mm;
+    usedDet.add(pr.d);
+  }
+
+  const results: BallSpotVerification[] = [];
+  let lockedCount = 0;
+  targetBalls.forEach((target, t) => {
+    const projection = projectBallAR(pose, target.u, target.v, 1.12);
+    const prev: BallSpotTrackMemory = options.previousMemory?.get(target.id) ?? {
+      locked: false,
+      inRangeFrames: 0,
+      missingFrames: 0,
+    };
+    const base = {
+      ballId: target.id,
+      ballType: target.ballType,
+      targetFelt: { u: target.u, v: target.v },
+      projection,
+      colorWarning: null,
+    };
+    const di = detOfTarget[t];
+
+    if (di < 0) {
+      // Nothing near: a locked ball survives a few frames of a hand or cue passing over it
+      const missingFrames = prev.missingFrames + 1;
+      const stillLocked = prev.locked && missingFrames <= 6;
+      if (stillLocked) lockedCount++;
+      results.push({
+        ...base,
+        status: stillLocked ? 'locked' : 'missing',
+        justLocked: false,
+        detectedFelt: null,
+        detectedPx: null,
+        errorMm: null,
+        errorInches: null,
+        errorBallWidths: null,
+        nudgeDxPx: 0,
+        nudgeDyPx: 0,
+        nudgeText: stillLocked ? 'Locked ✓' : null,
+        nextMemory: {
+          locked: stillLocked,
+          inRangeFrames: stillLocked ? prev.inRangeFrames : 0,
+          missingFrames,
+          lastDetectedFelt: prev.lastDetectedFelt,
+        },
+      });
+      return;
+    }
+
+    const det = detections[di];
+    const errorMm = mmOfTarget[t];
+    const inRange = errorMm <= (prev.locked ? toleranceMm * 1.2 : toleranceMm);
+    const inRangeFrames = inRange ? prev.inRangeFrames + 1 : 0;
+    const locked = prev.locked ? inRange : inRangeFrames >= needFrames;
+    if (locked) lockedCount++;
+    const detPx = projectTable3D(pose, det.u, det.v, pose.ballRadiusM);
+    const nudgeDxPx = projection.sphereCenter.x - detPx.x;
+    const nudgeDyPx = projection.sphereCenter.y - detPx.y;
+    const errorInches = errorMm / 25.4;
+    results.push({
+      ...base,
+      status: locked ? 'locked' : 'close',
+      justLocked: locked && !prev.locked,
+      detectedFelt: { u: det.u, v: det.v },
+      detectedPx: { x: detPx.x, y: detPx.y },
+      errorMm,
+      errorInches,
+      errorBallWidths: errorMm / diameterMm,
+      nudgeDxPx,
+      nudgeDyPx,
+      nudgeText: locked
+        ? 'Locked ✓'
+        : `${directionArrow(nudgeDxPx, nudgeDyPx)} ${errorInches.toFixed(1)}"`,
+      nextMemory: {
+        locked,
+        inRangeFrames,
+        missingFrames: 0,
+        lastDetectedFelt: { u: det.u, v: det.v },
+      },
+    });
+  });
+
+  return {
+    balls: results,
+    lockedCount,
+    totalCount: targetBalls.length,
+    allLocked: targetBalls.length > 0 && lockedCount === targetBalls.length,
+    cloth: sampleTableClothProfile(pixels, w, h, pose, targetBalls),
+    detections,
+  };
+}
+
+/**
+ * A table looks identical turned end-for-end, so a saved layout can come back mirrored through
+ * the centre. Returns true when the balls actually on the table match the layout better the
+ * other way round.
+ */
+export function layoutFitsBetterHalfTurned(
+  targets: ReadonlyArray<{ u: number; v: number }>,
+  detections: ReadonlyArray<{ u: number; v: number }>,
+  pose: { bedWidthM: number; bedHeightM: number; ballRadiusM: number }
+): boolean {
+  if (targets.length === 0 || detections.length === 0) return false;
+  const reach = pose.ballRadiusM * 3;
+  const count = (flip: boolean) => {
+    let n = 0;
+    for (const t of targets) {
+      const tu = flip ? 1 - t.u : t.u;
+      const tv = flip ? 1 - t.v : t.v;
+      for (const d of detections) {
+        if (Math.hypot((d.u - tu) * pose.bedWidthM, (d.v - tv) * pose.bedHeightM) <= reach) {
+          n++;
+          break;
+        }
+      }
+    }
+    return n;
+  };
+  const asIs = count(false);
+  const flipped = count(true);
+  return flipped >= 2 && flipped > asIs + 1;
+}
+
+/**
+ * How brightly the cloth is exposed: median brightness (0-1) of the playing surface and the
+ * share of it that is blown out. Drives the automatic lighting correction.
+ */
+export function measureClothExposure(
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number,
+  pose: TableCameraPose
+): { median: number; clipped: number } | null {
+  const vals: number[] = [];
+  let blown = 0;
+  for (let j = 1; j < 12; j++) {
+    for (let i = 1; i < 24; i++) {
+      const p = projectTable3D(pose, i / 24, j / 12, 0);
+      if (!p.visible) continue;
+      const x = Math.round(p.x);
+      const y = Math.round(p.y);
+      if (x < 0 || y < 0 || x >= w || y >= h) continue;
+      const k = (y * w + x) * 4;
+      const mx = Math.max(pixels[k], pixels[k + 1], pixels[k + 2]);
+      vals.push(mx);
+      if (mx >= 250) blown++;
+    }
+  }
+  if (vals.length < 30) return null;
+  vals.sort((a, b) => a - b);
+  return { median: vals[vals.length >> 1] / 255, clipped: blown / vals.length };
 }
 
 // ---------- Realistic 3D Oblique Live AR Simulator (for Desktop & Off-Table Practice!) ----------

@@ -8,6 +8,8 @@ import {
   Eye,
   EyeOff,
   Grid3X3,
+  Maximize,
+  Minimize,
   MousePointer2,
   Palette,
   Pencil,
@@ -63,6 +65,8 @@ import {
 } from '@/lib/storage';
 import { exportDiagramToPng } from '@/lib/export-png';
 import { describeCueTip } from '@/lib/geometry';
+import { BACK_PRIORITY, useBackDismiss } from '@/lib/back-stack';
+import { SHORT_LANDSCAPE_QUERY, useFullscreen, useMediaQuery } from '@/lib/app-shell';
 import TableCanvas, {
   TABLE_ASSET_SRCS,
   type TableCanvasHandle,
@@ -1102,7 +1106,7 @@ export default function App() {
         ballStyleId: prefs.ballStyleId,
       });
       const url = `${window.location.origin}${window.location.pathname}${hash}`;
-      window.history.replaceState(null, '', hash);
+      window.history.replaceState(window.history.state, '', hash);
       await navigator.clipboard.writeText(url);
       notify('Shareable shot link copied!');
     } catch {
@@ -1145,6 +1149,62 @@ export default function App() {
   const isDrawToolActive = toolMode !== 'move' && toolMode !== 'shoot';
   const hudAutoFaded = isTableInteracting || isRackLifting;
 
+  // Phone held sideways: the Shot Lab moves into the bottom row so nothing covers the table.
+  const shortLandscape = useMediaQuery(SHORT_LANDSCAPE_QUERY);
+  const shotInline = toolMode === 'shoot' && shortLandscape;
+  const shotStacked = toolMode === 'shoot' && !shortLandscape;
+  const fullscreen = useFullscreen();
+
+  // Android Back: step out of whatever is open instead of leaving the app.
+  useBackDismiss(Boolean(activeDrill), handleExitDrill, BACK_PRIORITY.mode);
+  useBackDismiss(
+    toolMode !== 'move',
+    () => {
+      handleSelectTool('move');
+      setDrawTrayOpen(false);
+    },
+    BACK_PRIORITY.mode
+  );
+  useBackDismiss(hudHidden, () => setHudHidden(false), BACK_PRIORITY.mode);
+  useBackDismiss(drawerOpen, () => setDrawerOpen(false));
+  useBackDismiss(radialWheelOpen, () => setRadialWheelOpen(false));
+  useBackDismiss(spinPadOpen, () => setSpinPadOpen(false));
+  useBackDismiss(pendingTextPoint !== null, () => setPendingTextPoint(null));
+
+  const renderShotLab = (inline: boolean) => (
+    <ShotLabBar
+      inline={inline}
+      cueTip={activeFrame.cueTip}
+      ballStyleId={prefs.ballStyleId}
+      hasCueBall={activeFrame.balls.some((b) => b.ballType === 'cue')}
+      simulation={replaySim}
+      currentTime={replayTime}
+      isPlaying={isReplayPlaying}
+      playbackRate={playbackRate}
+      onChangeSpeed={(speed: CueSpeed, speedFine: number) =>
+        updateActiveFrame((f) => ({
+          ...f,
+          cueTip: { ...f.cueTip, speed, speedFine, enabled: true },
+        }))
+      }
+      onOpenSpinPad={() => setSpinPadOpen((v) => !v)}
+      onShoot={handleShoot}
+      onTogglePlay={() => {
+        if (!replaySim) return;
+        if (replayTime >= replaySim.duration - 0.01) setReplayTime(0);
+        setIsReplayPlaying((v) => !v);
+      }}
+      onScrub={(t) => {
+        setIsReplayPlaying(false);
+        setReplayTime(t);
+      }}
+      onCyclePlaybackRate={() => setPlaybackRate((r) => (r === 1 ? 0.5 : r === 0.5 ? 0.25 : 1))}
+      onReAim={clearReplay}
+      onKeepResult={handleKeepSimResult}
+      onSaveAsNextFrame={handleSaveSimAsNextFrame}
+    />
+  );
+
   return (
     <div
       className="h-full w-full overflow-hidden select-none relative"
@@ -1158,9 +1218,13 @@ export default function App() {
         className={`absolute inset-0 z-0 transition-[padding] duration-200 ${
           hudHidden
             ? 'p-1'
-            : activeDrill
-              ? 'pt-[96px] sm:pt-[108px] pb-[64px] md:pb-[70px]'
-              : 'pt-[48px] pb-[62px] md:pt-[52px] md:pb-[74px]'
+            : `${activeDrill ? 'pt-[96px] sm:pt-[108px]' : 'pt-[48px] md:pt-[52px]'} ${
+                shotStacked
+                  ? 'pb-[158px] md:pb-[170px]'
+                  : activeDrill
+                    ? 'pb-[64px] md:pb-[70px]'
+                    : 'pb-[62px] md:pb-[74px]'
+              }`
         }`}
       >
         <TableCanvas
@@ -1404,6 +1468,25 @@ export default function App() {
                 <Download className="w-4 h-4" />
               </button>
 
+              {fullscreen.available && (
+                <button
+                  type="button"
+                  data-testid="fullscreen-button"
+                  onClick={fullscreen.toggle}
+                  title={fullscreen.active ? 'Exit full screen' : 'Full screen'}
+                  aria-label={fullscreen.active ? 'Exit full screen' : 'Full screen'}
+                  className={`w-8 h-7 rounded-xl flex items-center justify-center hover:bg-white/10 ${
+                    fullscreen.active ? 'text-emerald-300' : 'text-zinc-300 hover:text-white'
+                  }`}
+                >
+                  {fullscreen.active ? (
+                    <Minimize className="w-3.5 h-3.5" />
+                  ) : (
+                    <Maximize className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => {
@@ -1574,8 +1657,20 @@ export default function App() {
 
       {/* Interactive Cue-Ball Spin & Speed Popover */}
       {spinPadOpen && (
-        <div className="fixed top-12 right-2.5 sm:right-4 z-40">
+        <div
+          data-testid="spin-pad-backdrop"
+          className="fixed inset-0 z-[29]"
+          onPointerDown={() => setSpinPadOpen(false)}
+        />
+      )}
+      {spinPadOpen && (
+        <div
+          className={`fixed right-2.5 sm:right-4 z-40 ${
+            shortLandscape ? 'top-[max(0.4rem,env(safe-area-inset-top))]' : 'top-12'
+          }`}
+        >
           <CueSpinPad
+            wide={shortLandscape}
             cueTip={activeFrame.cueTip}
             onChange={(nextCueTip: CueTipState) => {
               updateActiveFrame((f) => ({ ...f, cueTip: nextCueTip }));
@@ -1587,7 +1682,12 @@ export default function App() {
 
       {/* Inline Text Callout Input Popover */}
       {pendingTextPoint && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-[2px] px-4">
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/45 backdrop-blur-[2px] px-4"
+          onPointerDown={(e) => {
+            if (e.target === e.currentTarget) setPendingTextPoint(null);
+          }}
+        >
           <form
             onSubmit={handleCommitText}
             className="w-full max-w-xs rounded-2xl bg-zinc-950 border border-white/15 p-3.5 shadow-2xl space-y-2.5"
@@ -1663,44 +1763,13 @@ export default function App() {
           )}
 
           {/* Contextual Pop-Over Tray 2: Physics Shot Lab Bar (in Shoot Mode) */}
-          {toolMode === 'shoot' && (
+          {shotStacked && (
             <div
               className={`w-full pointer-events-auto transition-opacity duration-150 ${
                 isTableInteracting ? 'opacity-20 pointer-events-none' : 'opacity-100'
               }`}
             >
-              <ShotLabBar
-                cueTip={activeFrame.cueTip}
-                ballStyleId={prefs.ballStyleId}
-                hasCueBall={activeFrame.balls.some((b) => b.ballType === 'cue')}
-                simulation={replaySim}
-                currentTime={replayTime}
-                isPlaying={isReplayPlaying}
-                playbackRate={playbackRate}
-                onChangeSpeed={(speed: CueSpeed, speedFine: number) =>
-                  updateActiveFrame((f) => ({
-                    ...f,
-                    cueTip: { ...f.cueTip, speed, speedFine, enabled: true },
-                  }))
-                }
-                onOpenSpinPad={() => setSpinPadOpen((v) => !v)}
-                onShoot={handleShoot}
-                onTogglePlay={() => {
-                  if (!replaySim) return;
-                  if (replayTime >= replaySim.duration - 0.01) setReplayTime(0);
-                  setIsReplayPlaying((v) => !v);
-                }}
-                onScrub={(t) => {
-                  setIsReplayPlaying(false);
-                  setReplayTime(t);
-                }}
-                onCyclePlaybackRate={() =>
-                  setPlaybackRate((r) => (r === 1 ? 0.5 : r === 0.5 ? 0.25 : 1))
-                }
-                onReAim={clearReplay}
-                onKeepResult={handleKeepSimResult}
-                onSaveAsNextFrame={handleSaveSimAsNextFrame}
-              />
+              {renderShotLab(false)}
             </div>
           )}
 
@@ -1723,8 +1792,15 @@ export default function App() {
           )}
 
           {/* Slim Floating Thumb Dock (Balls · Move / Shoot / Draw · Magic Radial Command Wheel) */}
-          <div className="w-full max-w-xl px-2 sm:px-4 flex items-center justify-between gap-1.5 sm:gap-2">
+          <div
+            className={`w-full flex items-center justify-between gap-1.5 sm:gap-2 ${
+              shotInline
+                ? 'pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))]'
+                : 'max-w-xl px-2 sm:px-4'
+            }`}
+          >
             {/* Left: Collapsible Ball Rack Pill */}
+            {!shotInline && (
             <button
               type="button"
               data-testid="toggle-rack-button"
@@ -1762,6 +1838,7 @@ export default function App() {
                 </span>
               )}
             </button>
+            )}
 
             {/* Center: Ultra-Clean 3-Mode Segmented Glass Pill (Move · Shoot · Draw) */}
             <div
@@ -1783,7 +1860,7 @@ export default function App() {
                 }`}
               >
                 <MousePointer2 className="w-3.5 h-3.5 flex-shrink-0" />
-                <span>Move</span>
+                <span className={shotInline ? 'hidden' : ''}>Move</span>
               </button>
 
               <button
@@ -1801,7 +1878,7 @@ export default function App() {
                 }`}
               >
                 <Zap className="w-3.5 h-3.5 flex-shrink-0" />
-                <span>Shoot</span>
+                <span className={shotInline ? 'hidden' : ''}>Shoot</span>
               </button>
 
               <button
@@ -1827,9 +1904,20 @@ export default function App() {
                 }`}
               >
                 <Pencil className="w-3.5 h-3.5 flex-shrink-0" />
-                <span>Draw</span>
+                <span className={shotInline ? 'hidden' : ''}>Draw</span>
               </button>
             </div>
+
+            {/* Sideways phone: the whole Shot Lab lives in this one row */}
+            {shotInline && (
+              <div
+                className={`pointer-events-auto flex-1 min-w-0 transition-opacity duration-150 ${
+                  isTableInteracting ? 'opacity-20 pointer-events-none' : 'opacity-100'
+                }`}
+              >
+                {renderShotLab(true)}
+              </div>
+            )}
 
             {/* Right: Tangent Magic Radial Command Wheel Hub Orb */}
             <div className="pointer-events-auto flex-shrink-0">

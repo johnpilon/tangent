@@ -186,6 +186,25 @@ export function playArLockChime(): void {
   });
 }
 
+/** Parking-sensor style blip while a ball homes in on its spot (closeness 0 = far, 1 = on it) */
+export function playArProximityTick(closeness: number): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+  const c = Math.max(0, Math.min(1, closeness));
+  const osc = ctx.createOscillator();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(520 + 700 * c, now);
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0.0001, now);
+  g.gain.linearRampToValueAtTime(0.07, now + 0.006);
+  g.gain.exponentialRampToValueAtTime(0.0008, now + 0.055);
+  osc.connect(g);
+  g.connect(ctx.destination);
+  osc.start(now);
+  osc.stop(now + 0.07);
+}
+
 export function playSimSoundEvent(ev: SimSoundEvent): void {
   switch (ev.kind) {
     case 'cue':

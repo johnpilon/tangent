@@ -22,6 +22,14 @@ export interface AutoCornerResult {
   autoDetected: boolean;
   /** The cloth outline runs off the edge of the photo, so the whole table is not in frame */
   clipped?: boolean;
+  /** Some corners lie outside the photo: they were extended from the cushion lines that are visible */
+  partial?: boolean;
+  /**
+   * Which pair of sides carries the side pockets (= the long rails), read from the notches the
+   * pockets cut into the cloth: 0 = sides [0-1] and [2-3], 1 = sides [1-2] and [3-0].
+   * Absent when the pockets could not be told apart.
+   */
+  longRailEdge?: 0 | 1;
   /** Cloth colour the winning outline was segmented with */
   clothRgb?: [number, number, number];
   fillRatio?: number;
@@ -459,6 +467,266 @@ function orderQuadClockwise(pts: QuadCorners): QuadCorners {
 }
 
 /**
+ * Long rails have a side pocket halfway along, short rails do not. Look for the bite each side
+ * pocket takes out of the cloth at the (perspective-correct) middle of every edge.
+ */
+function findLongRailEdge(
+  corners: readonly ImagePoint[],
+  compId: Int32Array,
+  comp: number,
+  gw: number,
+  gh: number
+): 0 | 1 | undefined {
+  const centre = intersectLines(
+    lineFromTwoPoints(corners[0], corners[2]),
+    lineFromTwoPoints(corners[1], corners[3])
+  );
+  if (!centre) return undefined;
+
+  const scores: Array<number | null> = [];
+  for (let i = 0; i < 4; i++) {
+    const a = corners[i];
+    const b = corners[(i + 1) % 4];
+    const c = corners[(i + 2) % 4];
+    const d = corners[(i + 3) % 4];
+    const edge = lineFromTwoPoints(a, b);
+    // The two neighbouring sides meet at the vanishing point of the "across" direction
+    const vanish = intersectLines(lineFromTwoPoints(a, d), lineFromTwoPoints(b, c));
+    const across = vanish
+      ? lineFromTwoPoints(centre, vanish)
+      : lineFromTwoPoints(centre, { x: centre.x + (d.x - a.x), y: centre.y + (d.y - a.y) });
+    const mid = intersectLines(edge, across);
+    if (!mid) {
+      scores.push(null);
+      continue;
+    }
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    const toCentre = Math.hypot(centre.x - mid.x, centre.y - mid.y) || 1;
+    const inX = (centre.x - mid.x) / toCentre;
+    const inY = (centre.y - mid.y) / toCentre;
+    const r = Math.max(2, len * 0.024);
+    const px = mid.x + inX * r * 0.7;
+    const py = mid.y + inY * r * 0.7;
+    if (px < r || py < r || px > gw - 1 - r || py > gh - 1 - r) {
+      scores.push(null); // middle of this side is not in the picture
+      continue;
+    }
+    let total = 0;
+    let missing = 0;
+    const ri = Math.ceil(r);
+    for (let dy = -ri; dy <= ri; dy++) {
+      for (let dx = -ri; dx <= ri; dx++) {
+        if (dx * dx + dy * dy > r * r) continue;
+        const x = Math.round(px + dx);
+        const y = Math.round(py + dy);
+        total++;
+        if (compId[y * gw + x] !== comp) missing++;
+      }
+    }
+    scores.push(total > 0 ? missing / total : null);
+  }
+
+  const pairScore = (i: number): number | null => {
+    const s1 = scores[i];
+    const s2 = scores[i + 2];
+    if (s1 === null && s2 === null) return null;
+    return Math.max(s1 ?? 0, s2 ?? 0);
+  };
+  const p0 = pairScore(0);
+  const p1 = pairScore(1);
+  if (p0 === null || p1 === null) return undefined;
+  if (p0 >= 0.35 && p1 <= p0 * 0.5) return 0;
+  if (p1 >= 0.35 && p0 <= p1 * 0.5) return 1;
+  return undefined;
+}
+
+/**
+ * Table that runs off the photo: find the straight cushion edges that ARE visible (ignoring the
+ * stretches where the cloth simply hits the frame border) and intersect them. Needs all four
+ * edges to show at least partly; corners may land outside the picture.
+ */
+function solveQuadFromVisibleEdges(
+  compId: Int32Array,
+  comp: number,
+  compSize: number,
+  gw: number,
+  gh: number
+): { corners: ImagePoint[]; confidence: number; fillRatio: number; visibleArea: number } | null {
+  // Flood the background in from the frame so holes left by balls are not mistaken for edges
+  const outside = new Uint8Array(gw * gh);
+  const queue = new Int32Array(gw * gh);
+  let head = 0;
+  let tail = 0;
+  const seed = (i: number) => {
+    if (!outside[i] && compId[i] !== comp) {
+      outside[i] = 1;
+      queue[tail++] = i;
+    }
+  };
+  for (let x = 0; x < gw; x++) {
+    seed(x);
+    seed((gh - 1) * gw + x);
+  }
+  for (let y = 0; y < gh; y++) {
+    seed(y * gw);
+    seed(y * gw + gw - 1);
+  }
+  while (head < tail) {
+    const cur = queue[head++];
+    const cx = cur % gw;
+    const cy = (cur - cx) / gw;
+    if (cx > 0) seed(cur - 1);
+    if (cx < gw - 1) seed(cur + 1);
+    if (cy > 0) seed(cur - gw);
+    if (cy < gh - 1) seed(cur + gw);
+  }
+
+  let sumX = 0;
+  let sumY = 0;
+  let count = 0;
+  const pts: ImagePoint[] = [];
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      const idx = y * gw + x;
+      if (compId[idx] !== comp) continue;
+      sumX += x;
+      sumY += y;
+      count++;
+      if (x < 3 || y < 3 || x > gw - 4 || y > gh - 4) continue; // glued to the frame: not an edge
+      if (outside[idx - 1] || outside[idx + 1] || outside[idx - gw] || outside[idx + gw]) {
+        pts.push({ x, y });
+      }
+    }
+  }
+  if (count === 0 || pts.length < 40) return null;
+  const cenX = sumX / count;
+  const cenY = sumY / count;
+  const diag = Math.hypot(gw, gh);
+
+  // Sequential RANSAC (fixed seed: same photo -> same answer)
+  let rng = 0x2f6e2b1;
+  const rnd = () => {
+    rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0;
+    return rng / 4294967296;
+  };
+  const minSupport = Math.max(10, pts.length * 0.05);
+  const found: Array<{ line: Line2D; support: number }> = [];
+  let remaining = pts;
+
+  for (let round = 0; round < 7 && found.length < 4 && remaining.length >= minSupport; round++) {
+    let best: Line2D | null = null;
+    let bestCount = 0;
+    for (let it = 0; it < 240; it++) {
+      const a = remaining[Math.floor(rnd() * remaining.length)];
+      const b = remaining[Math.floor(rnd() * remaining.length)];
+      if (Math.hypot(a.x - b.x, a.y - b.y) < diag * 0.05) continue;
+      const ln = lineFromTwoPoints(a, b);
+      let c = 0;
+      for (let i = 0; i < remaining.length; i++) {
+        const p = remaining[i];
+        if (Math.abs(ln.nx * p.x + ln.ny * p.y + ln.d) < 1.3) c++;
+      }
+      if (c > bestCount) {
+        bestCount = c;
+        best = ln;
+      }
+    }
+    if (!best || bestCount < minSupport) break;
+
+    const candidate: Line2D = best;
+    const inliers = remaining.filter(
+      (p) => Math.abs(candidate.nx * p.x + candidate.ny * p.y + candidate.d) < 2
+    );
+    let line = fitLineRobust(inliers, candidate);
+    // Outward normal: the cloth centroid sits on the negative side
+    if (line.nx * cenX + line.ny * cenY + line.d > 0) {
+      line = { nx: -line.nx, ny: -line.ny, d: -line.d };
+    }
+    remaining = remaining.filter((p) => Math.abs(line.nx * p.x + line.ny * p.y + line.d) >= 3);
+
+    // The visible stretch must be long enough to trust its direction
+    let tMin = Infinity;
+    let tMax = -Infinity;
+    for (const p of inliers) {
+      const t = -line.ny * p.x + line.nx * p.y;
+      if (t < tMin) tMin = t;
+      if (t > tMax) tMax = t;
+    }
+    if (tMax - tMin < diag * 0.1) continue;
+
+    // Same cushion found twice (e.g. either side of a side pocket)?
+    const duplicate = found.some((f) => {
+      const dot = f.line.nx * line.nx + f.line.ny * line.ny;
+      const gap = Math.abs(
+        f.line.nx * cenX + f.line.ny * cenY + f.line.d - (line.nx * cenX + line.ny * cenY + line.d)
+      );
+      return dot > 0.96 && gap < diag * 0.05;
+    });
+    if (duplicate) continue;
+    found.push({ line, support: inliers.length });
+  }
+  if (found.length < 4) return null;
+
+  // Walk the four edges clockwise by the direction their outward normals point
+  found.sort(
+    (a, b) => Math.atan2(a.line.ny, a.line.nx) - Math.atan2(b.line.ny, b.line.nx)
+  );
+  const corners: ImagePoint[] = [];
+  for (let i = 0; i < 4; i++) {
+    const l1 = found[i].line;
+    const l2 = found[(i + 1) % 4].line;
+    const sinAngle = Math.abs(l1.nx * l2.ny - l1.ny * l2.nx);
+    if (sinAngle < 0.2) return null; // neighbouring edges nearly parallel
+    const inter = intersectLines(l1, l2);
+    if (!inter) return null;
+    if (inter.x < -2.5 * gw || inter.x > 3.5 * gw || inter.y < -2.5 * gh || inter.y > 3.5 * gh) {
+      return null;
+    }
+    corners.push(inter);
+  }
+
+  // Convex, and at least two real corners actually in the picture
+  let inFrame = 0;
+  for (let i = 0; i < 4; i++) {
+    const a = corners[i];
+    const b = corners[(i + 1) % 4];
+    const c = corners[(i + 2) % 4];
+    const cross = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (cross <= 0) return null;
+    if (a.x >= 0 && a.x <= gw - 1 && a.y >= 0 && a.y <= gh - 1) inFrame++;
+  }
+  if (inFrame < 2) return null;
+
+  // How well does the quad explain the cloth we can see?
+  const inQuad = (x: number, y: number) => {
+    for (let i = 0; i < 4; i++) {
+      const l = found[i].line;
+      if (l.nx * x + l.ny * y + l.d > 1.5) return false;
+    }
+    return true;
+  };
+  let visibleArea = 0;
+  let clothInside = 0;
+  for (let y = 0; y < gh; y++) {
+    for (let x = 0; x < gw; x++) {
+      const isComp = compId[y * gw + x] === comp;
+      if (inQuad(x, y)) {
+        visibleArea++;
+        if (isComp) clothInside++;
+      }
+    }
+  }
+  if (visibleArea < gw * gh * 0.08) return null;
+  const fillRatio = Math.min(1, clothInside / visibleArea);
+  const containment = clothInside / compSize;
+  if (containment < 0.9) return null;
+  const supportSum = found.reduce((acc, f) => acc + f.support, 0);
+  const coverage = Math.min(1, supportSum / Math.max(40, pts.length * 0.6));
+  const confidence = Number((0.45 * fillRatio + 0.55 * coverage).toFixed(2)) * 0.95;
+  return { corners, confidence, fillRatio, visibleArea };
+}
+
+/**
  * Automatic high-precision 4-corner detector for skewed/rotated pool table photos:
  * 1. Multi-patch medoid cloth color estimation (immune to balls in the center)
  * 2. Largest central connected cloth region (ignores background clutter)
@@ -551,7 +819,9 @@ function detectCornersForCloth(
         clothS > 0.18
           ? hueDiff(ph, clothH) < 26 &&
             ps > Math.max(0.12, clothS * 0.42) &&
-            pv > Math.max(0.1, clothV * 0.32) &&
+            // Cushion tops sit in the lamp's shadow in a dim room: accept much darker cloth there,
+            // but only if it is still strongly cloth-coloured (pocket holes are dark AND greyish)
+            pv > (ps >= clothS * 0.75 ? Math.max(0.05, clothV * 0.18) : Math.max(0.1, clothV * 0.32)) &&
             pv < Math.min(0.98, clothV * 1.65)
           : Math.hypot(r - clothRgb[0], g - clothRgb[1], b - clothRgb[2]) < 38;
       if (isCloth) mask[y * gw + x] = 1;
@@ -697,10 +967,7 @@ function detectCornersForCloth(
       inter.y >= -gh * 0.05 &&
       inter.y <= gh * 1.05
     ) {
-      refinedGrid.push({
-        x: Math.max(0, Math.min(gw - 1, inter.x)),
-        y: Math.max(0, Math.min(gh - 1, inter.y)),
-      });
+      refinedGrid.push({ x: inter.x, y: inter.y });
     } else {
       refinedGrid.push(hullPt);
     }
@@ -742,13 +1009,52 @@ function detectCornersForCloth(
       cornersOnBorder++;
     }
   }
+  // A table that is fully in view never has cloth on the very edge of the photo
   const clipped =
     borderPts > boundary.length * 0.1 ||
-    frameTouch > boundary.length * 0.1 ||
+    frameTouch >= Math.max(4, Math.round((gw + gh) * 0.012)) ||
     cornersOnBorder >= 2;
+
+  if (clipped) {
+    // The table does not fit in the photo. If all four cushion edges are still partly visible,
+    // extend them to where they meet: the pockets, even the ones outside the picture.
+    const ext = solveQuadFromVisibleEdges(compId, bestComp, bestCompSize, gw, gh);
+    if (ext) {
+      const extCorners = orderQuadClockwise([
+        { x: ext.corners[0].x * invScaleX, y: ext.corners[0].y * invScaleY },
+        { x: ext.corners[1].x * invScaleX, y: ext.corners[1].y * invScaleY },
+        { x: ext.corners[2].x * invScaleX, y: ext.corners[2].y * invScaleY },
+        { x: ext.corners[3].x * invScaleX, y: ext.corners[3].y * invScaleY },
+      ]);
+      return {
+        corners: extCorners,
+        longRailEdge: findLongRailEdge(
+          extCorners.map((c) => ({ x: c.x / invScaleX, y: c.y / invScaleY })),
+          compId,
+          bestComp,
+          gw,
+          gh
+        ),
+        confidence: ext.confidence,
+        autoDetected: ext.confidence >= 0.55,
+        clipped: false,
+        partial: true,
+        clothRgb,
+        fillRatio: ext.fillRatio,
+        areaFrac: ext.visibleArea / (gw * gh),
+      };
+    }
+  }
 
   return {
     corners: ordered,
+    longRailEdge: findLongRailEdge(
+      ordered.map((c) => ({ x: c.x / invScaleX, y: c.y / invScaleY })),
+      compId,
+      bestComp,
+      gw,
+      gh
+    ),
     confidence,
     autoDetected: confidence >= 0.55 && !clipped,
     clipped,
@@ -973,6 +1279,44 @@ export interface RawCandidate {
   colorCount: number;
   /** Fraction of the disc that is a saturated colour (not white, not black) */
   colorRatio: number;
+  /** Exposure-independent summary used to name the ball (see summariseBallColour) */
+  tone?: BallTone;
+}
+
+/**
+ * How a ball looks, in terms that survive dim bars and blown-out phone cameras: everything is
+ * measured relative to the ball's own brightest and most colourful pixels.
+ */
+export interface BallTone {
+  /** Median brightness (0-1) of the whole disc */
+  vMed: number;
+  /** Median saturation of the lit part of the ball */
+  sMed: number;
+  /** 90th percentile saturation: how colourful its most colourful part is */
+  sHi: number;
+  /** Hue / saturation / brightness of the colourful part only (ignores highlights and numbers) */
+  hue: number;
+  sTop: number;
+  vTop: number;
+  /** Two-tone test: share of lit pixels in the pale group, how far apart the groups are, and how cleanly they split */
+  paleFrac: number;
+  paleSat: number;
+  toneGap: number;
+  split: number;
+  /**
+   * Share of the ball's outer rim that is strongly coloured. A stripe with a white cap pointing
+   * at the camera looks white in the middle but keeps a coloured rim; a cue ball does not.
+   */
+  rimColourFrac: number;
+  /** Raw lit samples laid out around the ball, for the stripe test (which needs the cue ball's white first) */
+  px: {
+    h: Float32Array;
+    s: Float32Array;
+    sector: Uint8Array;
+    /** Distance from the ball centre, 0 (centre) to 1 (silhouette edge) */
+    rad: Float32Array;
+    total: number;
+  };
 }
 
 /** Cloth colour sample used by the ball/cloth pixel test */
@@ -1040,13 +1384,19 @@ cx: number,
 cy: number,
 radius: number,
 area: number,
-expectedArea: number
+expectedArea: number,
+/** Hue of the cloth here, so cloth showing at the very edge of the ball is not read as ball colour */
+clothHue?: number
 ): RawCandidate | null {
   const rScan = Math.max(3, Math.floor(radius * 0.84));
   let sumR = 0, sumG = 0, sumB = 0, total = 0;
   let whiteCount = 0;
   let darkCount = 0;
   let colorSin = 0, colorCos = 0, colorS = 0, colorV = 0, colorCount = 0;
+  const hs: number[] = [];
+  const ss: number[] = [];
+  const vs: number[] = [];
+  const offs: number[] = [];
 
   for (let dy = -rScan; dy <= rScan; dy++) {
     const py = Math.round(cy + dy);
@@ -1065,6 +1415,10 @@ expectedArea: number
       total++;
 
       const [ph, ps, pv] = rgbToHsv(r, g, b);
+      hs.push(ph);
+      ss.push(ps);
+      vs.push(pv);
+      offs.push(dx, dy);
       if (pv > 0.72 && ps < 0.24) {
         whiteCount++;
       } else if (pv < 0.2 || (pv < 0.23 && ps < 0.45)) {
@@ -1082,6 +1436,26 @@ expectedArea: number
   }
 
   if (total < 12) return null;
+
+  // Extra ring out to the silhouette, only for the stripe test: a stripe's white caps are widest
+  // right at the edge of the ball, outside the conservative disc used for the colour itself.
+  const rWide = Math.max(rScan + 1, Math.round(radius * 0.95));
+  const ring: number[] = [];
+  for (let dy = -rWide; dy <= rWide; dy++) {
+    const py = Math.round(cy + dy);
+    if (py < 0 || py >= h) continue;
+    for (let dx = -rWide; dx <= rWide; dx++) {
+      const d2 = dx * dx + dy * dy;
+      if (d2 <= rScan * rScan || d2 > rWide * rWide) continue;
+      const px = Math.round(cx + dx);
+      if (px < 0 || px >= w) continue;
+      const pIdx = (py * w + px) * 4;
+      const [ph, ps, pv] = rgbToHsv(pixels[pIdx], pixels[pIdx + 1], pixels[pIdx + 2]);
+      if (clothHue !== undefined && ps > 0.22 && hueDiff(ph, clothHue) < 24) continue;
+      ring.push(ph, ps, pv, dx, dy);
+    }
+  }
+
   let colorH = (Math.atan2(colorSin, colorCos) * 180) / Math.PI;
   if (colorH < 0) colorH += 360;
 
@@ -1098,7 +1472,415 @@ expectedArea: number
     colorV: colorCount > 0 ? colorV / colorCount : 0,
     colorCount,
     colorRatio: colorCount / total,
+    tone: summariseBallColour(hs, ss, vs, offs, rWide, ring),
   };
+}
+
+const STRIPE_SECTORS = 12;
+
+function summariseBallColour(
+  hs: number[],
+  ss: number[],
+  vs: number[],
+  offs: number[],
+  /** Radius of the widest sample (the silhouette edge) */
+  rWide: number,
+  /** Samples between the colour disc and the silhouette: h, s, v, dx, dy repeated */
+  ring: number[]
+): BallTone {
+  const n = vs.length;
+  const sortedV = [...vs].sort((a, b) => a - b);
+  const vMed = sortedV[n >> 1];
+  const vHi = sortedV[Math.min(n - 1, Math.floor(n * 0.9))];
+
+  // "Lit" pixels: skip the ball's own shadowed underside, where colour is unreliable
+  const litS: number[] = [];
+  const pxH: number[] = [];
+  const pxS: number[] = [];
+  const pxSector: number[] = [];
+  const pxRad: number[] = [];
+  const addSample = (hh: number, sv: number, dx: number, dy: number) => {
+    let ang = Math.atan2(dy, dx);
+    if (ang < 0) ang += Math.PI * 2;
+    pxH.push(hh);
+    pxS.push(sv);
+    pxSector.push(Math.min(STRIPE_SECTORS - 1, Math.floor((ang / (Math.PI * 2)) * STRIPE_SECTORS)));
+    pxRad.push(Math.min(1, Math.hypot(dx, dy) / Math.max(1, rWide)));
+  };
+  for (let i = 0; i < n; i++) {
+    if (vs[i] < vHi * 0.6) continue;
+    litS.push(ss[i]);
+    addSample(hs[i], ss[i], offs[i * 2], offs[i * 2 + 1]);
+  }
+  for (let i = 0; i + 4 < ring.length; i += 5) {
+    if (ring[i + 2] < vHi * 0.6) continue;
+    addSample(ring[i], ring[i + 1], ring[i + 3], ring[i + 4]);
+  }
+  litS.sort((a, b) => a - b);
+  const m = Math.max(1, litS.length);
+  const sMed = litS[m >> 1] ?? 0;
+  const sHi = litS[Math.min(m - 1, Math.floor(m * 0.9))] ?? 0;
+
+  // Colourful part: the most saturated pixels, away from highlights and the number circle
+  const sCut = Math.max(0.2, sHi * 0.62);
+  let cs = 0, sn = 0, sumS = 0, sumV = 0, cnt = 0;
+  for (let i = 0; i < n; i++) {
+    if (ss[i] < sCut || vs[i] < vHi * 0.45) continue;
+    const rad = (hs[i] * Math.PI) / 180;
+    cs += Math.cos(rad) * ss[i];
+    sn += Math.sin(rad) * ss[i];
+    sumS += ss[i];
+    sumV += vs[i];
+    cnt++;
+  }
+  // Strongly coloured part of the rim
+  let rcs = 0, rsn = 0, rSumS = 0, rSumV = 0, rCnt = 0, rLit = 0;
+  for (let i = 0; i + 4 < ring.length; i += 5) {
+    if (ring[i + 2] < vHi * 0.45) continue;
+    rLit++;
+    if (ring[i + 1] < Math.max(0.42, sHi + 0.18)) continue;
+    const rad = (ring[i] * Math.PI) / 180;
+    rcs += Math.cos(rad) * ring[i + 1];
+    rsn += Math.sin(rad) * ring[i + 1];
+    rSumS += ring[i + 1];
+    rSumV += ring[i + 2];
+    rCnt++;
+  }
+  const rimColourFrac = rLit >= 6 ? rCnt / rLit : 0;
+  // A ball that is white all through the middle takes its colour from the rim
+  if (cnt < n * 0.1 && rCnt >= 4 && rimColourFrac >= 0.15) {
+    cs = rcs;
+    sn = rsn;
+    sumS = rSumS;
+    sumV = rSumV;
+    cnt = rCnt;
+  }
+  let hue = (Math.atan2(sn, cs) * 180) / Math.PI;
+  if (hue < 0) hue += 360;
+
+  // Two-tone (stripe) test: best split of the lit saturations into a pale and a colourful group
+  let paleFrac = 0, paleSat = 0, toneGap = 0, split = 0;
+  if (litS.length >= 12) {
+    const prefix = new Float64Array(litS.length + 1);
+    for (let i = 0; i < litS.length; i++) prefix[i + 1] = prefix[i] + litS[i];
+    const totalSum = prefix[litS.length];
+    const mean = totalSum / litS.length;
+    let varTotal = 0;
+    for (let i = 0; i < litS.length; i++) varTotal += (litS[i] - mean) * (litS[i] - mean);
+    varTotal /= litS.length;
+    let bestBetween = 0;
+    let bestK = 0;
+    for (let k = 2; k < litS.length - 2; k++) {
+      const w0 = k / litS.length;
+      const m0 = prefix[k] / k;
+      const m1 = (totalSum - prefix[k]) / (litS.length - k);
+      const between = w0 * (1 - w0) * (m1 - m0) * (m1 - m0);
+      if (between > bestBetween) {
+        bestBetween = between;
+        bestK = k;
+      }
+    }
+    if (bestK > 0 && varTotal > 1e-6) {
+      paleFrac = bestK / litS.length;
+      paleSat = prefix[bestK] / bestK;
+      toneGap = (totalSum - prefix[bestK]) / (litS.length - bestK) - paleSat;
+      split = bestBetween / varTotal;
+    }
+  }
+
+  return {
+    vMed,
+    sMed,
+    sHi,
+    hue,
+    sTop: cnt > 0 ? sumS / cnt : 0,
+    vTop: cnt > 0 ? sumV / cnt : vMed,
+    paleFrac,
+    paleSat,
+    toneGap,
+    split,
+    rimColourFrac,
+    px: {
+      h: Float32Array.from(pxH),
+      s: Float32Array.from(pxS),
+      sector: Uint8Array.from(pxSector),
+      rad: Float32Array.from(pxRad),
+      total: n,
+    },
+  };
+}
+
+/**
+ * 0 = solid, 1 = stripe.
+ *
+ * A stripe is half white. How that shows depends on which way the ball happens to face:
+ *  - band towards the camera: white caps on two opposite sides of the rim;
+ *  - a cap towards the camera: a big white middle with colour round the edge;
+ *  - in between: one wide white cap and plenty of white overall.
+ * A solid shows white only as a small number circle and a lamp highlight.
+ * `white` describes the cue ball in this light, so cream-under-bar-lights still counts as white.
+ * Rim pixels that are neither white nor the ball's own colour (cloth showing at the edge) are ignored.
+ */
+function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): number {
+  const { h, s, sector, rad } = tone.px;
+  const sMax = white ? Math.max(0.2, white.s + 0.1) : 0.24;
+  const tinted = white !== null && white.s > 0.2;
+  // Under warm light "white" is itself tinted, so a pale pixel of another hue is ball colour.
+  const colourMin = tinted ? 0.15 : sMax;
+  const secWhite = new Float32Array(STRIPE_SECTORS);
+  const secAll = new Float32Array(STRIPE_SECTORS);
+  let whiteCount = 0;
+  let colourCount = 0;
+  for (let i = 0; i < s.length; i++) {
+    let isWhite = s[i] <= sMax;
+    if (isWhite && tinted && s[i] >= 0.15 && hueDiff(h[i], white!.hue) > 20) isWhite = false;
+    // Ball colour: saturated and the ball's own hue. Anything else (cloth at the very edge,
+    // washed-out blends) says nothing either way.
+    const isColour = !isWhite && s[i] > colourMin && hueDiff(h[i], tone.hue) <= 40;
+    if (!isWhite && !isColour) continue;
+    if (rad[i] <= 0.9) {
+      if (isWhite) whiteCount++;
+      else colourCount++;
+    }
+    if (rad[i] >= 0.66) {
+      secAll[sector[i]]++;
+      if (isWhite) secWhite[sector[i]]++;
+    }
+  }
+  const known = whiteCount + colourCount;
+  const whiteFrac = known > 0 ? whiteCount / known : 0;
+
+  // Which stretches of the rim are white? (smoothed over neighbouring sectors)
+  const isWhiteSector = new Array<boolean>(STRIPE_SECTORS).fill(false);
+  for (let k = 0; k < STRIPE_SECTORS; k++) {
+    const a = (k + STRIPE_SECTORS - 1) % STRIPE_SECTORS;
+    const b = (k + 1) % STRIPE_SECTORS;
+    const all = secAll[k] + 0.5 * (secAll[a] + secAll[b]);
+    const wh = secWhite[k] + 0.5 * (secWhite[a] + secWhite[b]);
+    isWhiteSector[k] = all >= 2 && wh / all >= 0.45;
+  }
+  // Runs of white sectors round the rim: [start, length]
+  const runs: Array<[number, number]> = [];
+  const allWhite = isWhiteSector.every(Boolean);
+  if (allWhite) {
+    runs.push([0, STRIPE_SECTORS]);
+  } else {
+    for (let k = 0; k < STRIPE_SECTORS; k++) {
+      const prev = (k + STRIPE_SECTORS - 1) % STRIPE_SECTORS;
+      if (!isWhiteSector[k] || isWhiteSector[prev]) continue;
+      let len = 0;
+      while (len < STRIPE_SECTORS && isWhiteSector[(k + len) % STRIPE_SECTORS]) len++;
+      runs.push([k, len]);
+    }
+  }
+  runs.sort((x, y) => y[1] - x[1]);
+  const longest = runs.length > 0 ? runs[0][1] : 0;
+
+  // Two caps on roughly opposite sides of the rim
+  let byCaps = 0;
+  if (runs.length >= 2) {
+    const mid = (r: [number, number]) => (r[0] + (r[1] - 1) / 2) % STRIPE_SECTORS;
+    let gap = Math.abs(mid(runs[0]) - mid(runs[1]));
+    gap = Math.min(gap, STRIPE_SECTORS - gap);
+    if (gap >= STRIPE_SECTORS / 3 && whiteFrac >= 0.14) byCaps = 1;
+  }
+  // A lot of white however it is arranged
+  const byArea = Math.max(0, Math.min(1, (whiteFrac - 0.42) / 0.16));
+  // One wide cap reaching the rim plus a fair amount of white: more than a number circle shows
+  const byOneCap =
+    longest >= 3 ? Math.max(0, Math.min(0.75, ((whiteFrac - 0.26) / 0.14) * 0.75)) : 0;
+
+  return Math.max(byCaps, byArea, byOneCap);
+}
+
+/** Colours each numbered pool ball can be. Sets differ: TV sets use a pink 4/12 and a tan 7/15. */
+const POOL_TONE_PROTOS: ReadonlyArray<{
+  solid: BallType;
+  stripe: BallType;
+  looks: ReadonlyArray<{ h: number; s: number; v: number }>;
+}> = [
+  { solid: '1', stripe: '9', looks: [{ h: 52, s: 0.9, v: 1.05 }] },
+  { solid: '2', stripe: '10', looks: [{ h: 220, s: 0.85, v: 0.65 }] },
+  {
+    solid: '3',
+    stripe: '11',
+    looks: [
+      { h: 1, s: 0.88, v: 0.9 },
+      { h: 345, s: 0.88, v: 0.9 }, // TV sets lean towards magenta
+    ],
+  },
+  {
+    solid: '4',
+    stripe: '12',
+    looks: [
+      { h: 278, s: 0.7, v: 0.55 },
+      { h: 2, s: 0.5, v: 1.05 }, // TV pink
+    ],
+  },
+  { solid: '5', stripe: '13', looks: [{ h: 17, s: 0.86, v: 1.0 }] },
+  { solid: '6', stripe: '14', looks: [{ h: 150, s: 0.8, v: 0.55 }] },
+  {
+    solid: '7',
+    stripe: '15',
+    looks: [
+      { h: 356, s: 0.8, v: 0.5 }, // maroon
+      { h: 32, s: 0.66, v: 0.8 }, // TV tan
+    ],
+  },
+];
+
+/** Minimum-cost one-to-one assignment (rows <= cols). Returns the column chosen for each row. */
+function assignMinCost(cost: number[][]): number[] {
+  const n = cost.length;
+  if (n === 0) return [];
+  const m = cost[0].length;
+  const u = new Float64Array(n + 1);
+  const v = new Float64Array(m + 1);
+  const p = new Int32Array(m + 1);
+  const way = new Int32Array(m + 1);
+  for (let i = 1; i <= n; i++) {
+    p[0] = i;
+    let j0 = 0;
+    const minv = new Float64Array(m + 1).fill(Infinity);
+    const used = new Uint8Array(m + 1);
+    do {
+      used[j0] = 1;
+      const i0 = p[j0];
+      let delta = Infinity;
+      let j1 = 0;
+      for (let j = 1; j <= m; j++) {
+        if (used[j]) continue;
+        const cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
+        if (cur < minv[j]) {
+          minv[j] = cur;
+          way[j] = j0;
+        }
+        if (minv[j] < delta) {
+          delta = minv[j];
+          j1 = j;
+        }
+      }
+      for (let j = 0; j <= m; j++) {
+        if (used[j]) {
+          u[p[j]] += delta;
+          v[j] -= delta;
+        } else {
+          minv[j] -= delta;
+        }
+      }
+      j0 = j1;
+    } while (p[j0] !== 0);
+    do {
+      const j1 = way[j0];
+      p[j0] = p[j1];
+      j0 = j1;
+    } while (j0 !== 0);
+  }
+  const result = new Array<number>(n).fill(-1);
+  for (let j = 1; j <= m; j++) if (p[j] > 0) result[p[j] - 1] = j - 1;
+  return result;
+}
+
+/**
+ * Name pool balls from their tones. Works on the whole table at once: the darkest ball is the 8,
+ * the least colourful is the cue ball, and the rest are matched to numbers so that the TOTAL
+ * colour mismatch is smallest (an orange and a tan ball are told apart by comparing them with
+ * each other, not with fixed thresholds that a bright or dim photo would break).
+ */
+function namePoolBallsByTone(
+  cands: readonly RawCandidate[],
+  clothV: number | undefined
+): { types: BallType[]; conf: number[] } | null {
+  if (cands.some((c) => !c.tone)) return null;
+  const tones = cands.map((c) => c.tone!);
+  const n = cands.length;
+  const types = new Array<BallType | null>(n).fill(null);
+  const conf = new Array<number>(n).fill(0.6);
+
+  // 8-ball: far darker than the cloth it sits on
+  let eight = -1;
+  for (let i = 0; i < n; i++) {
+    const t = tones[i];
+    const dark = clothV !== undefined ? t.vMed < clothV * 0.45 && t.vMed < 0.42 : t.vMed < 0.2;
+    if (dark && (eight < 0 || t.vMed < tones[eight].vMed)) eight = i;
+  }
+  if (eight >= 0) {
+    types[eight] = '8';
+    conf[eight] = 0.92;
+  }
+
+  // Cue ball: the least colourful ball (white, or cream under warm light)
+  let cue = -1;
+  let cueScore = Infinity;
+  for (let i = 0; i < n; i++) {
+    if (i === eight) continue;
+    const t = tones[i];
+    if (t.sHi >= 0.64 || t.sMed >= 0.55 || t.rimColourFrac >= 0.2) continue;
+    // Least colourful wins; between two near-white balls the brighter one is the cue
+    const score = t.sHi - 0.25 * t.vMed + t.rimColourFrac;
+    if (cue < 0 || score < cueScore) {
+      cue = i;
+      cueScore = score;
+    }
+  }
+  if (cue >= 0) {
+    types[cue] = 'cue';
+    conf[cue] = Math.max(0.6, Math.min(0.99, 1 - tones[cue].sHi));
+  }
+  const white = cue >= 0 ? { s: tones[cue].sMed, hue: tones[cue].hue } : null;
+
+  const rest: number[] = [];
+  for (let i = 0; i < n; i++) if (types[i] === null) rest.push(i);
+  if (rest.length > 0) {
+    // Brightness relative to the other coloured balls (so exposure cancels out)
+    const vTops = rest.map((i) => tones[i].vTop).sort((a, b) => a - b);
+    const vRef = rest.length >= 3 ? vTops[Math.floor(vTops.length * 0.6)] : 0;
+
+    const labels: Array<{ type: BallType; stripe: boolean; proto: number }> = [];
+    POOL_TONE_PROTOS.forEach((pr, k) => {
+      labels.push({ type: pr.solid, stripe: false, proto: k });
+      labels.push({ type: pr.stripe, stripe: true, proto: k });
+    });
+
+    const cost = rest.map((i) => {
+      const t = tones[i];
+      const stripey = stripeScore(t, white);
+      // With too few balls to compare, fall back to plain brightness
+      const vRel = vRef > 0 ? t.vTop / vRef : t.vTop / 0.92;
+      return labels.map((lab) => {
+        let best = Infinity;
+        for (const look of POOL_TONE_PROTOS[lab.proto].looks) {
+          const d =
+            hueDiff(t.hue, look.h) * 1.3 +
+            Math.abs(t.sTop - look.s) * 26 +
+            Math.abs(vRel - look.v) * 22;
+          if (d < best) best = d;
+        }
+        // Soft, so two balls of one colour sort themselves: the whiter one takes the stripe
+        return best + 34 * (lab.stripe ? 1 - stripey : stripey);
+      });
+    });
+
+    const fallback: BallType[] = [
+      '1', '2', '3', '4', '5', '6', '7', '9', '10', '11', '12', '13', '14', '15',
+    ];
+    const usable = rest.slice(0, labels.length);
+    const picked = assignMinCost(cost.slice(0, labels.length));
+    const taken = new Set<BallType>();
+    usable.forEach((i, row) => {
+      const lab = labels[picked[row]];
+      types[i] = lab.type;
+      taken.add(lab.type);
+      conf[i] = Math.max(0.5, Math.min(0.95, 1 - cost[row][picked[row]] / 150));
+    });
+    // More balls than a set holds (false detections): give them any spare name
+    for (const i of rest.slice(labels.length)) {
+      types[i] = fallback.find((t) => !taken.has(t)) ?? '1';
+      conf[i] = 0.4;
+    }
+  }
+
+  return { types: types as BallType[], conf };
 }
 
 /**
@@ -1108,10 +1890,37 @@ expectedArea: number
 export function classifyBallCandidates(
   kept: readonly RawCandidate[],
   isSnooker: boolean,
-  toUv: (c: RawCandidate) => { u: number; v: number }
+  toUv: (c: RawCandidate) => { u: number; v: number },
+  /** Typical cloth brightness (0-1) where the balls sit: lets the 8-ball be judged against it */
+  clothV?: number
 ): DetectedBall[] {
   const results: DetectedBall[] = [];
   const usedPoolTypes = new Set<BallType>();
+
+  if (!isSnooker) {
+    const named = namePoolBallsByTone(kept, clothV);
+    if (named) {
+      const stamp = Date.now();
+      // Cue first, as callers expect
+      const order = kept.map((_, i) => i).sort((a, b) => {
+        const ca = named.types[a] === 'cue' ? 0 : 1;
+        const cb = named.types[b] === 'cue' ? 0 : 1;
+        return ca - cb || a - b;
+      });
+      return order.map((i) => {
+        const c = kept[i];
+        const uv = toUv(c);
+        return {
+          id: `scan-${named.types[i]}-${i}-${stamp}`,
+          ballType: named.types[i],
+          u: Number(uv.u.toFixed(4)),
+          v: Number(uv.v.toFixed(4)),
+          confidence: Number(named.conf[i].toFixed(2)),
+          meanRgb: c.meanRgb,
+        };
+      });
+    }
+  }
 
   // Identify Cue Ball first (highest pure-white coverage with low chroma)
   let cueIdx = -1;
@@ -1462,7 +2271,13 @@ export function detectBallsFromWarpedPixels(
   }
 
   // 5. Classify detected balls cleanly (unique assignment in Pool; multi-red in Snooker)
-  return classifyBallCandidates(kept, Boolean(spec.isSnooker), (c) => ({ u: c.cx / w, v: c.cy / h }));
+  const clothVs = tileCloth.map((t) => t.v).sort((x, y) => x - y);
+  return classifyBallCandidates(
+    kept,
+    Boolean(spec.isSnooker),
+    (c) => ({ u: c.cx / w, v: c.cy / h }),
+    clothVs[clothVs.length >> 1]
+  );
 }
 
 // ---------- Before / After Drill Outcome Grader ----------

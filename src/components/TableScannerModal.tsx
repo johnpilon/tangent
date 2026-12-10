@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { BACK_PRIORITY, useBackDismiss } from '@/lib/back-stack';
 import {
   Camera,
   Check,
@@ -41,7 +42,7 @@ import {
   tableQuadAtHeight,
   type TableCameraPose,
 } from '@/lib/ar-pose';
-import { detectBallsInCameraFrame } from '@/lib/ar-spotter';
+import { detectBallsInCameraFrame, squareUpWarpedPhoto } from '@/lib/ar-spotter';
 import Ball from './Ball';
 
 const POOL_TYPES: BallType[] = [
@@ -160,22 +161,36 @@ export default function TableScannerModal({
       );
       if (!warped) return false;
 
-      const wCanvas = document.createElement('canvas');
-      wCanvas.width = WARP_WIDTH;
-      wCanvas.height = WARP_HEIGHT;
-      const wCtx = wCanvas.getContext('2d')!;
-      const outImgData = new ImageData(new Uint8ClampedArray(warped), WARP_WIDTH, WARP_HEIGHT);
-      wCtx.putImageData(outImgData, 0, 0);
-
-      setWarpedPixels(warped);
-      setWarpedDataUrl(wCanvas.toDataURL('image/jpeg', 0.92));
-
       const matchedCloth = detectClothColorPreset(warped, WARP_WIDTH, WARP_HEIGHT);
       setDetectedCloth(matchedCloth);
 
       const detected = pose
         ? detectBallsInCameraFrame(srcData.data, srcCanvas.width, srcCanvas.height, pose, sens)
         : detectBallsFromWarpedPixels(warped, WARP_WIDTH, WARP_HEIGHT, tableSizeId, sens);
+
+      // Flattening smears each ball into a streak: tidy the picture so balls are round again
+      const shown = new Uint8ClampedArray(warped);
+      if (pose) {
+        squareUpWarpedPhoto(
+          srcData.data,
+          srcCanvas.width,
+          srcCanvas.height,
+          pose,
+          shown,
+          WARP_WIDTH,
+          WARP_HEIGHT,
+          detected
+        );
+      }
+      const wCanvas = document.createElement('canvas');
+      wCanvas.width = WARP_WIDTH;
+      wCanvas.height = WARP_HEIGHT;
+      const wCtx = wCanvas.getContext('2d')!;
+      wCtx.putImageData(new ImageData(shown, WARP_WIDTH, WARP_HEIGHT), 0, 0);
+
+      setWarpedPixels(warped);
+      setWarpedDataUrl(wCanvas.toDataURL('image/jpeg', 0.92));
+
       setDetectedBalls(detected);
       setEditingBallId(null);
       return true;
@@ -207,7 +222,14 @@ export default function TableScannerModal({
         // photo happens to be framed), so end-on photos don't come out turned 90 degrees.
         const oriented = isDemoPhotoRef.current
           ? null
-          : solveTablePoseAutoOrient(auto.corners, w, h, tableSizeId, 'cloth-edge');
+          : solveTablePoseAutoOrient(
+              auto.corners,
+              w,
+              h,
+              tableSizeId,
+              'cloth-edge',
+              auto.longRailEdge
+            );
         const startCorners = oriented?.corners ?? auto.corners;
 
         setPhotoSrc(off.toDataURL('image/jpeg', 0.92));
@@ -341,7 +363,14 @@ export default function TableScannerModal({
     const auto = detectTableCornersAuto(data.data, src.width, src.height);
     const oriented = isDemoPhotoRef.current
       ? null
-      : solveTablePoseAutoOrient(auto.corners, src.width, src.height, tableSizeId, 'cloth-edge');
+      : solveTablePoseAutoOrient(
+          auto.corners,
+          src.width,
+          src.height,
+          tableSizeId,
+          'cloth-edge',
+          auto.longRailEdge
+        );
     setCorners(oriented?.corners ?? auto.corners);
     setAutoCornerConfidence(auto.confidence);
   };
@@ -437,6 +466,8 @@ export default function TableScannerModal({
     });
     onClose();
   };
+
+  useBackDismiss(open, onClose, BACK_PRIORITY.fullView);
 
   if (!open) return null;
 

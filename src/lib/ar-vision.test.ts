@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  canonicalHalfTurn,
   createOrbitTablePose,
+  halfTurnCorners,
   CUSHION_CLOTH_WIDTH_M,
   projectTable3D,
   RAIL_TOP_HEIGHT_M,
@@ -10,8 +12,20 @@ import {
   unprojectPixelToHeight,
   type TableCameraPose,
 } from './ar-pose';
-import { detectBallsInCameraFrame } from './ar-spotter';
-import { detectTableCornersAuto, type ImagePoint, type QuadCorners } from './table-scanner';
+import {
+  detectBallsInCameraFrame,
+  layoutFitsBetterHalfTurned,
+  measureClothExposure,
+  squareUpWarpedPhoto,
+  verifyTargetsByDetection,
+  type BallSpotTrackMemory,
+} from './ar-spotter';
+import {
+  detectTableCornersAuto,
+  warpPixelsPerspective,
+  type ImagePoint,
+  type QuadCorners,
+} from './table-scanner';
 import {
   alignCornerLabels,
   coverSourceRect,
@@ -20,7 +34,7 @@ import {
 } from './ar-camera';
 import { simulateShot, speedFineToMps } from './billiards-physics';
 import { TABLE_SIZES } from './table-spec';
-import type { TableSizeId } from '@/types/tangent';
+import type { PlacedBall, TableSizeId } from '@/types/tangent';
 
 type Rgb = [number, number, number];
 
@@ -28,6 +42,12 @@ interface SceneBall {
   u: number;
   v: number;
   rgb: Rgb;
+  /** Striped ball: `rgb` is the band, the two caps are this colour */
+  capRgb?: Rgb;
+  /** Which way the stripe's axis points (table x, y, up). Default: along the long rail. */
+  axis?: [number, number, number];
+  /** Solid ball: direction its white number circle faces (table x, y, up) */
+  numberDir?: [number, number, number];
 }
 
 const CLOTH: Rgb = [28, 122, 74];
@@ -35,6 +55,7 @@ const CUSHION: Rgb = [24, 108, 66];
 const WOOD: Rgb = [112, 68, 34];
 const FLOOR: Rgb = [58, 56, 60];
 const DECOY_WOOD: Rgb = [176, 104, 44];
+const POCKET: Rgb = [16, 16, 18];
 
 /** Where the cloth visibly ends on top of the rails: the corners a colour detector really sees. */
 function clothEdgeCorners(pose: TableCameraPose): QuadCorners {
@@ -58,7 +79,7 @@ function renderTableScene(
   W: number,
   H: number,
   balls: SceneBall[],
-  opts: { yShift?: number; decoyFromY?: number } = {}
+  opts: { yShift?: number; decoyFromY?: number; pockets?: boolean; gain?: number } = {}
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(W * H * 4);
   const bw = pose.bedWidthM;
@@ -67,6 +88,19 @@ function renderTableScene(
   const c = CUSHION_CLOTH_WIDTH_M;
   const wood = 0.11;
   const yShift = opts.yShift ?? 0;
+  const gain = opts.gain ?? 1;
+  // Pocket mouths cut into the cushion line: 4 corners and the middle of both long rails.
+  const pocketR = 0.062;
+  const pockets: Array<[number, number]> = opts.pockets
+    ? [
+        [-c * 0.4, -c * 0.4],
+        [bw + c * 0.4, -c * 0.4],
+        [bw + c * 0.4, bh + c * 0.4],
+        [-c * 0.4, bh + c * 0.4],
+        [bw / 2, -c * 0.75],
+        [bw / 2, bh + c * 0.75],
+      ]
+    : [];
 
   for (let y = 0; y < H; y++) {
     for (let x = 0; x < W; x++) {
@@ -91,6 +125,10 @@ function renderTableScene(
         else if (topInCloth) rgb = CUSHION; // cushion top, or its face seen over the near rail
         else if (topInWood) rgb = WOOD;
 
+        for (const [px0, py0] of pockets) {
+          if (Math.hypot(tx - px0, ty - py0) < pocketR) rgb = POCKET;
+        }
+
         if (topInBed || groundInBed) {
           // True sphere test: distance from each ball centre to this pixel's camera ray.
           const dx = tx - gx;
@@ -106,16 +144,34 @@ function renderTableScene(
             if (d2 < R * R) {
               // Simple top-lit shading so the lower rim is darker, like a real ball.
               const shade = 0.82 + 0.18 * Math.sqrt(1 - d2 / (R * R));
-              rgb = [b.rgb[0] * shade, b.rgb[1] * shade, b.rgb[2] * shade];
+              let base = b.rgb;
+              if (b.capRgb || b.numberDir) {
+                // Surface normal where this ray meets the ball. The ray runs from the cloth up
+                // towards the camera, so the side the camera sees is the FAR crossing.
+                const hit = along + Math.sqrt(R * R - d2);
+                const n: [number, number, number] = [
+                  ((dx / dLen) * hit - ox) / R,
+                  ((dy / dLen) * hit - oy) / R,
+                  ((dz / dLen) * hit - oz) / R,
+                ];
+                const dot = (a: [number, number, number]) => {
+                  const len = Math.hypot(a[0], a[1], a[2]);
+                  return (n[0] * a[0] + n[1] * a[1] + n[2] * a[2]) / len;
+                };
+                // The band is half the ball wide; a number circle is about 0.4 of its diameter.
+                if (b.capRgb && Math.abs(dot(b.axis ?? [1, 0, 0])) > 0.5) base = b.capRgb;
+                if (b.numberDir && dot(b.numberDir) > 0.92) base = [236, 232, 214];
+              }
+              rgb = [base[0] * shade, base[1] * shade, base[2] * shade];
               break;
             }
           }
         }
       }
       const i = (y * W + x) * 4;
-      out[i] = rgb[0];
-      out[i + 1] = rgb[1];
-      out[i + 2] = rgb[2];
+      out[i] = rgb[0] * gain;
+      out[i + 1] = rgb[1] * gain;
+      out[i + 2] = rgb[2] * gain;
       out[i + 3] = 255;
     }
   }
@@ -274,6 +330,307 @@ describe('AR vision: finding the table and the balls in a camera frame', () => {
 
     expect(found.filter((f) => f.ballType === 'cue').length).toBe(1);
     expect(found.filter((f) => f.ballType === '8').length).toBe(1);
+  });
+});
+
+describe('AR vision: a table too big to fit in the frame', () => {
+  const W = 640;
+  const H = 400;
+  const size: TableSizeId = '7ft';
+  // Standing close in a tight room: both near corners are outside the picture.
+  const close = createOrbitTablePose(size, W, H, {
+    azimuthDeg: 3,
+    elevationDeg: 38,
+    distanceM: 1.9,
+    focalPx: 500,
+  });
+  const balls: Array<SceneBall & { name: string }> = [
+    { name: 'cue', u: 0.3, v: 0.6, rgb: [238, 234, 220] },
+    { name: '8', u: 0.55, v: 0.4, rgb: [22, 22, 24] },
+    { name: 'yellow', u: 0.7, v: 0.3, rgb: [240, 196, 28] },
+    { name: 'red', u: 0.62, v: 0.72, rgb: [206, 36, 40] },
+  ];
+
+  it('locks from the cushion edges it can see, even with corners outside the picture', () => {
+    const want = clothEdgeCorners(close);
+    const outside = want.filter((p) => p.x < 0 || p.x > W || p.y < 0 || p.y > H).length;
+    expect(outside).toBe(2); // the scene really is clipped
+
+    const pixels = renderTableScene(close, W, H, balls, { pockets: true });
+    const auto = detectTableCornersAuto(pixels, W, H);
+    expect(auto.partial).toBe(true);
+    expect(auto.autoDetected).toBe(true);
+    expect(maxCornerDistance(auto.corners, want)).toBeLessThan(6);
+
+    const oriented = solveTablePoseAutoOrient(
+      auto.corners,
+      W,
+      H,
+      size,
+      'cloth-edge',
+      auto.longRailEdge
+    )!;
+    expect(oriented.pose.reprojectionErrPx).toBeLessThan(3);
+    const found = detectBallsInCameraFrame(pixels, W, H, oriented.pose);
+    expect(found.length).toBe(balls.length);
+    const spec = TABLE_SIZES[size];
+    for (const b of balls) {
+      let best = Infinity;
+      for (const f of found) {
+        for (const flip of [false, true]) {
+          const bu = flip ? 1 - b.u : b.u;
+          const bv = flip ? 1 - b.v : b.v;
+          best = Math.min(
+            best,
+            Math.hypot((f.u - bu) * spec.bedWidthM, (f.v - bv) * spec.bedHeightM)
+          );
+        }
+      }
+      expect(best).toBeLessThan(spec.ballDiameterM * 0.5);
+    }
+  });
+
+  it('uses the side pockets to tell the long rails from the short ones', () => {
+    const pixels = renderTableScene(close, W, H, [], { pockets: true });
+    const auto = detectTableCornersAuto(pixels, W, H);
+    expect(auto.longRailEdge).toBeDefined();
+
+    // Whatever corner the detector started from, the answer is the same table.
+    const quarter: QuadCorners = [
+      auto.corners[1],
+      auto.corners[2],
+      auto.corners[3],
+      auto.corners[0],
+    ];
+    const hintForQuarter = auto.longRailEdge === 0 ? 1 : 0;
+    const a = solveTablePoseAutoOrient(auto.corners, W, H, size, 'cloth-edge', auto.longRailEdge)!;
+    const b = solveTablePoseAutoOrient(quarter, W, H, size, 'cloth-edge', hintForQuarter)!;
+    for (let i = 0; i < 4; i++) {
+      expect(Math.hypot(a.corners[i].x - b.corners[i].x, a.corners[i].y - b.corners[i].y)).toBe(0);
+    }
+    // And the long side really is the one that runs across the picture.
+    const side01 = Math.hypot(a.corners[1].x - a.corners[0].x, a.corners[1].y - a.corners[0].y);
+    const side12 = Math.hypot(a.corners[2].x - a.corners[1].x, a.corners[2].y - a.corners[1].y);
+    expect(side01).toBeGreaterThan(side12 * 1.5);
+  });
+
+  it('labels a table the same way round every time', () => {
+    const seen = clothEdgeCorners(close);
+    const turned = halfTurnCorners(seen);
+    expect(halfTurnCorners(turned)).toEqual(seen);
+    expect(canonicalHalfTurn(turned)).toEqual(canonicalHalfTurn(seen));
+  });
+});
+
+describe('AR vision: naming the balls by colour', () => {
+  const W = 800;
+  const H = 500;
+  const size: TableSizeId = '7ft';
+  const pose = createOrbitTablePose(size, W, H, {
+    azimuthDeg: 10,
+    elevationDeg: 36,
+    distanceM: 2.9,
+  });
+  const WHITE: Rgb = [236, 232, 214];
+
+  function namesFor(
+    set: Array<SceneBall & { want: string }>,
+    gain: number
+  ): Array<{ want: string; got: string | null }> {
+    const pixels = renderTableScene(pose, W, H, set, { gain });
+    const auto = detectTableCornersAuto(pixels, W, H);
+    const oriented = solveTablePoseAutoOrient(auto.corners, W, H, size, 'cloth-edge')!;
+    const found = detectBallsInCameraFrame(pixels, W, H, oriented.pose);
+    const spec = TABLE_SIZES[size];
+    const near = (flip: boolean) =>
+      set.map((b) => {
+        const bu = flip ? 1 - b.u : b.u;
+        const bv = flip ? 1 - b.v : b.v;
+        let best: { d: number; type: string | null } = { d: spec.ballDiameterM, type: null };
+        for (const f of found) {
+          const d = Math.hypot((f.u - bu) * spec.bedWidthM, (f.v - bv) * spec.bedHeightM);
+          if (d < best.d) best = { d, type: f.ballType };
+        }
+        return { want: b.want, got: best.type };
+      });
+    const asIs = near(false);
+    const flipped = near(true);
+    const hits = (r: typeof asIs) => r.filter((x) => x.got !== null).length;
+    return hits(asIs) >= hits(flipped) ? asIs : flipped;
+  }
+
+  // The user's own set: TV colours (pink 4, tan 7) with a cream cue ball.
+  const tvSet: Array<SceneBall & { want: string }> = [
+    { want: 'cue', u: 0.22, v: 0.62, rgb: [238, 230, 204] },
+    { want: '1', u: 0.36, v: 0.3, rgb: [240, 198, 30] },
+    { want: '3', u: 0.5, v: 0.68, rgb: [212, 38, 52] },
+    { want: '4', u: 0.6, v: 0.34, rgb: [240, 138, 150] },
+    { want: '5', u: 0.72, v: 0.6, rgb: [240, 118, 28] },
+    { want: '7', u: 0.82, v: 0.3, rgb: [176, 122, 66] },
+    { want: '8', u: 0.44, v: 0.48, rgb: [22, 22, 24] },
+  ];
+
+  it('names a TV-colour set correctly in dim, normal and bright light', () => {
+    for (const gain of [0.55, 1, 1.22]) {
+      for (const r of namesFor(tvSet, gain)) {
+        expect(`${gain}: ${r.want} -> ${r.got}`).toBe(`${gain}: ${r.want} -> ${r.want}`);
+      }
+    }
+  });
+
+  it('names a traditional set (purple 4, burgundy 7)', () => {
+    const set: Array<SceneBall & { want: string }> = [
+      { want: 'cue', u: 0.22, v: 0.62, rgb: [240, 238, 228] },
+      { want: '1', u: 0.36, v: 0.3, rgb: [240, 198, 30] },
+      { want: '2', u: 0.5, v: 0.68, rgb: [30, 64, 180] },
+      { want: '3', u: 0.6, v: 0.34, rgb: [214, 36, 40] },
+      { want: '4', u: 0.72, v: 0.6, rgb: [98, 50, 150] },
+      { want: '5', u: 0.82, v: 0.3, rgb: [240, 118, 28] },
+      { want: '7', u: 0.3, v: 0.8, rgb: [128, 30, 44] },
+      { want: '8', u: 0.44, v: 0.48, rgb: [22, 22, 24] },
+    ];
+    for (const r of namesFor(set, 1)) {
+      expect(`${r.want} -> ${r.got}`).toBe(`${r.want} -> ${r.want}`);
+    }
+  });
+
+  it('tells stripes from solids of the same colour, whichever way the balls face', () => {
+    // Towards the camera (it stands on the near long rail, looking up the table and down).
+    const facing: [number, number, number] = [0.17, 0.78, 0.6];
+    const set: Array<SceneBall & { want: string }> = [
+      { want: 'cue', u: 0.22, v: 0.62, rgb: [240, 238, 228] },
+      // Solids: number circle straight at the camera, and off to one side
+      { want: '1', u: 0.36, v: 0.3, rgb: [240, 198, 30], numberDir: facing },
+      { want: '3', u: 0.6, v: 0.34, rgb: [214, 36, 40], numberDir: [1, 0.5, 0.4] },
+      { want: '2', u: 0.3, v: 0.82, rgb: [30, 64, 180], numberDir: [-0.6, 0.6, 0.5] },
+      // Stripes: band towards the camera, a cap towards the camera, and in between
+      { want: '9', u: 0.5, v: 0.68, rgb: [240, 198, 30], capRgb: WHITE },
+      { want: '11', u: 0.72, v: 0.6, rgb: [214, 36, 40], capRgb: WHITE, axis: facing },
+      { want: '10', u: 0.82, v: 0.3, rgb: [30, 64, 180], capRgb: WHITE, axis: [1, 0.9, 0.5] },
+      { want: '13', u: 0.14, v: 0.3, rgb: [240, 118, 28], capRgb: WHITE, axis: [0.3, 0.2, 1] },
+      { want: '8', u: 0.44, v: 0.48, rgb: [22, 22, 24] },
+    ];
+    for (const r of namesFor(set, 1)) {
+      expect(`${r.want} -> ${r.got}`).toBe(`${r.want} -> ${r.want}`);
+    }
+  });
+});
+
+describe('AR: placing balls for a drill', () => {
+  const W = 800;
+  const H = 500;
+  const size: TableSizeId = '7ft';
+  const pose = createOrbitTablePose(size, W, H, {
+    azimuthDeg: 10,
+    elevationDeg: 36,
+    distanceM: 2.9,
+  });
+  const spec = TABLE_SIZES[size];
+  const onTable: SceneBall[] = [
+    { u: 0.25, v: 0.6, rgb: [238, 234, 220] },
+    { u: 0.55, v: 0.4, rgb: [206, 36, 40] },
+    // 10 cm short of where the drill wants it
+    { u: 0.75 - 0.1 / spec.bedWidthM, v: 0.3, rgb: [240, 196, 28] },
+  ];
+  const targets: PlacedBall[] = [
+    { id: 'a', ballType: 'cue', u: 0.25, v: 0.6 },
+    { id: 'b', ballType: '3', u: 0.55, v: 0.4 },
+    { id: 'c', ballType: '1', u: 0.75, v: 0.3 },
+    { id: 'd', ballType: '8', u: 0.4, v: 0.8 }, // nothing placed yet
+  ];
+  const pixels = renderTableScene(pose, W, H, onTable);
+
+  it('locks balls that are on their spots, measures one on its way, and reports the empty spot', () => {
+    const memory = new Map<string, BallSpotTrackMemory>();
+    let result = verifyTargetsByDetection(pixels, W, H, pose, targets, { previousMemory: memory });
+    for (const b of result.balls) memory.set(b.ballId, b.nextMemory);
+    expect(result.lockedCount).toBe(0); // one frame is never enough: no flicker locks
+
+    result = verifyTargetsByDetection(pixels, W, H, pose, targets, { previousMemory: memory });
+    const by = new Map(result.balls.map((b) => [b.ballId, b]));
+    expect(by.get('a')!.status).toBe('locked');
+    expect(by.get('a')!.justLocked).toBe(true);
+    expect(by.get('b')!.status).toBe('locked');
+
+    const homing = by.get('c')!;
+    expect(homing.status).toBe('close');
+    expect(homing.errorMm!).toBeGreaterThan(80);
+    expect(homing.errorMm!).toBeLessThan(120);
+    expect(homing.nudgeText).toMatch(/"/); // distance in inches for the on-screen hint
+
+    expect(by.get('d')!.status).toBe('missing');
+    expect(result.lockedCount).toBe(2);
+    expect(result.allLocked).toBe(false);
+  });
+
+  it('keeps a locked ball locked while a hand briefly covers it', () => {
+    const memory = new Map<string, BallSpotTrackMemory>();
+    for (let i = 0; i < 2; i++) {
+      const r = verifyTargetsByDetection(pixels, W, H, pose, targets, { previousMemory: memory });
+      for (const b of r.balls) memory.set(b.ballId, b.nextMemory);
+    }
+    const hidden = verifyTargetsByDetection(pixels, W, H, pose, targets, {
+      previousMemory: memory,
+      detections: [],
+    });
+    expect(hidden.balls.find((b) => b.ballId === 'a')!.status).toBe('locked');
+  });
+
+  it('notices when the saved layout is the other way round on the real table', () => {
+    const real = onTable.map((b) => ({ u: b.u, v: b.v }));
+    const turned = real.map((b) => ({ u: 1 - b.u, v: 1 - b.v }));
+    expect(layoutFitsBetterHalfTurned(turned, real, pose)).toBe(true);
+    expect(layoutFitsBetterHalfTurned(real, real, pose)).toBe(false);
+  });
+});
+
+describe('AR: squared-up photo and exposure', () => {
+  const W = 800;
+  const H = 500;
+  const size: TableSizeId = '7ft';
+  const pose = createOrbitTablePose(size, W, H, {
+    azimuthDeg: 10,
+    elevationDeg: 30,
+    distanceM: 2.9,
+  });
+  const red: SceneBall = { u: 0.5, v: 0.5, rgb: [206, 36, 40] };
+
+  it('turns the smeared ball in the flattened photo back into a round ball', () => {
+    const pixels = renderTableScene(pose, W, H, [red]);
+    const ww = 800;
+    const wh = 400;
+    const quad = tableQuadAtHeight(pose, pose.ballRadiusM)!;
+    const warped = warpPixelsPerspective(pixels, W, H, quad, ww, wh)!;
+    const redCount = (img: Uint8ClampedArray) => {
+      let n = 0;
+      for (let i = 0; i < img.length; i += 4) if (img[i] > 140 && img[i + 1] < 90) n++;
+      return n;
+    };
+    const rPx = (pose.ballRadiusM / pose.bedWidthM) * ww;
+    const discArea = Math.PI * rPx * rPx;
+
+    const before = redCount(warped);
+    expect(before).toBeGreaterThan(discArea * 1.5); // flattening stretches the ball
+
+    squareUpWarpedPhoto(pixels, W, H, pose, warped, ww, wh, [red]);
+    const after = redCount(warped);
+    expect(after).toBeGreaterThan(discArea * 0.6);
+    expect(after).toBeLessThan(discArea * 1.25);
+    // The ball is still exactly where it sits on the table.
+    const c = (Math.round(0.5 * wh) * ww + Math.round(0.5 * ww)) * 4;
+    expect(warped[c]).toBeGreaterThan(140);
+    expect(warped[c + 1]).toBeLessThan(90);
+  });
+
+  it('measures how brightly the cloth is exposed', () => {
+    const normal = measureClothExposure(renderTableScene(pose, W, H, []), W, H, pose)!;
+    expect(normal.median).toBeGreaterThan(0.4);
+    expect(normal.median).toBeLessThan(0.55);
+    expect(normal.clipped).toBe(0);
+
+    const blown = measureClothExposure(renderTableScene(pose, W, H, [], { gain: 2.2 }), W, H, pose)!;
+    expect(blown.median).toBeGreaterThan(0.95);
+    expect(blown.clipped).toBeGreaterThan(0.9);
   });
 });
 

@@ -216,8 +216,9 @@ export function solveTablePoseFromCorners(
     // whose rigid pose reprojects the 4 corners best.
     const maxDim = Math.max(imgW, imgH);
     const fPrior = maxDim * 0.92;
-    const fLo = maxDim * 0.5;
-    const fHi = maxDim * 2.2;
+    // 0.3x = ultra-wide lens, ~0.8x = main lens, up to 3.5x = telephoto / zoomed-in stream
+    const fLo = maxDim * 0.3;
+    const fHi = maxDim * 3.5;
     const cost = (f: number): { pose: TableCameraPose | null; c: number } => {
       const pose = solveTablePoseFromCorners(corners, imgW, imgH, tableSizeId, f, cornerKind);
       if (!pose) return { pose: null, c: Infinity };
@@ -225,7 +226,7 @@ export function solveTablePoseFromCorners(
     };
     let best = cost(fPrior);
     let bestF = fPrior;
-    const STEPS = 22;
+    const STEPS = 30;
     const ratio = Math.pow(fHi / fLo, 1 / STEPS);
     for (let i = 0; i <= STEPS; i++) {
       const f = fLo * Math.pow(ratio, i);
@@ -419,16 +420,43 @@ export function solveTablePoseAutoOrient(
   imgW: number,
   imgH: number,
   tableSizeId: TableSizeId,
-  cornerKind: TableCornerKind = 'bed'
+  cornerKind: TableCornerKind = 'bed',
+  /** Which sides carry the side pockets, when the detector could see them (see AutoCornerResult) */
+  longRailEdge?: 0 | 1
 ): { corners: QuadCorners; pose: TableCameraPose; rotated: boolean } | null {
-  const asIs = solveTablePoseFromCorners(corners, imgW, imgH, tableSizeId, undefined, cornerKind);
-  const turned: QuadCorners = [corners[3], corners[0], corners[1], corners[2]];
-  const alt = solveTablePoseFromCorners(turned, imgW, imgH, tableSizeId, undefined, cornerKind);
+  // A table looks the same turned end-for-end, so pick ONE of the two equivalent labellings by a
+  // fixed rule. Without this the choice flipped from frame to frame and a saved layout came back
+  // rotated 180 degrees.
+  const straight = canonicalHalfTurn(corners);
+  const quarter = canonicalHalfTurn([corners[3], corners[0], corners[1], corners[2]]);
+  const asIs = solveTablePoseFromCorners(straight, imgW, imgH, tableSizeId, undefined, cornerKind);
+  const alt = solveTablePoseFromCorners(quarter, imgW, imgH, tableSizeId, undefined, cornerKind);
   if (!asIs && !alt) return null;
+  // Side pockets settle it outright. Geometry alone cannot always: with an unknown lens, one
+  // outline can be read as a 2:1 table seen through a wide lens or a 1:2 table through a long one.
+  if (longRailEdge === 0 && asIs) return { corners: straight, pose: asIs, rotated: false };
+  if (longRailEdge === 1 && alt) return { corners: quarter, pose: alt, rotated: true };
   if (asIs && (!alt || asIs.reprojectionErrPx <= alt.reprojectionErrPx * 1.15)) {
-    return { corners, pose: asIs, rotated: false };
+    return { corners: straight, pose: asIs, rotated: false };
   }
-  return { corners: turned, pose: alt!, rotated: true };
+  return { corners: quarter, pose: alt!, rotated: true };
+}
+
+/**
+ * Of the two labellings that differ by a half turn, return the one whose long axis ([0]->[1])
+ * runs left-to-right in the picture (or, seen end-on, away from the camera).
+ */
+export function canonicalHalfTurn(corners: QuadCorners): QuadCorners {
+  const ux = corners[1].x - corners[0].x + (corners[2].x - corners[3].x);
+  const uy = corners[1].y - corners[0].y + (corners[2].y - corners[3].y);
+  // Preferred direction (1, -0.35): rightwards first, then up the picture
+  if (ux - 0.35 * uy >= 0) return corners;
+  return [corners[2], corners[3], corners[0], corners[1]];
+}
+
+/** The same table labelled from the other end (u -> 1-u, v -> 1-v). */
+export function halfTurnCorners(corners: QuadCorners): QuadCorners {
+  return [corners[2], corners[3], corners[0], corners[1]];
 }
 
 /**
