@@ -57,7 +57,7 @@ interface RadialNavWheelProps {
  * Tangent Magic Radial Command Wheel:
  * - Lives as one glowing orb in the bottom-right thumb zone (zero wasted table pixels!)
  * - Supports BOTH tap-to-fan-open AND press-hold-drag-flick release in one fluid thumb gesture!
- * - Tapping "AR" expands a 4-option AR submenu (Map & Shoot · Spot Balls · Capture · AR Drill)
+ * - Tapping "AR" expands a 4-option AR submenu (Map & Shoot · Place Balls · Capture · AR Drill)
  *   with zero reading and instant full-screen launch!
  */
 export default function RadialNavWheel({
@@ -104,7 +104,7 @@ export default function RadialNavWheel({
     {
       id: 'ar',
       label: 'AR',
-      subLabel: 'Spot · Capture · Drill',
+      subLabel: 'Capture · Place · Drill',
       icon: ScanEye,
       accentBg: 'bg-emerald-500/25',
       accentBorder: 'border-emerald-400/70',
@@ -188,7 +188,7 @@ export default function RadialNavWheel({
     },
     {
       intent: 'spot',
-      label: 'Spot Balls',
+      label: 'Place Balls',
       icon: Crosshair,
       offset: { x: -81, y: -159 },
       ringClass: 'border-emerald-400/75 text-emerald-200',
@@ -454,7 +454,7 @@ export default function RadialNavWheel({
           </div>
         )}
 
-        {/* AR sub-menu (Map & Shoot · Spot Balls · Capture · AR Drill) */}
+        {/* AR sub-menu (Map & Shoot · Place Balls · Capture · AR Drill) */}
         {open && arSubmenuOpen && (
           <>
             <button

@@ -1308,10 +1308,19 @@ export interface BallTone {
    * at the camera looks white in the middle but keeps a coloured rim; a cue ball does not.
    */
   rimColourFrac: number;
-  /** Raw lit samples laid out around the ball, for the stripe test (which needs the cue ball's white first) */
+  /** Brightness of the ball's brightest part (90th percentile) */
+  vHi: number;
+  /**
+   * Share of the ball's upper part that is far darker than its brightest part. Lamps light a ball
+   * from above, so a white ball is bright up there; a dark band or a dark body is not.
+   */
+  darkTopFrac: number;
+  /** Raw samples laid out around the ball, for the stripe test (which needs the cue ball's white first) */
   px: {
     h: Float32Array;
     s: Float32Array;
+    /** Brightness relative to the ball's brightest part (1 = as bright as its white / highlight) */
+    v: Float32Array;
     sector: Uint8Array;
     /** Distance from the ball centre, 0 (centre) to 1 (silhouette edge) */
     rad: Float32Array;
@@ -1347,18 +1356,22 @@ export function isBallPixelVsCloth(
 
   const [ph, ps, pv] = rgbToHsv(r, g, b);
   const clothNorm2 = cloth.r * cloth.r + cloth.g * cloth.g + cloth.b * cloth.b;
+  // How far a shadow may drift from the cloth's hue. A deep shadow is noisy and gets the full
+  // allowance; something only a little darker than the cloth has no excuse for a different hue,
+  // and that is how a green ball on blue-green cloth (or blue on blue) is told from a shadow.
+  const dHue = hueDiff(ph, cloth.h);
+  const ratio = cloth.v > 0.02 ? pv / cloth.v : 1;
+  const depth = Math.max(0, Math.min(1, (0.68 - ratio) / 0.28));
+  const hueTol = 12 + (Math.max(12, hueThresh) - 12) * depth;
   let isClothShadow =
-    cloth.s > 0.18 &&
-    ps > 0.18 &&
-    hueDiff(ph, cloth.h) < hueThresh &&
-    pv < cloth.v &&
-    pv > cloth.v * 0.28;
+    cloth.s > 0.18 && ps > 0.18 && dHue < hueTol && pv < cloth.v && pv > cloth.v * 0.28;
   if (!isClothShadow && clothNorm2 > 100 && pv > 0.14) {
     const k = (r * cloth.r + g * cloth.g + b * cloth.b) / clothNorm2;
     // k < 1: cloth in shadow. k > 1: the same cloth under a brighter patch of lamp light.
     if (k >= 0.26 && k <= 1.45) {
       const resid = Math.hypot(r - k * cloth.r, g - k * cloth.g, b - k * cloth.b);
-      if (resid < 19 && (cloth.s < 0.18 || hueDiff(ph, cloth.h) < Math.max(22, hueThresh))) {
+      const tol = k > 1 ? Math.max(22, hueThresh) : hueTol;
+      if (resid < 19 && (cloth.s < 0.18 || dHue < tol)) {
         isClothShadow = true;
       }
     }
@@ -1386,7 +1399,9 @@ radius: number,
 area: number,
 expectedArea: number,
 /** Hue of the cloth here, so cloth showing at the very edge of the ball is not read as ball colour */
-clothHue?: number
+clothHue?: number,
+/** Brightness of the cloth here (0-1), so cloth caught inside the disc is not read as a dark band */
+clothV?: number
 ): RawCandidate | null {
   const rScan = Math.max(3, Math.floor(radius * 0.84));
   let sumR = 0, sumG = 0, sumB = 0, total = 0;
@@ -1472,7 +1487,7 @@ clothHue?: number
     colorV: colorCount > 0 ? colorV / colorCount : 0,
     colorCount,
     colorRatio: colorCount / total,
-    tone: summariseBallColour(hs, ss, vs, offs, rWide, ring),
+    tone: summariseBallColour(hs, ss, vs, offs, rWide, ring, clothHue, clothV),
   };
 }
 
@@ -1486,7 +1501,9 @@ function summariseBallColour(
   /** Radius of the widest sample (the silhouette edge) */
   rWide: number,
   /** Samples between the colour disc and the silhouette: h, s, v, dx, dy repeated */
-  ring: number[]
+  ring: number[],
+  clothHue?: number,
+  clothV?: number
 ): BallTone {
   const n = vs.length;
   const sortedV = [...vs].sort((a, b) => a - b);
@@ -1497,41 +1514,95 @@ function summariseBallColour(
   const litS: number[] = [];
   const pxH: number[] = [];
   const pxS: number[] = [];
+  const pxV: number[] = [];
   const pxSector: number[] = [];
   const pxRad: number[] = [];
-  const addSample = (hh: number, sv: number, dx: number, dy: number) => {
+  const vScale = vHi > 0.02 ? 1 / vHi : 0;
+  const addSample = (hh: number, sv: number, vv: number, dx: number, dy: number) => {
     let ang = Math.atan2(dy, dx);
     if (ang < 0) ang += Math.PI * 2;
     pxH.push(hh);
     pxS.push(sv);
+    pxV.push(Math.min(1.5, vv * vScale));
     pxSector.push(Math.min(STRIPE_SECTORS - 1, Math.floor((ang / (Math.PI * 2)) * STRIPE_SECTORS)));
     pxRad.push(Math.min(1, Math.hypot(dx, dy) / Math.max(1, rWide)));
   };
+  // How much of the upper part of the ball is dark (see BallTone.darkTopFrac)
+  let topCount = 0;
+  let topDark = 0;
   for (let i = 0; i < n; i++) {
+    const dx = offs[i * 2];
+    const dy = offs[i * 2 + 1];
+    // The whole disc goes to the stripe test: in a dim room a purple or green band is far darker
+    // than the white beside it, and must not be mistaken for the ball's shadowed underside.
+    addSample(hs[i], ss[i], vs[i], dx, dy);
+    if (dy <= rWide * 0.05) {
+      topCount++;
+      // Lit cloth caught at the edge of a slightly misplaced disc is not a dark band
+      const litCloth =
+        clothHue !== undefined &&
+        ss[i] > 0.22 &&
+        hueDiff(hs[i], clothHue) < 24 &&
+        vs[i] >= (clothV ?? 0) * 0.6;
+      if (vs[i] < vHi * 0.4 && !litCloth) topDark++;
+    }
     if (vs[i] < vHi * 0.6) continue;
     litS.push(ss[i]);
-    addSample(hs[i], ss[i], offs[i * 2], offs[i * 2 + 1]);
   }
+  const darkTopFrac = topCount >= 8 ? topDark / topCount : 0;
   for (let i = 0; i + 4 < ring.length; i += 5) {
+    // Outside the colour disc only lit samples: down here dark means shadow on the cloth
     if (ring[i + 2] < vHi * 0.6) continue;
-    addSample(ring[i], ring[i + 1], ring[i + 3], ring[i + 4]);
+    addSample(ring[i], ring[i + 1], ring[i + 2], ring[i + 3], ring[i + 4]);
   }
   litS.sort((a, b) => a - b);
   const m = Math.max(1, litS.length);
   const sMed = litS[m >> 1] ?? 0;
   const sHi = litS[Math.min(m - 1, Math.floor(m * 0.9))] ?? 0;
 
-  // Colourful part: the most saturated pixels, away from highlights and the number circle
+  // Body colour: the hue most of the saturated pixels share. Judged against the brightness of
+  // those pixels themselves, not of the whole ball: on a dark ball (purple, blue, green, maroon in
+  // a dim room) the white number circle is several times brighter than the body, and measuring
+  // against it would throw the whole body away as "shadow".
   const sCut = Math.max(0.2, sHi * 0.62);
-  let cs = 0, sn = 0, sumS = 0, sumV = 0, cnt = 0;
+  const HUE_BINS = 24;
+  const hueHist = new Float32Array(HUE_BINS);
   for (let i = 0; i < n; i++) {
-    if (ss[i] < sCut || vs[i] < vHi * 0.45) continue;
-    const rad = (hs[i] * Math.PI) / 180;
-    cs += Math.cos(rad) * ss[i];
-    sn += Math.sin(rad) * ss[i];
-    sumS += ss[i];
-    sumV += vs[i];
-    cnt++;
+    if (ss[i] < sCut || vs[i] < 0.05) continue;
+    // Weighted by brightness: the lit side shows the true colour, the underside mirrors the cloth
+    hueHist[Math.min(HUE_BINS - 1, Math.floor(hs[i] / (360 / HUE_BINS)))] += ss[i] * vs[i];
+  }
+  let peakBin = -1;
+  let peakWeight = 0;
+  for (let k = 0; k < HUE_BINS; k++) {
+    const wgt =
+      hueHist[k] + 0.6 * (hueHist[(k + 1) % HUE_BINS] + hueHist[(k + HUE_BINS - 1) % HUE_BINS]);
+    if (wgt > peakWeight) {
+      peakWeight = wgt;
+      peakBin = k;
+    }
+  }
+  let cs = 0, sn = 0, sumS = 0, sumV = 0, cnt = 0;
+  if (peakBin >= 0) {
+    const peakHue = (peakBin + 0.5) * (360 / HUE_BINS);
+    const bodyIdx: number[] = [];
+    const bodyV: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (ss[i] < sCut || vs[i] < 0.05 || hueDiff(hs[i], peakHue) > 34) continue;
+      bodyIdx.push(i);
+      bodyV.push(vs[i]);
+    }
+    bodyV.sort((a, b) => a - b);
+    const vBody = bodyV[Math.min(bodyV.length - 1, Math.floor(bodyV.length * 0.9))] ?? vHi;
+    for (const i of bodyIdx) {
+      if (vs[i] < vBody * 0.45) continue;
+      const rad = (hs[i] * Math.PI) / 180;
+      cs += Math.cos(rad) * ss[i] * vs[i];
+      sn += Math.sin(rad) * ss[i] * vs[i];
+      sumS += ss[i];
+      sumV += vs[i];
+      cnt++;
+    }
   }
   // Strongly coloured part of the rim
   let rcs = 0, rsn = 0, rSumS = 0, rSumV = 0, rCnt = 0, rLit = 0;
@@ -1600,9 +1671,12 @@ function summariseBallColour(
     toneGap,
     split,
     rimColourFrac,
+    vHi,
+    darkTopFrac,
     px: {
       h: Float32Array.from(pxH),
       s: Float32Array.from(pxS),
+      v: Float32Array.from(pxV),
       sector: Uint8Array.from(pxSector),
       rad: Float32Array.from(pxRad),
       total: n,
@@ -1619,10 +1693,12 @@ function summariseBallColour(
  *  - in between: one wide white cap and plenty of white overall.
  * A solid shows white only as a small number circle and a lamp highlight.
  * `white` describes the cue ball in this light, so cream-under-bar-lights still counts as white.
- * Rim pixels that are neither white nor the ball's own colour (cloth showing at the edge) are ignored.
+ * White has to be bright as well as colourless, and the ball's colour counts however dark it is
+ * (a purple or green band in a dim room is nearly black next to the white beside it).
+ * Pixels that are neither (cloth showing at the edge, white in shade) are ignored.
  */
 function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): number {
-  const { h, s, sector, rad } = tone.px;
+  const { h, s, v, sector, rad } = tone.px;
   const sMax = white ? Math.max(0.2, white.s + 0.1) : 0.24;
   const tinted = white !== null && white.s > 0.2;
   // Under warm light "white" is itself tinted, so a pale pixel of another hue is ball colour.
@@ -1632,10 +1708,10 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
   let whiteCount = 0;
   let colourCount = 0;
   for (let i = 0; i < s.length; i++) {
-    let isWhite = s[i] <= sMax;
+    let isWhite = v[i] >= 0.6 && s[i] <= sMax;
     if (isWhite && tinted && s[i] >= 0.15 && hueDiff(h[i], white!.hue) > 20) isWhite = false;
-    // Ball colour: saturated and the ball's own hue. Anything else (cloth at the very edge,
-    // washed-out blends) says nothing either way.
+    // Ball colour: saturated and the ball's own hue, however dark. Anything else (cloth at the
+    // very edge, washed-out blends, white in shade) says nothing either way.
     const isColour = !isWhite && s[i] > colourMin && hueDiff(h[i], tone.hue) <= 40;
     if (!isWhite && !isColour) continue;
     if (rad[i] <= 0.9) {
@@ -1686,9 +1762,12 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
   }
   // A lot of white however it is arranged
   const byArea = Math.max(0, Math.min(1, (whiteFrac - 0.42) / 0.16));
-  // One wide cap reaching the rim plus a fair amount of white: more than a number circle shows
+  // One wide cap reaching the rim plus a fair amount of white: more than a number circle shows.
+  // A number circle at the rim is seen edge-on and whitens a sixth of it at most, so white
+  // round a third of the rim needs less white overall to be a cap.
+  const capStart = longest >= 4 ? 0.13 : 0.26;
   const byOneCap =
-    longest >= 3 ? Math.max(0, Math.min(0.75, ((whiteFrac - 0.26) / 0.14) * 0.75)) : 0;
+    longest >= 3 ? Math.max(0, Math.min(0.75, ((whiteFrac - capStart) / 0.14) * 0.75)) : 0;
 
   return Math.max(byCaps, byArea, byOneCap);
 }
@@ -1790,7 +1869,7 @@ function assignMinCost(cost: number[][]): number[] {
 function namePoolBallsByTone(
   cands: readonly RawCandidate[],
   clothV: number | undefined
-): { types: BallType[]; conf: number[] } | null {
+): { types: Array<BallType | null>; conf: number[] } | null {
   if (cands.some((c) => !c.tone)) return null;
   const tones = cands.map((c) => c.tone!);
   const n = cands.length;
@@ -1815,9 +1894,12 @@ function namePoolBallsByTone(
   for (let i = 0; i < n; i++) {
     if (i === eight) continue;
     const t = tones[i];
-    if (t.sHi >= 0.64 || t.sMed >= 0.55 || t.rimColourFrac >= 0.2) continue;
+    if (t.sHi >= 0.64 || t.sMed >= 0.55 || t.rimColourFrac >= 0.12) continue;
+    // A white ball is bright all over its top. Dark up there means a dark band (a stripe seen
+    // cap-on) or a dark body with its white number circle towards the camera.
+    if (t.darkTopFrac >= 0.08) continue;
     // Least colourful wins; between two near-white balls the brighter one is the cue
-    const score = t.sHi - 0.25 * t.vMed + t.rimColourFrac;
+    const score = t.sHi - 0.25 * t.vMed + t.rimColourFrac + 1.5 * t.darkTopFrac;
     if (cue < 0 || score < cueScore) {
       cue = i;
       cueScore = score;
@@ -1861,26 +1943,27 @@ function namePoolBallsByTone(
       });
     });
 
-    const fallback: BallType[] = [
-      '1', '2', '3', '4', '5', '6', '7', '9', '10', '11', '12', '13', '14', '15',
-    ];
-    const usable = rest.slice(0, labels.length);
-    const picked = assignMinCost(cost.slice(0, labels.length));
-    const taken = new Set<BallType>();
-    usable.forEach((i, row) => {
-      const lab = labels[picked[row]];
-      types[i] = lab.type;
-      taken.add(lab.type);
-      conf[i] = Math.max(0.5, Math.min(0.95, 1 - cost[row][picked[row]] / 150));
-    });
-    // More balls than a set holds (false detections): give them any spare name
-    for (const i of rest.slice(labels.length)) {
-      types[i] = fallback.find((t) => !taken.has(t)) ?? '1';
-      conf[i] = 0.4;
+    if (rest.length <= labels.length) {
+      const picked = assignMinCost(cost);
+      rest.forEach((i, row) => {
+        types[i] = labels[picked[row]].type;
+        conf[i] = Math.max(0.5, Math.min(0.95, 1 - cost[row][picked[row]] / 150));
+      });
+    } else {
+      // More "balls" than a set holds, so some are not balls. Each number picks the detection
+      // that suits it best; whatever nobody picks is left unnamed and dropped by the caller.
+      const byLabel = labels.map((_, col) => rest.map((_r, row) => cost[row][col]));
+      const picked = assignMinCost(byLabel);
+      labels.forEach((lab, col) => {
+        const row = picked[col];
+        if (row < 0) return;
+        types[rest[row]] = lab.type;
+        conf[rest[row]] = Math.max(0.5, Math.min(0.95, 1 - cost[row][col] / 150));
+      });
     }
   }
 
-  return { types: types as BallType[], conf };
+  return { types, conf };
 }
 
 /**
@@ -1902,17 +1985,20 @@ export function classifyBallCandidates(
     if (named) {
       const stamp = Date.now();
       // Cue first, as callers expect
-      const order = kept.map((_, i) => i).sort((a, b) => {
-        const ca = named.types[a] === 'cue' ? 0 : 1;
-        const cb = named.types[b] === 'cue' ? 0 : 1;
-        return ca - cb || a - b;
-      });
+      const order = kept
+        .map((_, i) => i)
+        .filter((i) => named.types[i] !== null)
+        .sort((a, b) => {
+          const ca = named.types[a] === 'cue' ? 0 : 1;
+          const cb = named.types[b] === 'cue' ? 0 : 1;
+          return ca - cb || a - b;
+        });
       return order.map((i) => {
         const c = kept[i];
         const uv = toUv(c);
         return {
           id: `scan-${named.types[i]}-${i}-${stamp}`,
-          ballType: named.types[i],
+          ballType: named.types[i] as BallType,
           u: Number(uv.u.toFixed(4)),
           v: Number(uv.v.toFixed(4)),
           confidence: Number(named.conf[i].toFixed(2)),

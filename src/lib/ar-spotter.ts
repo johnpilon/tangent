@@ -1316,6 +1316,8 @@ export function detectBallsInCameraFrame(
   const tileCloth: ClothSample[] = tileLists.map((t) =>
     t[0].length >= 12 ? clothSampleFromRgbLists(t[0], t[1], t[2]) : globalCloth
   );
+  /** Brightest channel (0-255) below which a pixel is plain black in this light */
+  const blackLevel = 255 * Math.max(0.09, globalCloth.v * 0.17);
 
   // 2. Foreground mask in camera pixels, limited to the playing surface and skipping pockets
   const rgbThresh = 54 - sensitivity * 24;
@@ -1358,12 +1360,14 @@ export function detectBallsInCameraFrame(
       const cloth = tileCloth[tv * tilesU + tu];
       const i = (y * w + x) * 4;
       if (isBallPixelVsCloth(pixels[i], pixels[i + 1], pixels[i + 2], cloth, rgbThresh, hueThresh)) {
-        fg[(y - y0) * rw + (x - x0)] = 1;
+        // 2 = plain black: a ball's unlit underside, the hard shadow it throws, the 8-ball
+        fg[(y - y0) * rw + (x - x0)] =
+          Math.max(pixels[i], pixels[i + 1], pixels[i + 2]) < blackLevel ? 2 : 1;
       }
     }
   }
 
-  // 3. Drop 1px specular dust
+  // 3. Drop 1px specular dust (the cleaned mask keeps the 1 / 2 classes)
   const clean = new Uint8Array(rw * rh);
   for (let y = 1; y < rh - 1; y++) {
     for (let x = 1; x < rw - 1; x++) {
@@ -1374,7 +1378,7 @@ export function detectBallsInCameraFrame(
       if (fg[idx + 1]) n++;
       if (fg[idx - rw]) n++;
       if (fg[idx + rw]) n++;
-      if (n >= 3) clean[idx] = 1;
+      if (n >= 3) clean[idx] = fg[idx];
     }
   }
 
@@ -1406,6 +1410,16 @@ export function detectBallsInCameraFrame(
     cand: RawCandidate;
     u: number;
     v: number;
+    /** Where the centre really measured, before being held inside the cushions */
+    uRaw: number;
+    vRaw: number;
+    /** Centre and expected radius in the image */
+    px: number;
+    py: number;
+    rPx: number;
+    /** Share of the disc that is black (pocket, hard shadow, 8-ball) and that is plainly ball */
+    black: number;
+    ballish: number;
   }
   const found: Found[] = [];
   const visited = new Uint8Array(rw * rh);
@@ -1418,12 +1432,43 @@ export function detectBallsInCameraFrame(
     const tu = Math.min(tilesU - 1, Math.max(0, Math.floor(uv.u * tilesU)));
     const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(uv.v * tilesV)));
     const clothHere = tileCloth[tv * tilesU + tu];
-    const cand = inspectBallDisc(pixels, w, h, cx, cy, radius, area, expArea, clothHere?.h);
+    const cand = inspectBallDisc(
+      pixels, w, h, cx, cy, radius, area, expArea, clothHere?.h, clothHere?.v
+    );
     if (!cand) return;
+    // What the disc is made of: black, ball, or just cloth
+    const rIn = Math.max(2, radius * 0.85);
+    const rInt = Math.ceil(rIn);
+    let nAll = 0;
+    let nBlack = 0;
+    let nBall = 0;
+    for (let dy = -rInt; dy <= rInt; dy++) {
+      const yy = Math.round(cy + dy);
+      if (yy < 0 || yy >= h) continue;
+      for (let dx = -rInt; dx <= rInt; dx++) {
+        if (dx * dx + dy * dy > rIn * rIn) continue;
+        const xx = Math.round(cx + dx);
+        if (xx < 0 || xx >= w) continue;
+        const i = (yy * w + xx) * 4;
+        const pr = pixels[i];
+        const pg = pixels[i + 1];
+        const pb = pixels[i + 2];
+        nAll++;
+        if (Math.max(pr, pg, pb) < blackLevel) nBlack++;
+        else if (isBallPixelVsCloth(pr, pg, pb, clothHere ?? globalCloth, rgbThresh, hueThresh)) nBall++;
+      }
+    }
     found.push({
       cand,
       u: Math.max(R / bedW, Math.min(1 - R / bedW, uv.u)),
       v: Math.max(R / bedH, Math.min(1 - R / bedH, uv.v)),
+      uRaw: uv.u,
+      vRaw: uv.v,
+      px: cx,
+      py: cy,
+      rPx: Math.max(2, Math.sqrt(expArea / Math.PI)),
+      black: nAll > 0 ? nBlack / nAll : 0,
+      ballish: nAll > 0 ? nBall / nAll : 0,
     });
   };
 
@@ -1442,6 +1487,14 @@ export function detectBallsInCameraFrame(
       let bx1 = sx;
       let by0 = sy;
       let by1 = sy;
+      // The same, for the pixels that are not black
+      let litCount = 0;
+      let litSumX = 0;
+      let litSumY = 0;
+      let lx0 = rw;
+      let lx1 = -1;
+      let ly0 = rh;
+      let ly1 = -1;
 
       while (head < tail) {
         const cur = queue[head++];
@@ -1453,6 +1506,15 @@ export function detectBallsInCameraFrame(
         if (cx > bx1) bx1 = cx;
         if (cy < by0) by0 = cy;
         if (cy > by1) by1 = cy;
+        if (clean[cur] === 1) {
+          litCount++;
+          litSumX += cx;
+          litSumY += cy;
+          if (cx < lx0) lx0 = cx;
+          if (cx > lx1) lx1 = cx;
+          if (cy < ly0) ly0 = cy;
+          if (cy > ly1) ly1 = cy;
+        }
         if (cx > 0 && clean[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = 1; queue[tail++] = cur - 1; }
         if (cx < rw - 1 && clean[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = 1; queue[tail++] = cur + 1; }
         if (cy > 0 && clean[cur - rw] && !visited[cur - rw]) { visited[cur - rw] = 1; queue[tail++] = cur - rw; }
@@ -1473,16 +1535,12 @@ export function detectBallsInCameraFrame(
       const bh = by1 - by0 + 1;
       const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
 
-      if (area <= expArea * 1.9 && bw <= expR * 3 && bh <= expR * 3 && aspect < 1.9) {
-        const cx = centX * 0.55 + ((bx0 + bx1) * 0.5 + x0) * 0.45;
-        const cy = centY * 0.55 + ((by0 + by1) * 0.5 + y0) * 0.45;
-        const estR = Math.max(expR * 0.65, Math.min(expR * 1.4, Math.sqrt(area / Math.PI)));
-        pushCandidate(cx, cy, estR, area, expArea);
-      } else {
-        // Several balls touching or overlapping in the image: peel off best-filled discs
+      /** Best-filled discs of one pixel class (0 = any) peeled off this blob, one ball each */
+      const peel = (cls: 0 | 1 | 2, minFill: number, maxPeaks: number, avoidFrom = -1) => {
         const cluster = new Uint8Array(bw * bh);
         for (let k = 0; k < tail; k++) {
           const cur = queue[k];
+          if (cls !== 0 && clean[cur] !== cls) continue;
           const cx = cur % rw;
           const cy = (cur - cx) / rw;
           cluster[(cy - by0) * bw + (cx - bx0)] = 1;
@@ -1490,7 +1548,6 @@ export function detectBallsInCameraFrame(
         const rCheck = Math.max(2, Math.floor(expR * 0.85));
         const stepGrid = Math.max(1, Math.floor(expR * 0.3));
         const sampleStep = rCheck > 6 ? 2 : 1;
-        const maxPeaks = Math.min(16, Math.ceil(area / (expArea * 0.65)));
         for (let k = 0; k < maxPeaks; k++) {
           let bestX = -1;
           let bestY = -1;
@@ -1517,8 +1574,17 @@ export function detectBallsInCameraFrame(
               }
             }
           }
-          if (bestFill < 0.6 || bestX < 0) break;
-          pushCandidate(bestX + bx0 + x0, bestY + by0 + y0, expR, expArea * bestFill, expArea);
+          if (bestFill < minFill || bestX < 0) break;
+          // Not one more ball when it sits right under a ball already found here: that is the
+          // ball's own black underside running into its shadow
+          let underABall = false;
+          for (let j = Math.max(0, avoidFrom); avoidFrom >= 0 && j < found.length; j++) {
+            const d = Math.hypot(found[j].px - (bestX + bx0 + x0), found[j].py - (bestY + by0 + y0));
+            if (d < expR * 1.5) underABall = true;
+          }
+          if (!underABall) {
+            pushCandidate(bestX + bx0 + x0, bestY + by0 + y0, expR, expArea * bestFill, expArea);
+          }
           const clearR = Math.ceil(expR * 1.3);
           for (let dy = -clearR; dy <= clearR; dy++) {
             for (let dx = -clearR; dx <= clearR; dx++) {
@@ -1529,15 +1595,88 @@ export function detectBallsInCameraFrame(
             }
           }
         }
+      };
+
+      // Black joined onto something lit: a ball together with its own unlit underside and the
+      // hard shadow it throws. Measured as one blob the shadow drags the centre off the ball and
+      // can pass for a second ball, so the lit part is measured by itself.
+      const blackCount = area - litCount;
+      const blackShare = blackCount / area;
+      if (blackShare >= 0.12 && blackShare < 0.8 && litCount >= expArea * 0.3) {
+        const firstHere = found.length;
+        const lw = lx1 - lx0 + 1;
+        const lh = ly1 - ly0 + 1;
+        const litAspect = Math.max(lw, lh) / Math.max(1, Math.min(lw, lh));
+        if (litCount <= expArea * 1.9 && lw <= expR * 3 && lh <= expR * 3 && litAspect < 1.9) {
+          const cx = (litSumX / litCount) * 0.55 + (lx0 + lx1) * 0.5 * 0.45 + x0;
+          // The lamp lights the top of a ball, so the top edge is real even when the bottom is
+          // lost in black: hang the centre one radius below it.
+          const cy =
+            lh >= expR * 1.7
+              ? (litSumY / litCount) * 0.55 + (ly0 + ly1) * 0.5 * 0.45 + y0
+              : ly0 + expR + y0;
+          pushCandidate(cx, cy, expR, Math.min(litCount, expArea), expArea);
+        } else {
+          peel(1, 0.6, Math.min(16, Math.ceil(litCount / (expArea * 0.65))));
+        }
+        // A complete black disc in there is the 8-ball sitting against the others
+        if (blackCount >= expArea * 0.55) peel(2, 0.8, 2, firstHere);
+        continue;
+      }
+
+      if (area <= expArea * 1.9 && bw <= expR * 3 && bh <= expR * 3 && aspect < 1.9) {
+        const cx = centX * 0.55 + ((bx0 + bx1) * 0.5 + x0) * 0.45;
+        const cy = centY * 0.55 + ((by0 + by1) * 0.5 + y0) * 0.45;
+        const estR = Math.max(expR * 0.65, Math.min(expR * 1.4, Math.sqrt(area / Math.PI)));
+        pushCandidate(cx, cy, estR, area, expArea);
+      } else {
+        // Several balls touching or overlapping in the image: peel off best-filled discs
+        peel(0, 0.6, Math.min(16, Math.ceil(area / (expArea * 0.65))));
       }
     }
   }
 
-  // 5. No two balls can sit closer than a ball width (allow slack for touching balls)
-  found.sort((a, b) => b.cand.score - a.cand.score);
+  // 5. Things that are black but are not balls. In a dim room a pocket mouth, the shadow under
+  //    the cushion and the hard shadow beside a ball are all as black as the 8-ball, so colour
+  //    cannot tell them apart; where they sit and what shares the disc with them can.
+  const pocketNearM = (f: Found): number => {
+    let best = Infinity;
+    for (let p = 0; p < 6; p++) {
+      const corner = p !== 1 && p !== 4;
+      const d = Math.hypot((f.uRaw - pocketsUv[p][0]) * bedW, (f.vRaw - pocketsUv[p][1]) * bedH);
+      // In ball radii beyond the pocket's reach: corner mouths are wider than side ones
+      best = Math.min(best, d - R * (corner ? 3.6 : 3.4));
+    }
+    return best;
+  };
+  const edgeDistM = (f: Found): number =>
+    Math.min(f.uRaw * bedW, (1 - f.uRaw) * bedW, f.vRaw * bedH, (1 - f.vRaw) * bedH);
+  const realBalls = found.filter((f) => {
+    const mostlyNotBall = f.ballish < 0.45;
+    // A pocket mouth, or the dark gap under a cushion: a good part black, the rest cloth and rail.
+    // (A ball hanging in the jaws fills its own disc, so little of it is black.)
+    if (f.black >= 0.3 && f.ballish < 0.6 && (pocketNearM(f) < 0 || edgeDistM(f) < R * 0.3)) {
+      return false;
+    }
+    const neighbour = found.some(
+      (o) =>
+        o !== f &&
+        o.ballish >= 0.5 &&
+        Math.hypot(o.px - f.px, o.py - f.py) < 2.3 * Math.max(o.rPx, f.rPx)
+    );
+    if (!neighbour) return true;
+    // The hard shadow a neighbouring ball throws on the cloth: black, but not a full black disc
+    if (f.black >= 0.35 && f.black < 0.8 && f.ballish < 0.35) return false;
+    // A second "ball" centred on the cushion line right behind a real one
+    if (edgeDistM(f) < R * 0.3 && mostlyNotBall) return false;
+    return true;
+  });
+
+  // 6. No two balls can sit closer than a ball width (allow slack for touching balls)
+  realBalls.sort((a, b) => b.cand.score - a.cand.score);
   const kept: Found[] = [];
   const minSepM = R * 1.6;
-  for (const f of found) {
+  for (const f of realBalls) {
     if (
       kept.every(
         (k) => Math.hypot((f.u - k.u) * bedW, (f.v - k.v) * bedH) >= minSepM

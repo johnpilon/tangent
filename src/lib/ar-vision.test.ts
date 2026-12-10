@@ -79,7 +79,21 @@ function renderTableScene(
   W: number,
   H: number,
   balls: SceneBall[],
-  opts: { yShift?: number; decoyFromY?: number; pockets?: boolean; gain?: number } = {}
+  opts: {
+    yShift?: number;
+    decoyFromY?: number;
+    pockets?: boolean;
+    gain?: number;
+    /** Cloth colour, when not the default green */
+    cloth?: Rgb;
+    /** Radius of the pocket mouths (m) */
+    pocketR?: number;
+    /**
+     * Pool-hall lighting: one hard lamp overhead in a dark room. The underside of every
+     * ball goes nearly black and each ball throws a black shadow on the cloth towards the camera.
+     */
+    hardLight?: boolean;
+  } = {}
 ): Uint8ClampedArray {
   const out = new Uint8ClampedArray(W * H * 4);
   const bw = pose.bedWidthM;
@@ -90,7 +104,14 @@ function renderTableScene(
   const yShift = opts.yShift ?? 0;
   const gain = opts.gain ?? 1;
   // Pocket mouths cut into the cushion line: 4 corners and the middle of both long rails.
-  const pocketR = 0.062;
+  const pocketR = opts.pocketR ?? 0.062;
+  const clothRgb: Rgb = opts.cloth ?? CLOTH;
+  const cushionRgb: Rgb = opts.cloth
+    ? [opts.cloth[0] * 0.86, opts.cloth[1] * 0.88, opts.cloth[2] * 0.88]
+    : CUSHION;
+  // Direction from the table to the lamp
+  const lampLen = Math.hypot(0.15, -0.4, 1);
+  const lamp: [number, number, number] = [0.15 / lampLen, -0.4 / lampLen, 1 / lampLen];
   const pockets: Array<[number, number]> = opts.pockets
     ? [
         [-c * 0.4, -c * 0.4],
@@ -121,8 +142,21 @@ function renderTableScene(
         const topInWood =
           tx >= -c - wood && tx <= bw + c + wood && ty >= -c - wood && ty <= bh + c + wood;
 
-        if (topInBed && groundInBed) rgb = CLOTH;
-        else if (topInCloth) rgb = CUSHION; // cushion top, or its face seen over the near rail
+        if (topInBed && groundInBed) {
+          rgb = clothRgb;
+          if (opts.hardLight) {
+            // Hard shadow: is a ball between this bit of cloth and the lamp?
+            for (const b of balls) {
+              const sx = b.u * bw - gx;
+              const sy = b.v * bh - gy;
+              const alongLamp = sx * lamp[0] + sy * lamp[1] + R * lamp[2];
+              if (alongLamp > 0 && sx * sx + sy * sy + R * R - alongLamp * alongLamp < R * R) {
+                rgb = [clothRgb[0] * 0.06, clothRgb[1] * 0.04, clothRgb[2] * 0.04];
+                break;
+              }
+            }
+          }
+        } else if (topInCloth) rgb = cushionRgb; // cushion top, or its face seen over the near rail
         else if (topInWood) rgb = WOOD;
 
         for (const [px0, py0] of pockets) {
@@ -143,9 +177,9 @@ function renderTableScene(
             const d2 = ox * ox + oy * oy + oz * oz - along * along;
             if (d2 < R * R) {
               // Simple top-lit shading so the lower rim is darker, like a real ball.
-              const shade = 0.82 + 0.18 * Math.sqrt(1 - d2 / (R * R));
+              let shade = 0.82 + 0.18 * Math.sqrt(1 - d2 / (R * R));
               let base = b.rgb;
-              if (b.capRgb || b.numberDir) {
+              if (b.capRgb || b.numberDir || opts.hardLight) {
                 // Surface normal where this ray meets the ball. The ray runs from the cloth up
                 // towards the camera, so the side the camera sees is the FAR crossing.
                 const hit = along + Math.sqrt(R * R - d2);
@@ -161,6 +195,8 @@ function renderTableScene(
                 // The band is half the ball wide; a number circle is about 0.4 of its diameter.
                 if (b.capRgb && Math.abs(dot(b.axis ?? [1, 0, 0])) > 0.5) base = b.capRgb;
                 if (b.numberDir && dot(b.numberDir) > 0.92) base = [236, 232, 214];
+                // Lit from the lamp's side; the underside only catches a little bounce
+                if (opts.hardLight) shade = 0.1 + 0.9 * Math.max(0, Math.min(1, dot(lamp) * 1.1 + 0.45));
               }
               rgb = [base[0] * shade, base[1] * shade, base[2] * shade];
               break;
@@ -513,6 +549,123 @@ describe('AR vision: naming the balls by colour', () => {
     for (const r of namesFor(set, 1)) {
       expect(`${r.want} -> ${r.got}`).toBe(`${r.want} -> ${r.want}`);
     }
+  });
+});
+
+describe('AR vision: a dim pool hall with a traditional set', () => {
+  const W = 960;
+  const H = 540;
+  const size: TableSizeId = '7ft';
+  const spec = TABLE_SIZES[size];
+  // Standing at the near long rail, phone held low: the view the app really gets
+  const pose = createOrbitTablePose(size, W, H, {
+    azimuthDeg: 6,
+    elevationDeg: 27,
+    distanceM: 2.7,
+  });
+  const TEAL: Rgb = [70, 160, 165];
+  const WHITE: Rgb = [240, 238, 228];
+  const toCamera: [number, number, number] = [0.1, 0.88, 0.46];
+  const hall = { cloth: TEAL, pockets: true, pocketR: 0.1, hardLight: true };
+
+  function detect(balls: SceneBall[]) {
+    const pixels = renderTableScene(pose, W, H, balls, hall);
+    return detectBallsInCameraFrame(pixels, W, H, pose);
+  }
+  function nameAt(found: ReturnType<typeof detect>, b: SceneBall): string | null {
+    let best: { d: number; type: string | null } = { d: spec.ballDiameterM, type: null };
+    for (const f of found) {
+      const d = Math.hypot((f.u - b.u) * spec.bedWidthM, (f.v - b.v) * spec.bedHeightM);
+      if (d < best.d) best = { d, type: f.ballType };
+    }
+    return best.type;
+  }
+
+  // Dark balls as they look in that light: the body is far darker than the white on it
+  const table: Array<SceneBall & { want: string }> = [
+    { want: '1', u: 0.43, v: 0.32, rgb: [240, 198, 30] },
+    { want: '2', u: 0.81, v: 0.82, rgb: [26, 52, 140] },
+    { want: '3', u: 0.29, v: 0.7, rgb: [214, 36, 40] },
+    // Purple 4 with its white number circle straight at the camera
+    { want: '4', u: 0.6, v: 0.66, rgb: [58, 34, 96], numberDir: toCamera },
+    { want: '5', u: 0.24, v: 0.2, rgb: [240, 118, 28] },
+    { want: '6', u: 0.52, v: 0.5, rgb: [22, 70, 52] },
+    { want: '8', u: 0.36, v: 0.52, rgb: [14, 16, 18] },
+    { want: '10', u: 0.36, v: 0.12, rgb: [26, 52, 140], capRgb: WHITE },
+    { want: '11', u: 0.14, v: 0.42, rgb: [214, 36, 40], capRgb: WHITE },
+    // Green 14 with a white cap at the camera: white, with a dark band down one side
+    { want: '14', u: 0.18, v: 0.6, rgb: [22, 70, 52], capRgb: WHITE, axis: [0.75, 0.6, 0.3] },
+    { want: '12', u: 0.9, v: 0.6, rgb: [58, 34, 96], capRgb: WHITE, axis: [1, 0.3, 0.2] },
+  ];
+
+  it('finds the balls and nothing else: no pockets, no shadows', () => {
+    const found = detect(table);
+    const names = found.map((f) => f.ballType).sort();
+    expect(found.length, `found ${names.join(',')}`).toBe(table.length);
+    // ...and each one where it really is, to half a ball width, shadow or no shadow
+    for (const b of table) {
+      let nearest = Infinity;
+      for (const f of found) {
+        nearest = Math.min(
+          nearest,
+          Math.hypot((f.u - b.u) * spec.bedWidthM, (f.v - b.v) * spec.bedHeightM)
+        );
+      }
+      expect(nearest, `ball ${b.want} is off by ${(nearest * 1000).toFixed(0)} mm`).toBeLessThan(
+        spec.ballDiameterM / 2
+      );
+    }
+  });
+
+  it('names dark balls by their body, not by the white spot or cap facing the camera', () => {
+    const found = detect(table);
+    for (const b of table) {
+      expect(`${b.want} -> ${nameAt(found, b)}`).toBe(`${b.want} -> ${b.want}`);
+    }
+  });
+
+  it('calls nothing the cue ball when the cue ball is not on the table', () => {
+    const found = detect(table);
+    expect(found.filter((f) => f.ballType === 'cue')).toHaveLength(0);
+  });
+
+  it('still finds the cue ball when it is there', () => {
+    const withCue = [...table, { want: 'cue', u: 0.7, v: 0.3, rgb: WHITE }];
+    const found = detect(withCue);
+    for (const b of withCue) {
+      expect(`${b.want} -> ${nameAt(found, b)}`).toBe(`${b.want} -> ${b.want}`);
+    }
+  });
+
+  it('finds a green ball on blue-green cloth, where it is nearly the colour of a shadow', () => {
+    // Colours measured from a real photo the app missed the 6 in
+    const cloth: Rgb = [61, 142, 143];
+    const balls: SceneBall[] = [
+      { u: 0.3, v: 0.4, rgb: [240, 238, 228] },
+      { u: 0.62, v: 0.55, rgb: [52, 120, 95] },
+    ];
+    const pixels = renderTableScene(pose, W, H, balls, { cloth, pockets: true });
+    const found = detectBallsInCameraFrame(pixels, W, H, pose);
+    expect(found).toHaveLength(2);
+    expect(nameAt(found, balls[1])).toMatch(/^(6|14)$/);
+  });
+
+  it('never reports more balls than a set holds', () => {
+    // 18 things on the cloth (two of them stray chalk-coloured discs): 16 names at most, no repeats
+    const colours: Rgb[] = [
+      [240, 198, 30], [26, 52, 140], [214, 36, 40], [58, 34, 96], [240, 118, 28], [22, 70, 52],
+      [128, 30, 44],
+    ];
+    const many: SceneBall[] = [{ u: 0.5, v: 0.5, rgb: WHITE }, { u: 0.5, v: 0.3, rgb: [14, 16, 18] }];
+    colours.forEach((rgb, i) => {
+      many.push({ u: 0.1 + i * 0.12, v: 0.15, rgb });
+      many.push({ u: 0.1 + i * 0.12, v: 0.8, rgb, capRgb: WHITE });
+    });
+    many.push({ u: 0.3, v: 0.48, rgb: [60, 110, 200] }, { u: 0.75, v: 0.5, rgb: [60, 110, 200] });
+    const found = detect(many);
+    expect(found.length).toBeLessThanOrEqual(16);
+    const names = found.map((f) => f.ballType);
+    expect(new Set(names).size).toBe(names.length);
   });
 });
 

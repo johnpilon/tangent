@@ -1059,7 +1059,9 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       }
 
       // 3. Per-Ball 3D Target Rings (Z = 0 felt ellipse + Z = +R sphere ring + GREEN/AMBER status!)
-      const items = verif?.balls ?? [];
+      //    Not while a snapshot is being checked: those rings say where balls SHOULD go, and on
+      //    top of the balls just read from the table they look like the app arguing with it.
+      const items = pendingSnapshotRef.current ? [] : verif?.balls ?? [];
       for (const item of items) {
         const { projection, status, ballType } = item;
         const meta = BALL_META[ballType];
@@ -2169,8 +2171,8 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                 ? 'Tap 2nd corner'
                 : totalTargets > 0
                 ? allLocked
-                  ? `All ${totalTargets} Locked ✓`
-                  : `${lockedCount}/${totalTargets} Spotted`
+                  ? `All ${totalTargets} in place ✓`
+                  : `${lockedCount}/${totalTargets} in place`
                 : `${TABLE_SIZES[xrState.tableFrame?.tableSizeId ?? tableSizeId].shortLabel} Mapped ✓`}
             </span>
             {xrState.phase === 'locked' && (
@@ -2340,8 +2342,8 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                     : 'Point at the table…'
                   : totalTargets > 0
                   ? allLocked
-                    ? `All ${totalTargets} Locked ✓`
-                    : `${lockedCount}/${totalTargets} Spotted`
+                    ? `All ${totalTargets} in place ✓`
+                    : `${lockedCount}/${totalTargets} in place`
                   : engine === 'sim'
                   ? '3D AR Sim'
                   : `${TABLE_SIZES[tableSizeId].shortLabel} Locked ✓`}
