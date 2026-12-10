@@ -1207,42 +1207,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                   height={TABLE_ARTWORK.felt.height}
                 />
               </clipPath>
-              {/* Photorealistic Tournament Cue Stick Cylindrical Gradients */}
-              <linearGradient id="cue-ferrule-grad" x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stopColor="#ffffff" />
-                <stop offset="35%" stopColor="#fafaf9" />
-                <stop offset="75%" stopColor="#e7e5e4" />
-                <stop offset="100%" stopColor="#a8a29e" />
-              </linearGradient>
-              <linearGradient id="cue-maple-grad" x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stopColor="#f3dfb8" />
-                <stop offset="28%" stopColor="#fff7e6" />
-                <stop offset="62%" stopColor="#dec08f" />
-                <stop offset="100%" stopColor="#9c7744" />
-              </linearGradient>
-              <linearGradient id="cue-steel-grad" x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stopColor="#d4d4d8" />
-                <stop offset="30%" stopColor="#ffffff" />
-                <stop offset="68%" stopColor="#a1a1aa" />
-                <stop offset="100%" stopColor="#3f3f46" />
-              </linearGradient>
-              <linearGradient id="cue-ebony-grad" x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stopColor="#3f3f46" />
-                <stop offset="26%" stopColor="#71717a" />
-                <stop offset="56%" stopColor="#18181b" />
-                <stop offset="100%" stopColor="#09090b" />
-              </linearGradient>
-              <linearGradient id="cue-linen-grad" x1="0%" y1="0%" x2="0%" y2="100%">
-                <stop offset="0%" stopColor="#27272a" />
-                <stop offset="34%" stopColor="#46464f" />
-                <stop offset="72%" stopColor="#1c1c20" />
-                <stop offset="100%" stopColor="#0d0d10" />
-              </linearGradient>
-              <linearGradient id="cue-inlay-grad" x1="0%" y1="0%" x2="100%" y2="0%">
-                <stop offset="0%" stopColor="#fde68a" />
-                <stop offset="55%" stopColor="#f59e0b" />
-                <stop offset="100%" stopColor="#b45309" />
-              </linearGradient>
             </defs>
 
             {/* Felt Markings: Pool Kitchen/Spots OR Snooker Baulk Line + D + 6 Spots */}
@@ -1600,6 +1564,28 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     const r2 = halfW(x2);
                     return `${x1.toFixed(1)},${(-r1).toFixed(2)} ${x2.toFixed(1)},${(-r2).toFixed(2)} ${x2.toFixed(1)},${r2.toFixed(2)} ${x1.toFixed(1)},${r1.toFixed(2)}`;
                   };
+                  // A strip along the cue between two fractions of its half-width (-1 top, 1 bottom)
+                  const band = (x1: number, x2: number, f1: number, f2: number) => {
+                    const r1 = halfW(x1);
+                    const r2 = halfW(x2);
+                    return `${x1.toFixed(1)},${(r1 * f1).toFixed(2)} ${x2.toFixed(1)},${(r2 * f1).toFixed(2)} ${x2.toFixed(1)},${(r2 * f2).toFixed(2)} ${x1.toFixed(1)},${(r1 * f2).toFixed(2)}`;
+                  };
+                  // Round-looking section of the cue from plain fills: body, a highlight strip and
+                  // a shaded underside. Deliberately no SVG gradients: on some Android GPUs a
+                  // gradient-filled shape that is being rotated flashes as a filled rectangle.
+                  const section = (
+                    x1: number,
+                    x2: number,
+                    body: string,
+                    light: number,
+                    shade: number
+                  ) => (
+                    <>
+                      <polygon points={poly(x1, x2)} fill={body} />
+                      <polygon points={band(x1, x2, -0.72, -0.2)} fill="#ffffff" fillOpacity={light} />
+                      <polygon points={band(x1, x2, 0.4, 1)} fill="#000000" fillOpacity={shade} />
+                    </>
+                  );
 
                   // Shadow shifts slightly more at higher cue elevation to sell 3D height
                   const shX = 4 + (cueStickGeom.elevDeg / 80) * 10;
@@ -1610,10 +1596,13 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                       {/* Soft grounded table shadow */}
                       <g
                         transform={`translate(${(cueStickGeom.tip.x + shX).toFixed(1)}, ${(cueStickGeom.tip.y + shY).toFixed(1)}) rotate(${cueStickGeom.backAngleDeg.toFixed(2)})`}
-                        opacity={0.42}
                       >
-                        <polygon points={poly(0, L)} fill="#000000" />
-                        <ellipse cx={L} cy={0} rx={3.5} ry={halfW(L)} fill="#000000" />
+                        {/* One shape with its own opacity (no see-through group to composite) */}
+                        <path
+                          d={`M 0 ${(-halfW(0)).toFixed(2)} L ${L.toFixed(1)} ${(-halfW(L)).toFixed(2)} Q ${(L + 4.6).toFixed(1)} 0 ${L.toFixed(1)} ${halfW(L).toFixed(2)} L 0 ${halfW(0).toFixed(2)} Z`}
+                          fill="#000000"
+                          fillOpacity={0.42}
+                        />
                       </g>
 
                       {/* Cue stick body in local tip-to-butt coordinates */}
@@ -1626,15 +1615,15 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                           fill="#2563eb"
                         />
                         {/* Chalk powder highlight on tip */}
-                        <ellipse cx={-0.6} cy={-1.1} rx={1.8} ry={1.1} fill="#7dd3fc" opacity={0.85} />
+                        <ellipse cx={-0.6} cy={-1.1} rx={1.8} ry={1.1} fill="#7dd3fc" fillOpacity={0.85} />
                         {/* Layered leather tip pad */}
                         <polygon points={poly(3.2, 5.4)} fill="#5c3a21" />
 
                         {/* 2. Ivory Ferrule */}
-                        <polygon points={poly(5.4, xFerrule)} fill="url(#cue-ferrule-grad)" />
+                        {section(5.4, xFerrule, '#efedea', 0.7, 0.2)}
 
                         {/* 3. Pro-Taper Canadian Hard-Rock Maple Shaft */}
-                        <polygon points={poly(xFerrule, xJointStart)} fill="url(#cue-maple-grad)" />
+                        {section(xFerrule, xJointStart, '#e6cb98', 0.55, 0.26)}
                         {/* Specular shaft highlight ridge */}
                         <line
                           x1={xFerrule + 2}
@@ -1646,18 +1635,18 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                         />
 
                         {/* 4. Stainless Joint Collar + Phenolic & Emerald/Gold Ringwork */}
-                        <polygon points={poly(xJointStart, xJointEnd)} fill="url(#cue-steel-grad)" />
+                        {section(xJointStart, xJointEnd, '#c2c2c9', 0.8, 0.45)}
                         <polygon points={poly(xJointStart - 3.5, xJointStart)} fill="#18181b" />
                         <polygon points={poly(xJointStart - 1.4, xJointStart)} fill="#34d399" />
                         <polygon points={poly(xJointEnd, xJointEnd + 3.5)} fill="#18181b" />
                         <polygon points={poly(xJointEnd, xJointEnd + 1.5)} fill="#fbbf24" />
 
                         {/* 5. Glossy Ebony Forearm with Classic Flame-Maple Spliced Points */}
-                        <polygon points={poly(xJointEnd + 3.5, xWrapStart)} fill="url(#cue-ebony-grad)" />
+                        {section(xJointEnd + 3.5, xWrapStart, '#1f1f24', 0.3, 0.5)}
                         <polygon
                           points={`${(xJointEnd + 9).toFixed(1)},0 ${(xWrapStart - 3).toFixed(1)},${(-halfW(xWrapStart) * 0.56).toFixed(2)} ${(xWrapStart - 3).toFixed(1)},${(halfW(xWrapStart) * 0.56).toFixed(2)}`}
-                          fill="url(#cue-inlay-grad)"
-                          opacity={0.92}
+                          fill="#f5a524"
+                          fillOpacity={0.92}
                         />
                         {/* Center ivory diamond inlay inside forearm */}
                         <polygon
@@ -1666,7 +1655,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                         />
 
                         {/* 6. Textured Black Irish-Linen Grip Wrap */}
-                        <polygon points={poly(xWrapStart, xWrapEnd)} fill="url(#cue-linen-grad)" />
+                        {section(xWrapStart, xWrapEnd, '#26262b', 0.14, 0.45)}
                         <line
                           x1={xWrapStart + 3}
                           y1={0}
@@ -1681,12 +1670,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                         <polygon points={poly(xWrapEnd - 1.8, xWrapEnd)} fill="#d4d4d8" />
 
                         {/* 7. Ebony Butt Sleeve + Gold Diamond + Ivory Butt Cap + Rubber Bumper */}
-                        <polygon points={poly(xWrapEnd, xCapStart)} fill="url(#cue-ebony-grad)" />
+                        {section(xWrapEnd, xCapStart, '#1f1f24', 0.3, 0.5)}
                         <polygon
                           points={`${(xWrapEnd + (xCapStart - xWrapEnd) * 0.25).toFixed(1)},0 ${(xWrapEnd + (xCapStart - xWrapEnd) * 0.52).toFixed(1)},-2.7 ${(xWrapEnd + (xCapStart - xWrapEnd) * 0.78).toFixed(1)},0 ${(xWrapEnd + (xCapStart - xWrapEnd) * 0.52).toFixed(1)},2.7`}
                           fill="#fbbf24"
                         />
-                        <polygon points={poly(xCapStart, xCapEnd)} fill="url(#cue-ferrule-grad)" />
+                        {section(xCapStart, xCapEnd, '#efedea', 0.7, 0.2)}
                         {/* Rounded rubber bumper */}
                         <path
                           d={`M ${xCapEnd.toFixed(1)} ${(-halfW(xCapEnd)).toFixed(2)} L ${L.toFixed(1)} ${(-halfW(L) * 0.85).toFixed(2)} Q ${(L + 5.2).toFixed(1)} 0 ${L.toFixed(1)} ${(halfW(L) * 0.85).toFixed(2)} L ${xCapEnd.toFixed(1)} ${halfW(xCapEnd).toFixed(2)} Z`}
