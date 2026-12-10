@@ -14,6 +14,8 @@ import {
   Eye,
   EyeOff,
   FlipHorizontal2,
+  Flashlight,
+  Footprints,
   Layers,
   Lock,
   Move,
@@ -22,10 +24,14 @@ import {
   RefreshCw,
   RotateCcw,
   ScanEye,
+  SlidersHorizontal,
+  Sun,
   Target,
   Trash2,
   Unlock,
   X,
+  Zap,
+  ZoomIn,
 } from 'lucide-react';
 import type {
   Annotation,
@@ -47,10 +53,24 @@ import {
   projectTable3D,
   projectTableCircle,
   smoothTrackingCorners,
+  solveTablePoseAutoOrient,
   solveTablePoseFromCorners,
   unprojectPixelToHeight,
   type TableCameraPose,
+  type TableCornerKind,
 } from '@/lib/ar-pose';
+import {
+  alignCornerLabels,
+  applyCameraSetting,
+  coverSourceRect,
+  DIGITAL_ZOOM_RANGE,
+  NO_CAMERA_CAPABILITIES,
+  readCameraCapabilities,
+  scaleQuad,
+  snapCornerToDetected,
+  type CameraCapabilities,
+  type CameraSettings,
+} from '@/lib/ar-camera';
 import {
   AR_TOLERANCES,
   createInitialSimPhysicalBalls,
@@ -77,13 +97,12 @@ const ENABLE_CARD_SCALE_CHECK = false;
 type ArEngine = 'idle' | 'webxr' | 'camera' | 'sim';
 
 const QUICK_PLACE_BALLS: BallType[] = ['cue', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
-const CORNER_LABELS = ['TL', 'TR', 'BR', 'BL'] as const;
 
 export interface ArSnapshotImport {
   balls: PlacedBall[];
   warpedPhotoUrl: string;
   detectedClothColor: ClothColorId;
-  mode: 'replace' | 'append-frame' | 'grade-drill';
+  mode: 'replace' | 'append-frame' | 'grade-drill' | 'simulate';
   drill?: Drill | null;
 }
 
@@ -107,6 +126,57 @@ interface PendingSnapshot {
   balls: PlacedBall[];
   warpedPhotoUrl: string;
   detectedClothColor: ClothColorId;
+}
+
+type TableStatus = 'searching' | 'clipped' | 'locked';
+
+const FIX_POOL_TYPES: BallType[] = [
+  'cue', '1', '2', '3', '4', '5', '6', '7',
+  '8', '9', '10', '11', '12', '13', '14', '15',
+];
+const FIX_SNOOKER_TYPES: BallType[] = [
+  'cue', 'red', 'yellow', 'green', 'brown', 'blue', 'pink', 'black',
+];
+
+/** A still frame held on screen while the user confirms (or corrects) what was captured */
+interface FrozenFrame {
+  canvas: HTMLCanvasElement;
+  pixels: Uint8ClampedArray;
+  w: number;
+  h: number;
+  /** Frozen-frame pixels per live-canvas pixel */
+  k: number;
+  /** Corners the detector found on this still (frozen-frame pixels), for pocket snapping */
+  detected: QuadCorners | null;
+}
+
+/** Draggable pocket-corner handles joined by a dashed outline of where the cloth ends. */
+function drawCornerHandles(ctx: CanvasRenderingContext2D, corners: QuadCorners) {
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(corners[0].x, corners[0].y);
+  for (let i = 1; i < 4; i++) ctx.lineTo(corners[i].x, corners[i].y);
+  ctx.closePath();
+  ctx.setLineDash([5, 5]);
+  ctx.strokeStyle = 'rgba(255,255,255,0.55)';
+  ctx.lineWidth = 1.4;
+  ctx.stroke();
+  ctx.setLineDash([]);
+  for (let i = 0; i < 4; i++) {
+    const c = corners[i];
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, 15, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(14,165,233,0.28)';
+    ctx.fill();
+    ctx.strokeStyle = '#38bdf8';
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    ctx.beginPath();
+    ctx.arc(c.x, c.y, 2.5, 0, Math.PI * 2);
+    ctx.fillStyle = '#ffffff';
+    ctx.fill();
+  }
+  ctx.restore();
 }
 
 const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function ArSpotterModal(
@@ -138,6 +208,22 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   const [drillPickerOpen, setDrillPickerOpen] = useState(false);
   const [pendingSnapshot, setPendingSnapshot] = useState<PendingSnapshot | null>(null);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
+  // Vision lock + freeze-frame capture + phone camera controls
+  const [tableStatus, setTableStatus] = useState<TableStatus>('searching');
+  const [frozen, setFrozen] = useState(false);
+  /** Ball on the frozen snapshot currently being renamed / removed */
+  const [fixBallId, setFixBallId] = useState<string | null>(null);
+  const fixBallIdRef = useRef<string | null>(null);
+  fixBallIdRef.current = fixBallId;
+  const [camPanelOpen, setCamPanelOpen] = useState(false);
+  const [camCaps, setCamCaps] = useState<CameraCapabilities>(NO_CAMERA_CAPABILITIES);
+  const [camSettings, setCamSettings] = useState<CameraSettings>({
+    zoom: 1,
+    exposure: 0,
+    torch: false,
+  });
+  const [softBrightness, setSoftBrightness] = useState(1);
 
   // Live Camera (iOS / Vision fallback) state
   const [cornersLocked, setCornersLocked] = useState(false);
@@ -181,6 +267,16 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   const lastCamFrameRef = useRef<{ pixels: Uint8ClampedArray; w: number; h: number } | null>(null);
   const memoryRef = useRef<Map<string, BallSpotTrackMemory>>(new Map());
   const verificationRef = useRef<ArFrameVerificationResult | null>(null);
+  const frozenRef = useRef<FrozenFrame | null>(null);
+  /** What the tracked corners mark: the cloth outline (camera) or the exact bed (simulator) */
+  const cornerKindRef = useRef<TableCornerKind>('cloth-edge');
+  const clothHintRef = useRef<[number, number, number] | null>(null);
+  const lostTicksRef = useRef(0);
+  const tableStatusRef = useRef<TableStatus>('searching');
+  const pendingSnapshotRef = useRef<PendingSnapshot | null>(null);
+  const digitalZoomRef = useRef(1);
+  const softBrightnessRef = useRef(1);
+  const keepOpenOnXrEndRef = useRef(false);
 
   const arTargetsRef = useRef<PlacedBall[]>(arTargets);
   const arAnnotationsRef = useRef<Annotation[]>(arAnnotations);
@@ -205,6 +301,8 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   toleranceRef.current = toleranceId;
   xrManualSpottedRef.current = xrManualSpotted;
   webXrSupportedRef.current = webXrSupported;
+  pendingSnapshotRef.current = pendingSnapshot;
+  softBrightnessRef.current = softBrightness;
 
   // Probe Android Chrome WebXR once on mount so launch() knows synchronously on user click!
   useEffect(() => {
@@ -259,6 +357,12 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     cornersRef.current = null;
     poseRef.current = null;
     consecutiveJumpsRef.current = 0;
+    frozenRef.current = null;
+    setFrozen(false);
+    setCamPanelOpen(false);
+    verificationRef.current = null;
+    tableStatusRef.current = 'searching';
+    setTableStatus('searching');
   }, [stopCameraStream]);
 
   useEffect(() => {
@@ -273,6 +377,9 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       stopCameraStream();
       memoryRef.current.clear();
       setVerification(null);
+      cornerKindRef.current = 'bed';
+      frozenRef.current = null;
+      setFrozen(false);
       setTableMapped(true);
       setSimAzimuthDeg(14);
       setSimElevationDeg(37);
@@ -303,9 +410,16 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       poseRef.current = null;
       consecutiveJumpsRef.current = 0;
       setVerification(null);
+      verificationRef.current = null;
       setTableMapped(false);
       setCornersLocked(false);
       setAdjustingCorners(false);
+      frozenRef.current = null;
+      setFrozen(false);
+      cornerKindRef.current = 'cloth-edge';
+      lostTicksRef.current = 0;
+      tableStatusRef.current = 'searching';
+      setTableStatus('searching');
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         startSimFallback(targets);
@@ -313,22 +427,80 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       }
 
       try {
+        // Full-HD stream: the live view tracks on a small copy, snapshots read the full frame
         const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
+            width: { ideal: 1920 },
+            height: { ideal: 1080 },
           },
           audio: false,
         });
         streamRef.current = stream;
+        const { capabilities, settings } = readCameraCapabilities(stream.getVideoTracks()[0]);
+        setCamCaps(capabilities);
+        setCamSettings(settings);
+        digitalZoomRef.current = 1;
+        setSoftBrightness(1);
         setEngine('camera');
       } catch {
+        setStatusBanner('Camera unavailable — showing the practice simulator');
         startSimFallback(targets);
       }
     },
     [startSimFallback]
   );
+
+  // Optional Android walk-up mode (ARCore world tracking). The camera-vision lock is the default
+  // because it follows what the camera actually sees; ARCore only guesses the table plane.
+  const startWalkUp = useCallback(() => {
+    if (!xrOverlayRootRef.current || !xrOverlayCanvasRef.current) return;
+    stopCameraStream();
+    frozenRef.current = null;
+    setFrozen(false);
+    setPendingSnapshot(null);
+    setCamPanelOpen(false);
+    setEngine('webxr');
+    startWebXrArSession({
+      overlayRoot: xrOverlayRootRef.current,
+      overlayCanvas: xrOverlayCanvasRef.current,
+      tableSizeId,
+      toleranceId: toleranceRef.current,
+      getTargets: () => arTargetsRef.current,
+      getAnnotations: () => arAnnotationsRef.current,
+      getShowGuides: () => showGuidesRef.current,
+      getManualSpottedIds: () => xrManualSpottedRef.current,
+      onStateChange: (next) => setXrState(next),
+      onSessionEnd: () => {
+        xrSessionRef.current = null;
+        if (keepOpenOnXrEndRef.current) {
+          keepOpenOnXrEndRef.current = false;
+          return;
+        }
+        setOpen(false);
+        setEngine('idle');
+      },
+    })
+      .then((handle) => {
+        xrSessionRef.current = handle;
+      })
+      .catch(() => {
+        startLiveCameraFallback(arTargetsRef.current);
+      });
+  }, [startLiveCameraFallback, stopCameraStream, tableSizeId]);
+
+  const leaveWalkUp = useCallback(async () => {
+    const session = xrSessionRef.current;
+    keepOpenOnXrEndRef.current = true;
+    xrSessionRef.current = null;
+    try {
+      await session?.stop();
+    } catch {
+      // already ended
+    }
+    keepOpenOnXrEndRef.current = false;
+    await startLiveCameraFallback(arTargetsRef.current);
+  }, [startLiveCameraFallback]);
 
   // Prepare initial balls/annotations for chosen intent and launch BEST AR engine IMMEDIATELY!
   const launch = useCallback(
@@ -351,8 +523,8 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         initialTargets = step.balls.map((b) => ({ ...b }));
         initialAnns = [...step.guideAnnotations];
         onSelectDrillFromAr?.(drillToUse);
-      } else if (nextIntent === 'capture') {
-        // Capture mode starts with clean table view (no distracting target rings)
+      } else if (nextIntent === 'capture' || nextIntent === 'simulate') {
+        // Capture / Map & Shoot start with a clean table view (no target rings)
         initialTargets = [];
         initialAnns = [];
         initialDrill = null;
@@ -371,44 +543,10 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       setArDrill(initialDrill);
       setOpen(true);
 
-      // Android Chrome: launch native 6-DoF WebXR directly inside this exact user gesture!
-      if (webXrSupportedRef.current && xrOverlayRootRef.current && xrOverlayCanvasRef.current) {
-        setEngine('webxr');
-        startWebXrArSession({
-          overlayRoot: xrOverlayRootRef.current,
-          overlayCanvas: xrOverlayCanvasRef.current,
-          tableSizeId,
-          toleranceId: toleranceRef.current,
-          getTargets: () => arTargetsRef.current,
-          getAnnotations: () => arAnnotationsRef.current,
-          getShowGuides: () => showGuidesRef.current,
-          getManualSpottedIds: () => xrManualSpottedRef.current,
-          onStateChange: (next) => setXrState(next),
-          onSessionEnd: () => {
-            xrSessionRef.current = null;
-            setOpen(false);
-            setEngine('idle');
-          },
-        })
-          .then((handle) => {
-            xrSessionRef.current = handle;
-          })
-          .catch(() => {
-            // Seamlessly fall back to full-screen Live Camera 3D Vision if WebXR declines!
-            startLiveCameraFallback(initialTargets);
-          });
-      } else {
-        startLiveCameraFallback(initialTargets);
-      }
+      // Camera-vision lock on every phone: it fits the table to what the camera sees each frame.
+      startLiveCameraFallback(initialTargets);
     },
-    [
-      activeDrill,
-      annotations,
-      balls,
-      onSelectDrillFromAr,
-      startLiveCameraFallback,
-      tableSizeId,
-    ]
+    [activeDrill, annotations, balls, onSelectDrillFromAr, startLiveCameraFallback]
   );
 
   useImperativeHandle(ref, () => ({ launch }), [launch]);
@@ -495,53 +633,295 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     [onSyncVirtualBalls, placingBallType]
   );
 
-  const handleTriggerSnapshot = useCallback(() => {
-    if (engine === 'webxr' && xrSessionRef.current) {
-      const snap = xrSessionRef.current.captureTableSnapshot();
-      if (!snap) {
-        flashStatus('Step back slightly so full table is in frame');
-        return;
-      }
-      setPendingSnapshot(snap);
-      playArLockChime();
+  /** Re-read the balls from the frozen still using the current corner positions */
+  const recomputeFrozenSnapshot = useCallback(() => {
+    const fz = frozenRef.current;
+    if (!fz || !cornersRef.current) return;
+    const snap = snapshotTableFromCameraPixels(
+      fz.pixels,
+      fz.w,
+      fz.h,
+      scaleQuad(cornersRef.current, fz.k),
+      tableSizeId,
+      cornerKindRef.current
+    );
+    setFixBallId(null);
+    if (!snap) {
+      setPendingSnapshot(null);
+      flashStatus('Drag the corners onto the pockets');
+      return;
+    }
+    setPendingSnapshot(snap);
+  }, [flashStatus, tableSizeId]);
+
+  const unfreeze = useCallback(() => {
+    frozenRef.current = null;
+    setFrozen(false);
+    setFixBallId(null);
+    setPendingSnapshot(null);
+    setAdjustingCorners(false);
+    setCornersLocked(false);
+    setActiveCornerIdx(null);
+    cornersRef.current = null;
+    poseRef.current = null;
+    consecutiveJumpsRef.current = 0;
+    lostTicksRef.current = 0;
+  }, []);
+
+  /**
+   * Snapshot = freeze the current camera frame at full resolution, find the table and every
+   * ball on that still, and hold it on screen so the result can be checked before importing.
+   */
+  const freezeAndSnapshot = useCallback(() => {
+    const video = videoRef.current;
+    const canvas = stageCanvasRef.current;
+    if (!video || !canvas || video.videoWidth === 0) {
+      flashStatus('Camera is still starting…');
+      return;
+    }
+    const W = canvas.width;
+    const H = canvas.height;
+    const src = coverSourceRect(video.videoWidth, video.videoHeight, W, H, digitalZoomRef.current);
+    const k = Math.max(1, Math.min(src.sw / W, 1800 / Math.max(W, H)));
+    const fw = Math.round(W * k);
+    const fh = Math.round(H * k);
+    const fc = document.createElement('canvas');
+    fc.width = fw;
+    fc.height = fh;
+    const fctx = fc.getContext('2d', { willReadFrequently: true });
+    if (!fctx) return;
+    if ('filter' in fctx && softBrightnessRef.current !== 1) {
+      fctx.filter = `brightness(${softBrightnessRef.current})`;
+    }
+    fctx.drawImage(video, src.sx, src.sy, src.sw, src.sh, 0, 0, fw, fh);
+    const img = fctx.getImageData(0, 0, fw, fh);
+
+    const det = detectTableCornersAuto(img.data, fw, fh, clothHintRef.current);
+    let detected: QuadCorners | null = null;
+    if (det.autoDetected) {
+      const oriented = solveTablePoseAutoOrient(det.corners, fw, fh, tableSizeId, 'cloth-edge');
+      if (oriented) detected = oriented.corners;
+    }
+    const tracked = cornersRef.current ? scaleQuad(cornersRef.current, k) : null;
+    let cornersHi = detected && tracked ? alignCornerLabels(tracked, detected) : detected;
+    if (!cornersHi) cornersHi = tracked;
+
+    cornerKindRef.current = 'cloth-edge';
+    frozenRef.current = { canvas: fc, pixels: img.data, w: fw, h: fh, k, detected };
+    setFrozen(true);
+    setCamPanelOpen(false);
+    setPlacingBallType(null);
+    setDrillPickerOpen(false);
+
+    if (!cornersHi) {
+      // Could not find the table on its own: hand the user 4 corners to drop on the pockets
+      cornersRef.current = [
+        { x: W * 0.2, y: H * 0.32 },
+        { x: W * 0.8, y: H * 0.32 },
+        { x: W * 0.88, y: H * 0.68 },
+        { x: W * 0.12, y: H * 0.68 },
+      ];
+      poseRef.current = solveTablePoseFromCorners(
+        cornersRef.current,
+        W,
+        H,
+        tableSizeId,
+        undefined,
+        'cloth-edge'
+      );
+      setPendingSnapshot(null);
+      setTableMapped(true);
+      flashStatus(
+        det.clipped ? 'Table is cut off — retake with all 6 pockets in view' : 'Drag the corners onto the pockets'
+      );
       return;
     }
 
-    if ((engine === 'camera' || engine === 'sim') && lastCamFrameRef.current && cornersRef.current) {
+    cornersRef.current = scaleQuad(cornersHi, 1 / k);
+    poseRef.current = solveTablePoseFromCorners(
+      cornersRef.current,
+      W,
+      H,
+      tableSizeId,
+      undefined,
+      'cloth-edge'
+    );
+    setTableMapped(true);
+    recomputeFrozenSnapshot();
+    playArLockChime();
+  }, [flashStatus, recomputeFrozenSnapshot, tableSizeId]);
+
+  const handleTriggerSnapshot = useCallback(() => {
+    if (engine === 'webxr') {
+      const snap = xrSessionRef.current?.captureTableSnapshot() ?? null;
+      if (snap && snap.balls.length > 0) {
+        setPendingSnapshot(snap);
+        playArLockChime();
+        return;
+      }
+      // Walk-up mode could not read the camera image on this phone: use the camera view instead
+      flashStatus('Switching to camera view — tap Snapshot again');
+      void leaveWalkUp();
+      return;
+    }
+
+    if (engine === 'camera') {
+      if (frozenRef.current) {
+        unfreeze();
+        return;
+      }
+      freezeAndSnapshot();
+      return;
+    }
+
+    if (engine === 'sim' && lastCamFrameRef.current && cornersRef.current) {
       const { pixels, w, h } = lastCamFrameRef.current;
       const snap = snapshotTableFromCameraPixels(
         pixels,
         w,
         h,
         cornersRef.current,
-        tableSizeId
+        tableSizeId,
+        'bed'
       );
       if (!snap) {
-        flashStatus('Align table corners first');
+        flashStatus('Could not read the table');
         return;
       }
       setPendingSnapshot(snap);
       playArLockChime();
     }
-  }, [engine, flashStatus, tableSizeId]);
+  }, [engine, flashStatus, freezeAndSnapshot, leaveWalkUp, tableSizeId, unfreeze]);
 
   const handleCommitSnapshot = useCallback(
-    (mode: 'replace' | 'append-frame' | 'grade-drill') => {
+    (mode: 'replace' | 'append-frame' | 'grade-drill' | 'simulate') => {
       if (!pendingSnapshot) return;
       onImportSnapshot({
         ...pendingSnapshot,
         mode,
         drill: arDrill,
       });
-      setPendingSnapshot(null);
       if (mode === 'append-frame') {
-        flashStatus(`Saved shot frame (${pendingSnapshot.balls.length} balls) — shoot next!`);
+        const count = pendingSnapshot.balls.length;
+        if (frozenRef.current) unfreeze();
+        else setPendingSnapshot(null);
+        flashStatus(`Saved shot frame (${count} balls) — shoot the next one`);
       } else {
+        setPendingSnapshot(null);
         closeAll();
       }
     },
-    [arDrill, closeAll, flashStatus, onImportSnapshot, pendingSnapshot]
+    [arDrill, closeAll, flashStatus, onImportSnapshot, pendingSnapshot, unfreeze]
   );
+
+  // ---------- Fix-ups on a frozen snapshot: rename, remove or add a ball ----------
+
+  const fixTypes = TABLE_SIZES[tableSizeId].isSnooker ? FIX_SNOOKER_TYPES : FIX_POOL_TYPES;
+
+  const handleFixBallType = useCallback(
+    (nextType: BallType) => {
+      const id = fixBallIdRef.current;
+      if (!id) return;
+      setPendingSnapshot((prev) => {
+        if (!prev) return prev;
+        const target = prev.balls.find((b) => b.id === id);
+        if (!target || target.ballType === nextType) return prev;
+        const repeats = nextType === 'red'; // snooker reds are the only repeated ball
+        return {
+          ...prev,
+          balls: prev.balls.map((b) => {
+            if (b.id === id) return { ...b, ballType: nextType };
+            // Each numbered ball exists once: hand the old name to whoever had this one
+            if (!repeats && b.ballType === nextType) return { ...b, ballType: target.ballType };
+            return b;
+          }),
+        };
+      });
+      setFixBallId(null);
+    },
+    []
+  );
+
+  const handleFixBallRemove = useCallback(() => {
+    const id = fixBallIdRef.current;
+    if (!id) return;
+    setPendingSnapshot((prev) =>
+      prev ? { ...prev, balls: prev.balls.filter((b) => b.id !== id) } : prev
+    );
+    setFixBallId(null);
+  }, []);
+
+  /** Tap on the frozen still: pick the ball under the finger, or add one on bare cloth */
+  const handleFrozenTap = useCallback(
+    (pt: ImagePoint) => {
+      const pose = poseRef.current;
+      const snap = pendingSnapshotRef.current;
+      if (!pose || !snap) return;
+
+      let hitId: string | null = null;
+      let bestDist = Infinity;
+      for (const b of snap.balls) {
+        const sc = projectTable3D(pose, b.u, b.v, pose.ballRadiusM);
+        if (!sc.visible) continue;
+        const rPx = Math.max(7, (pose.K.fx * pose.ballRadiusM) / Math.max(0.1, sc.zCam));
+        const d = Math.hypot(sc.x - pt.x, sc.y - pt.y);
+        if (d < Math.max(24, rPx * 1.8) && d < bestDist) {
+          bestDist = d;
+          hitId = b.id;
+        }
+      }
+      if (hitId) {
+        setFixBallId((prev) => (prev === hitId ? null : hitId));
+        return;
+      }
+      if (fixBallIdRef.current) {
+        setFixBallId(null);
+        return;
+      }
+
+      const felt = unprojectPixelToHeight(pose, pt.x, pt.y, pose.ballRadiusM);
+      if (!felt || felt.u < 0.02 || felt.u > 0.98 || felt.v < 0.03 || felt.v > 0.97) return;
+      const used = new Set(snap.balls.map((b) => b.ballType));
+      const nextType = fixTypes.find((t) => !used.has(t)) ?? (fixTypes.includes('red') ? 'red' : null);
+      if (!nextType) return;
+      const added: PlacedBall = {
+        id: `ar-snap-add-${Date.now()}`,
+        ballType: nextType,
+        u: felt.u,
+        v: felt.v,
+      };
+      setPendingSnapshot((prev) => (prev ? { ...prev, balls: [...prev.balls, added] } : prev));
+      setFixBallId(added.id);
+    },
+    [fixTypes]
+  );
+
+  // ---------- Phone camera controls (zoom / exposure / torch) ----------
+
+  const handleZoomChange = useCallback(
+    (value: number) => {
+      setCamSettings((prev) => ({ ...prev, zoom: value }));
+      if (camCaps.zoom) {
+        void applyCameraSetting(streamRef.current?.getVideoTracks()[0], 'zoom', value);
+      } else {
+        digitalZoomRef.current = value;
+      }
+    },
+    [camCaps.zoom]
+  );
+
+  const handleExposureChange = useCallback((value: number) => {
+    setCamSettings((prev) => ({ ...prev, exposure: value }));
+    void applyCameraSetting(streamRef.current?.getVideoTracks()[0], 'exposure', value);
+  }, []);
+
+  const handleTorchToggle = useCallback(() => {
+    setCamSettings((prev) => {
+      const next = !prev.torch;
+      void applyCameraSetting(streamRef.current?.getVideoTracks()[0], 'torch', next);
+      return { ...prev, torch: next };
+    });
+  }, []);
 
   const cycleTolerance = () => {
     setToleranceId((prev) => (prev === 'league' ? 'tight' : prev === 'tight' ? 'pro' : 'league'));
@@ -734,25 +1114,42 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         ctx.restore();
       }
 
-      // 4. Draggable corner handles when user taps Adjust Corners
-      if (adjustingCornersRef.current && corners) {
+      // 4. Balls read from a snapshot: ring + name on each one so the capture can be checked
+      const snap = pendingSnapshotRef.current;
+      if (snap) {
         ctx.save();
-        for (let i = 0; i < 4; i++) {
-          const c = corners[i];
+        for (const b of snap.balls) {
+          const sc = projectTable3D(pose, b.u, b.v, pose.ballRadiusM);
+          if (!sc.visible) continue;
+          const rPx = Math.max(7, (pose.K.fx * pose.ballRadiusM) / Math.max(0.1, sc.zCam));
           ctx.beginPath();
-          ctx.arc(c.x, c.y, 16, 0, Math.PI * 2);
-          ctx.fillStyle = 'rgba(14,165,233,0.35)';
-          ctx.fill();
-          ctx.strokeStyle = '#38bdf8';
-          ctx.lineWidth = 2.6;
+          ctx.arc(sc.x, sc.y, rPx * 1.25, 0, Math.PI * 2);
+          const picked = fixBallIdRef.current === b.id;
+          ctx.strokeStyle = picked ? '#ffffff' : '#34d399';
+          ctx.lineWidth = picked ? 3.6 : 2.4;
           ctx.stroke();
+          const meta = BALL_META[b.ballType];
+          const label = meta.isCue ? 'Cue' : getBallLabel(b.ballType);
+          ctx.font = '700 10px system-ui, -apple-system, sans-serif';
+          const pw = Math.max(20, ctx.measureText(label).width + 10);
+          const by = sc.y - rPx * 1.25 - 10;
+          ctx.beginPath();
+          ctx.roundRect(sc.x - pw * 0.5, by - 8, pw, 16, 8);
+          ctx.fillStyle = 'rgba(5,150,105,0.94)';
+          ctx.fill();
           ctx.fillStyle = '#ffffff';
-          ctx.font = '700 10px system-ui, sans-serif';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(CORNER_LABELS[i], c.x, c.y + 0.5);
+          ctx.fillText(label, sc.x, by + 0.5);
         }
         ctx.restore();
+      }
+
+      // 5. Corner handles (always on a frozen snapshot, or when Adjust Corners is on).
+      //    They mark where the cloth ends at each pocket; the inner outline above is the
+      //    playing surface that follows from them.
+      if ((adjustingCornersRef.current || frozenRef.current) && corners) {
+        drawCornerHandles(ctx, corners);
       }
     },
     []
@@ -764,7 +1161,6 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     if (!open || (engine !== 'camera' && engine !== 'sim')) return;
 
     let rafId = 0;
-    let frameCount = 0;
     let lastCvTime = 0;
     let lastHudSync = 0;
 
@@ -794,6 +1190,12 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         canvas.height = H;
         cornersRef.current = null;
         poseRef.current = null;
+        if (frozenRef.current) {
+          // Phone was rotated: the still no longer matches the view
+          frozenRef.current = null;
+          setFrozen(false);
+          setPendingSnapshot(null);
+        }
       }
 
       let currentPose: TableCameraPose | null = null;
@@ -840,99 +1242,151 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
           }
         }
       } else if (engine === 'camera') {
-        const video = videoRef.current;
-        if (!video || video.readyState < 2 || video.videoWidth === 0) {
-          ctx.fillStyle = '#09090b';
-          ctx.fillRect(0, 0, W, H);
-          return;
-        }
-
-        // Cover-fill full vertical or horizontal viewport with live rear camera
-        const vw = video.videoWidth;
-        const vh = video.videoHeight;
-        const scale = Math.max(W / vw, H / vh);
-        const dw = vw * scale;
-        const dh = vh * scale;
-        ctx.drawImage(video, (W - dw) * 0.5, (H - dh) * 0.5, dw, dh);
-
-        if (now - lastCvTime >= 90) {
-          lastCvTime = now;
-          frameCount++;
-          const imgData = ctx.getImageData(0, 0, W, H);
-          lastCamFrameRef.current = { pixels: imgData.data, w: W, h: H };
-
-          const shouldDetect =
-            !adjustingCornersRef.current &&
-            (!cornersLockedRef.current || !cornersRef.current) &&
-            (!cornersRef.current || frameCount % 2 === 0);
-
-          if (shouldDetect) {
-            const det = detectTableCornersAuto(imgData.data, W, H);
-            if (det.autoDetected) {
-              if (!cornersRef.current) {
-                cornersRef.current = det.corners;
-                consecutiveJumpsRef.current = 0;
-                setTableMapped(true);
-              } else {
-                const smoothed = smoothTrackingCorners(
-                  cornersRef.current,
-                  det.corners,
-                  W,
-                  H,
-                  0.34,
-                  0.22,
-                  consecutiveJumpsRef.current
-                );
-                if (smoothed.jumped) {
-                  consecutiveJumpsRef.current++;
-                } else {
-                  consecutiveJumpsRef.current = 0;
-                  cornersRef.current = smoothed.corners;
-                }
-              }
-            }
-          }
-
-          if (cornersRef.current) {
-            currentPose = solveTablePoseFromCorners(cornersRef.current, W, H, tableSizeId);
-            poseRef.current = currentPose;
-          }
-
-          if (currentPose) {
-            const targets = arTargetsRef.current;
-            const verif = verifyTargetBallsInFrame(imgData.data, W, H, currentPose, targets, {
-              toleranceId: toleranceRef.current,
-              previousMemory: memoryRef.current,
-              requiredLockFrames: 2,
-            });
-            let chime = false;
-            for (const b of verif.balls) {
-              memoryRef.current.set(b.ballId, b.nextMemory);
-              if (b.justLocked) chime = true;
-            }
-            if (chime) {
-              playArLockChime();
-              if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
-                try {
-                  navigator.vibrate(25);
-                } catch {
-                  // ignore
-                }
-              }
-            }
-            verificationRef.current = verif;
-            if (now - lastHudSync >= 140) {
-              lastHudSync = now;
-              setVerification(verif);
-            }
-          }
-        } else {
+        const fz = frozenRef.current;
+        if (fz) {
+          // Frozen snapshot: hold the still so corners and balls can be checked calmly
+          ctx.drawImage(fz.canvas, 0, 0, W, H);
           currentPose = poseRef.current;
+        } else {
+          const video = videoRef.current;
+          if (!video || video.readyState < 2 || video.videoWidth === 0) {
+            ctx.fillStyle = '#09090b';
+            ctx.fillRect(0, 0, W, H);
+            return;
+          }
+
+          // Cover-fill the viewport with the rear camera (plus digital zoom / brightness boost
+          // on phones whose lens controls are not exposed to the browser)
+          const src = coverSourceRect(
+            video.videoWidth,
+            video.videoHeight,
+            W,
+            H,
+            digitalZoomRef.current
+          );
+          const canFilter = 'filter' in ctx;
+          if (canFilter && softBrightnessRef.current !== 1) {
+            ctx.filter = `brightness(${softBrightnessRef.current})`;
+          }
+          ctx.drawImage(video, src.sx, src.sy, src.sw, src.sh, 0, 0, W, H);
+          if (canFilter) ctx.filter = 'none';
+
+          if (now - lastCvTime >= 90) {
+            lastCvTime = now;
+            const imgData = ctx.getImageData(0, 0, W, H);
+            lastCamFrameRef.current = { pixels: imgData.data, w: W, h: H };
+
+            if (!adjustingCornersRef.current && !cornersLockedRef.current) {
+              const det = detectTableCornersAuto(imgData.data, W, H, clothHintRef.current);
+              let nextStatus: TableStatus = cornersRef.current ? 'locked' : 'searching';
+              const oriented = det.autoDetected
+                ? solveTablePoseAutoOrient(det.corners, W, H, tableSizeId, 'cloth-edge')
+                : null;
+
+              if (oriented) {
+                lostTicksRef.current = 0;
+                if (det.clothRgb) clothHintRef.current = det.clothRgb;
+                if (!cornersRef.current) {
+                  cornersRef.current = oriented.corners;
+                  consecutiveJumpsRef.current = 0;
+                  setTableMapped(true);
+                } else {
+                  const relabelled = alignCornerLabels(cornersRef.current, oriented.corners);
+                  const smoothed = smoothTrackingCorners(
+                    cornersRef.current,
+                    relabelled,
+                    W,
+                    H,
+                    0.34,
+                    0.22,
+                    consecutiveJumpsRef.current
+                  );
+                  if (smoothed.jumped) {
+                    consecutiveJumpsRef.current++;
+                  } else {
+                    consecutiveJumpsRef.current = 0;
+                    cornersRef.current = smoothed.corners;
+                  }
+                }
+                nextStatus = 'locked';
+              } else {
+                lostTicksRef.current++;
+                if (det.clipped) nextStatus = 'clipped';
+                if (lostTicksRef.current > 10) {
+                  // ~1s without a table: drop the stale outline instead of leaving it floating
+                  if (cornersRef.current) {
+                    cornersRef.current = null;
+                    poseRef.current = null;
+                    verificationRef.current = null;
+                    memoryRef.current.clear();
+                    setVerification(null);
+                    setTableMapped(false);
+                  }
+                  if (!det.clipped) nextStatus = 'searching';
+                }
+              }
+              if (nextStatus !== tableStatusRef.current) {
+                tableStatusRef.current = nextStatus;
+                setTableStatus(nextStatus);
+              }
+            }
+
+            if (cornersRef.current) {
+              currentPose = solveTablePoseFromCorners(
+                cornersRef.current,
+                W,
+                H,
+                tableSizeId,
+                undefined,
+                cornerKindRef.current
+              );
+              poseRef.current = currentPose;
+            } else {
+              poseRef.current = null;
+            }
+
+            if (currentPose && arTargetsRef.current.length > 0) {
+              const targets = arTargetsRef.current;
+              const verif = verifyTargetBallsInFrame(imgData.data, W, H, currentPose, targets, {
+                toleranceId: toleranceRef.current,
+                previousMemory: memoryRef.current,
+                requiredLockFrames: 2,
+              });
+              let chime = false;
+              for (const b of verif.balls) {
+                memoryRef.current.set(b.ballId, b.nextMemory);
+                if (b.justLocked) chime = true;
+              }
+              if (chime) {
+                playArLockChime();
+                if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+                  try {
+                    navigator.vibrate(25);
+                  } catch {
+                    // ignore
+                  }
+                }
+              }
+              verificationRef.current = verif;
+              if (now - lastHudSync >= 140) {
+                lastHudSync = now;
+                setVerification(verif);
+              }
+            } else if (verificationRef.current) {
+              verificationRef.current = null;
+              setVerification(null);
+            }
+          } else {
+            currentPose = poseRef.current;
+          }
         }
       }
 
       if (currentPose) {
         drawVisionOverlay(ctx, currentPose, verificationRef.current, cornersRef.current, now);
+      } else if (cornersRef.current && (frozenRef.current || adjustingCornersRef.current)) {
+        // Corners dragged into a shape no table can make: keep the handles so they can be fixed
+        drawCornerHandles(ctx, cornersRef.current);
       }
     };
 
@@ -957,8 +1411,8 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     const pt = getCanvasPoint(e.clientX, e.clientY);
     if (!pt) return;
 
-    // 1. Adjust corners in camera mode
-    if (engine === 'camera' && adjustingCorners && cornersRef.current) {
+    // 1. Adjust corners in camera mode (always available on a frozen snapshot)
+    if (engine === 'camera' && (adjustingCorners || frozenRef.current) && cornersRef.current) {
       let closest = -1;
       let bestDist = 48;
       for (let i = 0; i < 4; i++) {
@@ -972,9 +1426,13 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         e.currentTarget.setPointerCapture(e.pointerId);
         setActiveCornerIdx(closest);
         setCornersLocked(true);
+      } else if (frozenRef.current) {
+        handleFrozenTap(pt);
       }
       return;
     }
+
+    if (frozenRef.current) return;
 
     // 2. Tap directly on the real table to place a virtual target ball!
     if (placingBallType && poseRef.current) {
@@ -1020,7 +1478,9 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         next,
         stageCanvasRef.current.width,
         stageCanvasRef.current.height,
-        tableSizeId
+        tableSizeId,
+        undefined,
+        cornerKindRef.current
       );
       return;
     }
@@ -1046,6 +1506,49 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     if (e.currentTarget.hasPointerCapture(e.pointerId)) {
       e.currentTarget.releasePointerCapture(e.pointerId);
     }
+
+    // Pocket snap: a dropped corner jumps to where the two cushion edges really meet
+    const canvas = stageCanvasRef.current;
+    if (activeCornerIdx !== null && cornersRef.current && canvas) {
+      const W = canvas.width;
+      const H = canvas.height;
+      const fz = frozenRef.current;
+      let detected: QuadCorners | null = null;
+      if (fz) {
+        detected = fz.detected ? scaleQuad(fz.detected, 1 / fz.k) : null;
+      } else if (lastCamFrameRef.current) {
+        const frame = lastCamFrameRef.current;
+        const det = detectTableCornersAuto(frame.pixels, frame.w, frame.h, clothHintRef.current);
+        if (det.autoDetected) detected = det.corners;
+      }
+      const snapped = snapCornerToDetected(
+        cornersRef.current[activeCornerIdx],
+        detected,
+        Math.hypot(W, H) * 0.09
+      );
+      if (snapped.snapped) {
+        const next: QuadCorners = [...cornersRef.current] as QuadCorners;
+        next[activeCornerIdx] = snapped.point;
+        cornersRef.current = next;
+        poseRef.current = solveTablePoseFromCorners(
+          next,
+          W,
+          H,
+          tableSizeId,
+          undefined,
+          cornerKindRef.current
+        );
+        if (typeof navigator !== 'undefined' && 'vibrate' in navigator) {
+          try {
+            navigator.vibrate(12);
+          } catch {
+            // ignore
+          }
+        }
+      }
+      if (fz) recomputeFrozenSnapshot();
+    }
+
     setActiveCornerIdx(null);
     setDraggingSimBallId(null);
   };
@@ -1147,46 +1650,112 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         </div>
       )}
 
-      {/* Snapshot Confirmation Strip (appears immediately after tapping Snapshot!) */}
-      {pendingSnapshot && (
-        <div className="p-2.5 rounded-2xl bg-zinc-950/95 border border-sky-400/50 backdrop-blur-xl shadow-2xl flex items-center justify-between gap-2">
-          <div className="text-xs font-bold text-white pl-1">
-            {pendingSnapshot.balls.length} balls captured
-          </div>
-          <div className="flex items-center gap-1.5">
-            {arDrill && (
+      {/* Fix a ball on the snapshot: tap its real name, or bin it */}
+      {frozen && pendingSnapshot && fixBallId && (
+        <div className="px-2 py-1.5 rounded-2xl bg-zinc-950/95 border border-white/40 backdrop-blur-xl shadow-2xl flex items-center gap-1 overflow-x-auto no-scrollbar">
+          <button
+            type="button"
+            onClick={handleFixBallRemove}
+            aria-label="Remove this ball"
+            className="flex-shrink-0 w-9 h-9 rounded-xl bg-rose-500/20 border border-rose-400/40 text-rose-300 flex items-center justify-center"
+          >
+            <Trash2 className="w-4 h-4" />
+          </button>
+          {fixTypes.map((bt) => {
+            const meta = BALL_META[bt];
+            const active = pendingSnapshot.balls.find((b) => b.id === fixBallId)?.ballType === bt;
+            return (
               <button
+                key={bt}
                 type="button"
-                onClick={() => handleCommitSnapshot('grade-drill')}
-                className="h-8 px-3 rounded-xl bg-amber-400 text-zinc-950 text-xs font-bold"
+                onClick={() => handleFixBallType(bt)}
+                aria-label={meta.isCue ? 'Cue ball' : `${getBallLabel(bt)} ball`}
+                className={`flex-shrink-0 w-9 h-9 rounded-xl flex items-center justify-center border transition-all ${
+                  active ? 'bg-white/25 border-white scale-105' : 'bg-zinc-900/80 border-white/10'
+                }`}
               >
-                Grade Drill
+                <span
+                  className="w-6 h-6 rounded-full border border-white/40 text-[10px] font-extrabold flex items-center justify-center shadow"
+                  style={{
+                    backgroundColor: meta.isCue ? '#f8fafc' : meta.color,
+                    color: meta.isCue || bt === '1' || bt === '9' ? '#111' : '#fff',
+                  }}
+                >
+                  {meta.isCue ? 'C' : getBallLabel(bt)}
+                </span>
               </button>
-            )}
-            <button
-              type="button"
-              onClick={() => handleCommitSnapshot('append-frame')}
-              className="h-8 px-2.5 rounded-xl bg-sky-500/25 border border-sky-400/50 text-sky-200 text-xs font-bold flex items-center gap-1"
-            >
-              <Layers className="w-3.5 h-3.5" />
-              <span>+ Shot</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleCommitSnapshot('replace')}
-              className="h-8 px-3 rounded-xl bg-emerald-500 text-zinc-950 text-xs font-bold"
-            >
-              Open Virtual
-            </button>
-            <button
-              type="button"
-              onClick={() => setPendingSnapshot(null)}
-              aria-label="Cancel snapshot"
-              className="w-8 h-8 rounded-xl bg-white/10 text-zinc-300 flex items-center justify-center"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Snapshot result: one tap to shoot it virtually, open it, or log it as a shot frame */}
+      {pendingSnapshot && (
+        <div className="p-1.5 rounded-2xl bg-zinc-950/95 border border-emerald-400/50 backdrop-blur-xl shadow-2xl flex items-center gap-1.5">
+          <div className="text-[11px] font-bold text-emerald-200 pl-1.5 pr-0.5 leading-tight text-center">
+            <div className="text-base text-white leading-none">{pendingSnapshot.balls.length}</div>
+            balls
           </div>
+          <button
+            type="button"
+            data-testid="ar-snapshot-simulate"
+            onClick={() => handleCommitSnapshot('simulate')}
+            className="flex-1 h-11 rounded-xl bg-fuchsia-500 hover:bg-fuchsia-400 text-white text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-lg"
+          >
+            <Zap className="w-4 h-4 fill-current" />
+            <span>Shoot It</span>
+          </button>
+          {arDrill && (
+            <button
+              type="button"
+              onClick={() => handleCommitSnapshot('grade-drill')}
+              className="h-11 px-3 rounded-xl bg-amber-400 text-zinc-950 text-xs font-bold"
+            >
+              Grade
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="ar-snapshot-open"
+            onClick={() => handleCommitSnapshot('replace')}
+            className="h-11 px-3 rounded-xl bg-emerald-500 text-zinc-950 text-xs font-bold"
+          >
+            Open
+          </button>
+          <button
+            type="button"
+            onClick={() => handleCommitSnapshot('append-frame')}
+            className="h-11 px-2.5 rounded-xl bg-sky-500/25 border border-sky-400/50 text-sky-200 text-xs font-bold flex items-center gap-1"
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>+Shot</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => (frozenRef.current ? unfreeze() : setPendingSnapshot(null))}
+            aria-label="Retake snapshot"
+            className="w-10 h-11 rounded-xl bg-white/10 text-zinc-200 flex items-center justify-center"
+          >
+            <RotateCcw className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Frozen still where the table could not be found automatically */}
+      {frozen && !pendingSnapshot && (
+        <div className="p-1.5 pl-3 rounded-2xl bg-zinc-950/95 border border-sky-400/50 backdrop-blur-xl shadow-2xl flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 text-xs font-bold text-white">
+            <Move className="w-4 h-4 text-sky-300" />
+            <span>Drag corners to the pockets</span>
+          </div>
+          <button
+            type="button"
+            onClick={unfreeze}
+            className="h-10 px-3 rounded-xl bg-white/10 text-zinc-100 text-xs font-bold flex items-center gap-1.5"
+          >
+            <RotateCcw className="w-4 h-4" />
+            <span>Retake</span>
+          </button>
         </div>
       )}
 
@@ -1248,7 +1817,27 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         </div>
       )}
 
-      {/* Main 4-Button Magic Bar (Zero Reading!) */}
+      {/* Capture / Map & Shoot: one big button. Spot / Drill: the 4-button bar. */}
+      {frozen || (pendingSnapshot && engine !== 'camera') ? null : intent === 'capture' ||
+        intent === 'simulate' ? (
+        <div className="p-1.5 rounded-2xl bg-zinc-950/88 border border-white/15 backdrop-blur-xl shadow-2xl flex items-center gap-1.5">
+          <button
+            type="button"
+            data-testid="ar-snapshot-btn"
+            onClick={handleTriggerSnapshot}
+            className={`flex-1 h-12 rounded-xl text-sm font-extrabold flex items-center justify-center gap-2 shadow-lg transition-colors ${
+              isLocked
+                ? intent === 'simulate'
+                  ? 'bg-fuchsia-500 text-white'
+                  : 'bg-sky-500 text-zinc-950'
+                : 'bg-white/12 text-zinc-200'
+            }`}
+          >
+            <Camera className="w-5 h-5" />
+            <span>{intent === 'simulate' ? 'Map Table' : 'Snapshot'}</span>
+          </button>
+        </div>
+      ) : (
       <div className="p-1.5 rounded-2xl bg-zinc-950/88 border border-white/15 backdrop-blur-xl shadow-2xl flex items-center justify-between gap-1">
         <button
           type="button"
@@ -1286,11 +1875,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
           type="button"
           data-testid="ar-snapshot-btn"
           onClick={handleTriggerSnapshot}
-          className={`flex-1 h-10 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors ${
-            intent === 'capture'
-              ? 'bg-sky-500 text-zinc-950 shadow-lg'
-              : 'bg-sky-500/20 border border-sky-400/40 text-sky-200 hover:bg-sky-500/30'
-          }`}
+          className="flex-1 h-10 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors bg-sky-500/20 border border-sky-400/40 text-sky-200 hover:bg-sky-500/30"
         >
           <Camera className="w-4 h-4" />
           <span>Snapshot</span>
@@ -1309,6 +1894,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
           {showGuides ? <Eye className="w-4 h-4" /> : <EyeOff className="w-4 h-4" />}
         </button>
       </div>
+      )}
     </div>
   );
 
@@ -1385,6 +1971,15 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                 </button>
               </>
             )}
+            <button
+              type="button"
+              onClick={() => void leaveWalkUp()}
+              aria-label="Back to camera view"
+              className="h-9 px-2.5 rounded-2xl bg-zinc-950/85 border border-sky-400/40 text-sky-200 text-[11px] font-bold flex items-center gap-1 backdrop-blur-xl"
+            >
+              <Camera className="w-4 h-4" />
+              <span>Camera</span>
+            </button>
             <button
               type="button"
               onClick={closeAll}
@@ -1490,8 +2085,14 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
             <div className="pointer-events-auto px-3 py-1.5 rounded-2xl bg-zinc-950/80 border border-white/15 backdrop-blur-xl flex items-center gap-2 text-xs font-bold text-white shadow-xl">
               <ScanEye className="w-4 h-4 text-emerald-400" />
               <span>
-                {!isLocked
-                  ? 'Point at table…'
+                {frozen
+                  ? pendingSnapshot
+                    ? 'Tap a ball to fix it'
+                    : 'Set the corners'
+                  : !isLocked
+                  ? engine === 'camera' && tableStatus === 'clipped'
+                    ? 'Fit the whole table in view'
+                    : 'Point at the table…'
                   : totalTargets > 0
                   ? allLocked
                     ? `All ${totalTargets} Locked ✓`
@@ -1512,8 +2113,21 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
             </div>
 
             <div className="pointer-events-auto flex items-center gap-1.5">
-              {engine === 'camera' && (
+              {engine === 'camera' && !frozen && (
                 <>
+                  <button
+                    type="button"
+                    data-testid="ar-camera-settings"
+                    onClick={() => setCamPanelOpen((v) => !v)}
+                    aria-label="Camera zoom and brightness"
+                    className={`w-9 h-9 rounded-2xl border flex items-center justify-center backdrop-blur-xl ${
+                      camPanelOpen
+                        ? 'bg-sky-500 text-zinc-950 border-sky-300'
+                        : 'bg-zinc-950/80 text-zinc-200 border-white/15'
+                    }`}
+                  >
+                    <SlidersHorizontal className="w-4 h-4" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => setAdjustingCorners((v) => !v)}
@@ -1529,7 +2143,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                   <button
                     type="button"
                     onClick={() => setCornersLocked((v) => !v)}
-                    aria-label="Freeze camera lock"
+                    aria-label="Hold table lock"
                     className={`w-9 h-9 rounded-2xl border flex items-center justify-center backdrop-blur-xl ${
                       cornersLocked
                         ? 'bg-amber-400 text-zinc-950 border-amber-200'
@@ -1538,26 +2152,23 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                   >
                     {cornersLocked ? <Lock className="w-4 h-4" /> : <Unlock className="w-4 h-4" />}
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      cornersRef.current = null;
-                      consecutiveJumpsRef.current = 0;
-                      setCornersLocked(false);
-                      setAdjustingCorners(false);
-                      setTableMapped(false);
-                    }}
-                    aria-label="Re-scan table"
-                    className="w-9 h-9 rounded-2xl bg-zinc-950/80 border border-white/15 text-zinc-200 flex items-center justify-center backdrop-blur-xl"
-                  >
-                    <RefreshCw className="w-4 h-4" />
-                  </button>
+                  {webXrSupported && (intent === 'spot' || intent === 'drill') && (
+                    <button
+                      type="button"
+                      onClick={startWalkUp}
+                      title="Walk-up mode (beta): pin the table in 3D and walk right up to it"
+                      aria-label="Walk-up mode (beta)"
+                      className="w-9 h-9 rounded-2xl bg-zinc-950/80 border border-white/15 text-emerald-300 flex items-center justify-center backdrop-blur-xl"
+                    >
+                      <Footprints className="w-4 h-4" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => startSimFallback(arTargets)}
-                    title="Switch to 3D Simulator"
-                    aria-label="3D Simulator"
-                    className="w-9 h-9 rounded-2xl bg-zinc-950/80 border border-white/15 text-amber-300 flex items-center justify-center backdrop-blur-xl"
+                    title="Practice simulator"
+                    aria-label="Practice simulator"
+                    className="hidden lg:flex w-9 h-9 rounded-2xl bg-zinc-950/80 border border-white/15 text-amber-300 items-center justify-center backdrop-blur-xl"
                   >
                     <Play className="w-4 h-4" />
                   </button>
@@ -1574,6 +2185,90 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
               </button>
             </div>
           </div>
+
+          {/* Phone camera controls: zoom (out to the wide lens when the phone exposes it),
+              exposure for dim or blown-out rooms, and the torch */}
+          {engine === 'camera' && camPanelOpen && !frozen && (
+            <div
+              data-testid="ar-camera-panel"
+              className="relative z-10 mt-2 mx-3 self-end w-[min(18rem,calc(100%-1.5rem))] p-3 rounded-2xl bg-zinc-950/90 border border-white/15 backdrop-blur-xl shadow-2xl space-y-2.5"
+            >
+              <label className="flex items-center gap-2.5 text-zinc-200">
+                <ZoomIn className="w-4 h-4 flex-shrink-0 text-sky-300" />
+                <input
+                  type="range"
+                  aria-label="Zoom"
+                  min={(camCaps.zoom ?? DIGITAL_ZOOM_RANGE).min}
+                  max={Math.min(8, (camCaps.zoom ?? DIGITAL_ZOOM_RANGE).max)}
+                  step={(camCaps.zoom ?? DIGITAL_ZOOM_RANGE).step}
+                  value={camSettings.zoom}
+                  onChange={(e) => handleZoomChange(Number(e.target.value))}
+                  className="flex-1 accent-sky-400"
+                />
+                <span className="w-9 text-right text-[11px] font-bold tabular-nums">
+                  {camSettings.zoom.toFixed(1)}×
+                </span>
+              </label>
+              <label className="flex items-center gap-2.5 text-zinc-200">
+                <Sun className="w-4 h-4 flex-shrink-0 text-amber-300" />
+                {camCaps.exposure ? (
+                  <input
+                    type="range"
+                    aria-label="Exposure"
+                    min={camCaps.exposure.min}
+                    max={camCaps.exposure.max}
+                    step={camCaps.exposure.step}
+                    value={camSettings.exposure}
+                    onChange={(e) => handleExposureChange(Number(e.target.value))}
+                    className="flex-1 accent-amber-400"
+                  />
+                ) : (
+                  <input
+                    type="range"
+                    aria-label="Brightness"
+                    min={0.5}
+                    max={2.4}
+                    step={0.05}
+                    value={softBrightness}
+                    onChange={(e) => setSoftBrightness(Number(e.target.value))}
+                    className="flex-1 accent-amber-400"
+                  />
+                )}
+                <span className="w-9 text-right text-[11px] font-bold tabular-nums">
+                  {camCaps.exposure
+                    ? `${camSettings.exposure > 0 ? '+' : ''}${camSettings.exposure.toFixed(1)}`
+                    : `${Math.round(softBrightness * 100)}%`}
+                </span>
+              </label>
+              <div className="flex items-center gap-2">
+                {camCaps.torch && (
+                  <button
+                    type="button"
+                    onClick={handleTorchToggle}
+                    className={`flex-1 h-9 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 border ${
+                      camSettings.torch
+                        ? 'bg-amber-400 text-zinc-950 border-amber-200'
+                        : 'bg-white/8 text-zinc-200 border-white/10'
+                    }`}
+                  >
+                    <Flashlight className="w-4 h-4" />
+                    <span>Light</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleZoomChange(camCaps.zoom ? Math.max(1, camCaps.zoom.min) : 1);
+                    if (camCaps.exposure) handleExposureChange(0);
+                    setSoftBrightness(1);
+                  }}
+                  className="flex-1 h-9 rounded-xl text-xs font-bold bg-white/8 text-zinc-200 border border-white/10"
+                >
+                  Reset
+                </button>
+              </div>
+            </div>
+          )}
 
           {statusBanner && (
             <div className="relative z-10 mt-2 self-center px-3.5 py-1.5 rounded-full bg-zinc-950/90 border border-emerald-400/45 text-xs font-bold text-emerald-200 shadow-2xl">

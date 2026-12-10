@@ -194,28 +194,54 @@ function renderSingleAnnotation(
                 y1={s.y}
                 x2={c.x}
                 y2={c.y}
-                stroke="rgba(255,255,255,0.35)"
-                strokeWidth={1.5}
-                strokeDasharray="4 4"
+                stroke="rgba(56,189,248,0.55)"
+                strokeWidth={1.8 * strokeBoost}
+                strokeDasharray="5 4"
               />
               <line
                 x1={e.x}
                 y1={e.y}
                 x2={c.x}
                 y2={c.y}
-                stroke="rgba(255,255,255,0.35)"
-                strokeWidth={1.5}
-                strokeDasharray="4 4"
+                stroke="rgba(56,189,248,0.55)"
+                strokeWidth={1.8 * strokeBoost}
+                strokeDasharray="5 4"
+              />
+              {/* Soft outer halo inviting drag-to-bend for heavy massé arcs */}
+              <circle
+                cx={c.x}
+                cy={c.y}
+                r={21 * visualScale}
+                fill="rgba(56, 189, 248, 0.18)"
+                stroke="rgba(56, 189, 248, 0.72)"
+                strokeWidth={1.8}
+                strokeDasharray="4 3"
+                style={{ pointerEvents: 'none' }}
+              />
+              {/* Generous invisible touch hit target for phones */}
+              <circle
+                cx={c.x}
+                cy={c.y}
+                r={36 * visualScale}
+                fill="transparent"
+                style={{ cursor: 'grab', pointerEvents: 'all', touchAction: 'none' }}
+                onPointerDown={(ev) => onStartDragCurveControl?.(ev, ann.id)}
               />
               <circle
                 cx={c.x}
                 cy={c.y}
-                r={14 * visualScale}
+                r={13.5 * visualScale}
                 fill="#38bdf8"
                 stroke="#090b0f"
-                strokeWidth={2.5}
-                style={{ cursor: 'grab', pointerEvents: 'all' }}
-                onPointerDown={(ev) => onStartDragCurveControl?.(ev, ann.id)}
+                strokeWidth={2.6}
+                style={{ cursor: 'grab', pointerEvents: 'none' }}
+              />
+              <circle
+                cx={c.x}
+                cy={c.y}
+                r={4 * visualScale}
+                fill="#ffffff"
+                style={{ pointerEvents: 'none' }}
               />
             </g>
           )}

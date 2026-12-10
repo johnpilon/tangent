@@ -35,6 +35,13 @@ import {
   type QuadCorners,
 } from '@/lib/table-scanner';
 import { CLOTH_COLORS, TABLE_SIZES } from '@/lib/table-spec';
+import {
+  solveTablePoseAutoOrient,
+  solveTablePoseFromCorners,
+  tableQuadAtHeight,
+  type TableCameraPose,
+} from '@/lib/ar-pose';
+import { detectBallsInCameraFrame } from '@/lib/ar-spotter';
 import Ball from './Ball';
 
 const POOL_TYPES: BallType[] = [
@@ -104,6 +111,11 @@ export default function TableScannerModal({
   const alignContainerRef = useRef<HTMLDivElement>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement>(null);
   const sourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  // Real photos: the detected outline is where the cloth ends on top of the rails, and balls are
+  // found in the camera image using a true 3D pose. The built-in demo is a flat drawing with exact
+  // playing-surface corners, so it keeps the simple flatten-then-detect path.
+  const isDemoPhotoRef = useRef(false);
+  const photoPoseRef = useRef<TableCameraPose | null>(null);
 
   const isSnooker = TABLE_SIZES[tableSizeId].isSnooker;
   const selectableBallTypes = isSnooker ? SNOOKER_TYPES : POOL_TYPES;
@@ -124,11 +136,25 @@ export default function TableScannerModal({
     (srcCanvas: HTMLCanvasElement, targetCorners: QuadCorners, sens: number) => {
       const ctx = srcCanvas.getContext('2d')!;
       const srcData = ctx.getImageData(0, 0, srcCanvas.width, srcCanvas.height);
+      const pose = isDemoPhotoRef.current
+        ? null
+        : solveTablePoseFromCorners(
+            targetCorners,
+            srcCanvas.width,
+            srcCanvas.height,
+            tableSizeId,
+            undefined,
+            'cloth-edge'
+          );
+      photoPoseRef.current = pose;
+      // Flatten the plane the ball centres sit in so the Verify overlay lines up with the photo.
+      const flattenQuad =
+        (pose && tableQuadAtHeight(pose, pose.ballRadiusM)) || targetCorners;
       const warped = warpPixelsPerspective(
         srcData.data,
         srcCanvas.width,
         srcCanvas.height,
-        targetCorners,
+        flattenQuad,
         WARP_WIDTH,
         WARP_HEIGHT
       );
@@ -147,13 +173,9 @@ export default function TableScannerModal({
       const matchedCloth = detectClothColorPreset(warped, WARP_WIDTH, WARP_HEIGHT);
       setDetectedCloth(matchedCloth);
 
-      const detected = detectBallsFromWarpedPixels(
-        warped,
-        WARP_WIDTH,
-        WARP_HEIGHT,
-        tableSizeId,
-        sens
-      );
+      const detected = pose
+        ? detectBallsInCameraFrame(srcData.data, srcCanvas.width, srcCanvas.height, pose, sens)
+        : detectBallsFromWarpedPixels(warped, WARP_WIDTH, WARP_HEIGHT, tableSizeId, sens);
       setDetectedBalls(detected);
       setEditingBallId(null);
       return true;
@@ -181,14 +203,20 @@ export default function TableScannerModal({
 
         const imgData = ctx.getImageData(0, 0, w, h);
         const auto = detectTableCornersAuto(imgData.data, w, h);
+        // Work out which pair of sides are the long rails from the 3D fit (not from how the
+        // photo happens to be framed), so end-on photos don't come out turned 90 degrees.
+        const oriented = isDemoPhotoRef.current
+          ? null
+          : solveTablePoseAutoOrient(auto.corners, w, h, tableSizeId, 'cloth-edge');
+        const startCorners = oriented?.corners ?? auto.corners;
 
         setPhotoSrc(off.toDataURL('image/jpeg', 0.92));
         setPhotoSize({ w, h });
-        setCorners(auto.corners);
+        setCorners(startCorners);
         setAutoCornerConfidence(auto.confidence);
 
         // When automatic 4-corner detection succeeds cleanly, jump straight to Verify (with Adjust Corners 1 tap away!)
-        if (auto.autoDetected && runWarpAndDetectOn(off, auto.corners, sensitivity)) {
+        if (auto.autoDetected && runWarpAndDetectOn(off, startCorners, sensitivity)) {
           setPhase('verify');
         } else {
           setPhase('align');
@@ -200,7 +228,7 @@ export default function TableScannerModal({
       };
       img.src = url;
     },
-    [runWarpAndDetectOn, sensitivity]
+    [runWarpAndDetectOn, sensitivity, tableSizeId]
   );
 
   const handleFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -209,6 +237,7 @@ export default function TableScannerModal({
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result === 'string') {
+        isDemoPhotoRef.current = false;
         loadPhotoFromUrl(reader.result);
       }
     };
@@ -219,6 +248,7 @@ export default function TableScannerModal({
   const handleTryDemoPhoto = () => {
     // Runs genuine automatic 4-corner detection on the skewed demo photo (no hardcoded corners!)
     const demo = createDemoSkewedTablePhoto();
+    isDemoPhotoRef.current = true;
     loadPhotoFromUrl(demo.dataUrl);
   };
 
@@ -309,7 +339,10 @@ export default function TableScannerModal({
     const ctx = src.getContext('2d')!;
     const data = ctx.getImageData(0, 0, src.width, src.height);
     const auto = detectTableCornersAuto(data.data, src.width, src.height);
-    setCorners(auto.corners);
+    const oriented = isDemoPhotoRef.current
+      ? null
+      : solveTablePoseAutoOrient(auto.corners, src.width, src.height, tableSizeId, 'cloth-edge');
+    setCorners(oriented?.corners ?? auto.corners);
     setAutoCornerConfidence(auto.confidence);
   };
 
@@ -330,13 +363,21 @@ export default function TableScannerModal({
   const handleSensitivityChange = (nextVal: number) => {
     setSensitivity(nextVal);
     if (!warpedPixels) return;
-    const detected = detectBallsFromWarpedPixels(
-      warpedPixels,
-      WARP_WIDTH,
-      WARP_HEIGHT,
-      tableSizeId,
-      nextVal
-    );
+    const pose = photoPoseRef.current;
+    const src = sourceCanvasRef.current;
+    let detected: DetectedBall[];
+    if (pose && src) {
+      const data = src.getContext('2d')!.getImageData(0, 0, src.width, src.height);
+      detected = detectBallsInCameraFrame(data.data, src.width, src.height, pose, nextVal);
+    } else {
+      detected = detectBallsFromWarpedPixels(
+        warpedPixels,
+        WARP_WIDTH,
+        WARP_HEIGHT,
+        tableSizeId,
+        nextVal
+      );
+    }
     setDetectedBalls(detected);
     setEditingBallId(null);
   };
@@ -443,7 +484,7 @@ export default function TableScannerModal({
                 {phase === 'capture' &&
                   'Snap a photo from any angle — homography flattens skew automatically'}
                 {phase === 'align' &&
-                  'Drag the 4 green corner handles onto the inner corner pocket intersections'}
+                  'Drag the 4 green handles to the corner pockets, where the cloth edges would meet'}
                 {phase === 'verify' &&
                   `${detectedBalls.length} balls detected · tap any ball to change number or tap felt to add`}
               </p>

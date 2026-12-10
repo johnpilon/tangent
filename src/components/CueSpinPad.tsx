@@ -1,7 +1,8 @@
 import { useRef } from 'react';
 import { RotateCcw, X } from 'lucide-react';
 import type { CueSpeed, CueTipState } from '@/types/tangent';
-import { describeCueTip, SPEED_LABELS } from '@/lib/geometry';
+import { describeCueElevation, describeCueTip } from '@/lib/geometry';
+import SpeedSlider from './SpeedSlider';
 
 interface CueSpinPadProps {
   cueTip: CueTipState;
@@ -11,9 +12,18 @@ interface CueSpinPadProps {
 
 const MAX_TIP_RADIUS = 0.72; // Realistic miscue limit on cue ball face
 
+const ELEVATION_PRESETS = [
+  { deg: 5, label: 'Level 5°' },
+  { deg: 35, label: '35° Swerve' },
+  { deg: 65, label: '65° Massé' },
+] as const;
+
 export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProps) {
   const padRef = useRef<SVGSVGElement>(null);
   const draggingRef = useRef(false);
+
+  const elevDeg = Math.max(0, Math.min(80, cueTip.elevationDeg ?? 5));
+  const speedFine = cueTip.speedFine ?? cueTip.speed;
 
   const updateFromClient = (clientX: number, clientY: number) => {
     const svg = padRef.current;
@@ -48,14 +58,24 @@ export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProp
     });
   };
 
+  // Side-view cue angle geometry for the tiny visual elevation schematic
+  const elevRad = (elevDeg * Math.PI) / 180;
+  const ballCx = 66;
+  const ballCy = 26;
+  const cueTipX = ballCx - 9.5;
+  const cueTipY = ballCy - Math.sin(elevRad) * 4.5;
+  const cueLen = 48;
+  const cueButtX = cueTipX - Math.cos(elevRad) * cueLen;
+  const cueButtY = cueTipY - Math.sin(elevRad) * cueLen;
+
   return (
     <div
-      className="w-[228px] rounded-2xl bg-zinc-950/95 border border-white/15 backdrop-blur-xl shadow-2xl p-3 space-y-2.5 text-zinc-100"
+      className="w-[244px] max-h-[calc(100vh-115px)] overflow-y-auto no-scrollbar rounded-2xl bg-zinc-950/95 border border-white/15 backdrop-blur-xl shadow-2xl p-3 space-y-2.5 text-zinc-100"
       onPointerDown={(e) => e.stopPropagation()}
     >
       <div className="flex items-center justify-between">
         <div>
-          <div className="text-xs font-semibold text-white">Cue Ball Contact</div>
+          <div className="text-xs font-semibold text-white">Cue Tip &amp; Elevation</div>
           <div className="text-[11px] text-emerald-300 font-medium">
             {describeCueTip(cueTip.tipX, cueTip.tipY)}
           </div>
@@ -63,8 +83,16 @@ export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProp
         <div className="flex items-center gap-1">
           <button
             type="button"
-            title="Reset to Center"
-            onClick={() => onChange({ ...cueTip, tipX: 0, tipY: 0, enabled: true })}
+            title="Reset Spin & Elevation (Center, 5° Level)"
+            onClick={() =>
+              onChange({
+                ...cueTip,
+                tipX: 0,
+                tipY: 0,
+                elevationDeg: 5,
+                enabled: true,
+              })
+            }
             className="w-6 h-6 rounded-lg hover:bg-white/10 flex items-center justify-center text-zinc-400 hover:text-white"
           >
             <RotateCcw className="w-3.5 h-3.5" />
@@ -84,8 +112,8 @@ export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProp
       <div className="flex justify-center">
         <svg
           ref={padRef}
-          width="136"
-          height="136"
+          width="132"
+          height="132"
           viewBox="-60 -60 120 120"
           className="cursor-crosshair select-none"
           style={{ touchAction: 'none' }}
@@ -116,7 +144,14 @@ export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProp
               <stop offset="100%" stopColor="#c9c2b2" />
             </radialGradient>
           </defs>
-          <circle cx="0" cy="0" r="54" fill="url(#cue-pad-grad)" stroke="rgba(255,255,255,0.3)" strokeWidth="2" />
+          <circle
+            cx="0"
+            cy="0"
+            r="54"
+            fill="url(#cue-pad-grad)"
+            stroke="rgba(255,255,255,0.3)"
+            strokeWidth="2"
+          />
           {/* Miscue limit ring */}
           <circle
             cx="0"
@@ -142,33 +177,127 @@ export default function CueSpinPad({ cueTip, onChange, onClose }: CueSpinPadProp
         </svg>
       </div>
 
-      {/* Speed 1-5 Selector */}
-      <div className="space-y-1">
-        <div className="flex items-center justify-between text-[11px]">
-          <span className="text-zinc-400">Shot Speed</span>
-          <span className="text-zinc-200 font-medium">
-            {SPEED_LABELS[cueTip.speed]} ({cueTip.speed}/5)
-          </span>
-        </div>
-        <div className="grid grid-cols-5 gap-1">
-          {([1, 2, 3, 4, 5] as CueSpeed[]).map((spd) => (
-            <button
-              key={spd}
-              type="button"
-              onClick={() => onChange({ ...cueTip, speed: spd, enabled: true })}
-              className={`h-7 rounded-lg text-xs font-semibold transition-colors ${
-                cueTip.speed === spd
-                  ? 'bg-emerald-500 text-zinc-950'
-                  : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-400 border border-white/10'
+      {/* Cue Elevation (0°–80°, default 5° normal level) with Live Side-View Cue Angle Schematic */}
+      <div className="pt-2 border-t border-white/10 space-y-1.5">
+        <div className="flex items-center justify-between gap-2">
+          <div>
+            <div className="text-[11px] text-zinc-400">Cue Elevation</div>
+            <div
+              className={`text-[11px] font-bold tabular-nums ${
+                elevDeg >= 45
+                  ? 'text-amber-300'
+                  : elevDeg >= 20
+                    ? 'text-sky-300'
+                    : 'text-zinc-200'
               }`}
             >
-              {spd}
-            </button>
-          ))}
+              {Math.round(elevDeg)}° · {describeCueElevation(elevDeg)}
+            </div>
+          </div>
+
+          {/* Live Side-View Cue Angle Schematic */}
+          <svg
+            width="84"
+            height="36"
+            viewBox="0 0 84 36"
+            className="rounded-lg bg-zinc-900/90 border border-white/10 flex-shrink-0"
+          >
+            {/* Table felt line */}
+            <line x1="4" y1="33" x2="80" y2="33" stroke="#10b981" strokeWidth="1.8" opacity="0.65" />
+            {/* Angle arc */}
+            {elevDeg > 4 && (
+              <path
+                d={`M ${cueTipX - 18} ${cueTipY} A 18 18 0 0 1 ${(cueTipX - Math.cos(elevRad) * 18).toFixed(1)} ${(cueTipY - Math.sin(elevRad) * 18).toFixed(1)}`}
+                fill="none"
+                stroke="#fbbf24"
+                strokeWidth="1.2"
+                strokeDasharray="2 2"
+              />
+            )}
+            {/* Cue stick side profile */}
+            <line
+              x1={cueButtX}
+              y1={cueButtY}
+              x2={cueTipX}
+              y2={cueTipY}
+              stroke="#e7cfa6"
+              strokeWidth="3.2"
+              strokeLinecap="round"
+            />
+            <line
+              x1={cueButtX}
+              y1={cueButtY}
+              x2={cueButtX + (cueTipX - cueButtX) * 0.42}
+              y2={cueButtY + (cueTipY - cueButtY) * 0.42}
+              stroke="#27272a"
+              strokeWidth="4"
+              strokeLinecap="round"
+            />
+            <circle cx={cueTipX} cy={cueTipY} r="1.8" fill="#38bdf8" />
+            {/* Cue ball side profile */}
+            <circle cx={ballCx} cy={ballCy} r="7" fill="#faf7ef" stroke="#a1a1aa" strokeWidth="0.9" />
+          </svg>
+        </div>
+
+        <input
+          type="range"
+          aria-label="Cue elevation angle in degrees"
+          data-testid="cue-elevation-slider"
+          min={0}
+          max={80}
+          step={1}
+          value={Math.round(elevDeg)}
+          onChange={(e) =>
+            onChange({
+              ...cueTip,
+              elevationDeg: Number(e.target.value),
+              enabled: true,
+            })
+          }
+          className="w-full h-1.5 accent-amber-400 cursor-pointer"
+        />
+
+        <div className="grid grid-cols-3 gap-1">
+          {ELEVATION_PRESETS.map((preset) => {
+            const active = Math.abs(elevDeg - preset.deg) <= 2;
+            return (
+              <button
+                key={preset.deg}
+                type="button"
+                data-testid={`elevation-preset-${preset.deg}`}
+                onClick={() =>
+                  onChange({
+                    ...cueTip,
+                    elevationDeg: preset.deg,
+                    enabled: true,
+                  })
+                }
+                className={`h-6 rounded-md text-[10px] font-semibold transition-colors ${
+                  active
+                    ? preset.deg >= 50
+                      ? 'bg-amber-400 text-zinc-950'
+                      : 'bg-sky-400 text-zinc-950'
+                    : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border border-white/10'
+                }`}
+              >
+                {preset.label}
+              </button>
+            );
+          })}
         </div>
       </div>
 
-      <label className="flex items-center justify-between pt-1 border-t border-white/10 text-[11px] text-zinc-400 cursor-pointer">
+      {/* Upgraded Color-Coded Continuous Fine Speed Slider */}
+      <div className="pt-2 border-t border-white/10">
+        <SpeedSlider
+          speedFine={speedFine}
+          onChange={(speed: CueSpeed, nextFine: number) =>
+            onChange({ ...cueTip, speed, speedFine: nextFine, enabled: true })
+          }
+        />
+      </div>
+
+      <label className="flex items-center justify-between pt-1.5 border-t border-white/10 text-[11px] text-zinc-400 cursor-pointer">
         <span>Show tip badge on exports</span>
         <input
           type="checkbox"

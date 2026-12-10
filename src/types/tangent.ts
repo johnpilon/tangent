@@ -121,7 +121,12 @@ export interface CueTipState {
   tipX: number;
   /** -1 (draw/bottom) to +1 (follow/top), clamped inside miscue radius */
   tipY: number;
+  /** Coarse 1..5 speed level (kept in sync with speedFine) */
   speed: CueSpeed;
+  /** Fine continuous speed in [1.0, 5.0] (e.g. 2.6 for Soft+) */
+  speedFine?: number;
+  /** Cue butt elevation angle in degrees: 0° = flat, 5° = normal level, 30-80° = swerve / massé */
+  elevationDeg?: number;
   enabled: boolean;
 }
 

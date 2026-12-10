@@ -59,6 +59,12 @@ export interface TableCameraPose {
   cameraElevationDeg: number;
   /** Mean corner reprojection error in pixels (lower = better 3D fit) */
   reprojectionErrPx: number;
+  /**
+   * Residual 2D correction (ideal pinhole pixels -> observed pixels) that makes the solved
+   * corners land exactly on the detected ones, absorbing lens distortion and solver residue.
+   */
+  H_fix?: Matrix3x3;
+  H_fixInv?: Matrix3x3;
 }
 
 export interface ProjectedPoint3D {
@@ -177,19 +183,82 @@ export function estimateFocalLengthFromHomography(
 }
 
 /**
+ * What the 4 image corners actually mark on the physical table:
+ * - 'bed': the playing surface corners (cushion-nose lines intersecting), at slate height.
+ * - 'cloth-edge': where the cloth ends on top of the rails. This is what colour segmentation
+ *   finds, since cushions wear the same cloth as the bed. That rectangle is one cushion width
+ *   bigger than the bed on every side and sits at rail-top height, not on the slate.
+ */
+export type TableCornerKind = 'bed' | 'cloth-edge';
+
+/** Visible cushion cloth from the nose out to the wood rail (K-66 profile, ~1.9") */
+export const CUSHION_CLOTH_WIDTH_M = 0.048;
+/** Height of the rail-top cloth edge above the slate (~1.55") */
+export const RAIL_TOP_HEIGHT_M = 0.0395;
+
+/**
  * Solve the full 3D camera pose (K, R, t) relative to the pool table plane from
- * its 4 inner cushion-nose corners [TL, TR, BR, BL] in image pixels.
+ * 4 table corners [TL, TR, BR, BL] in image pixels. The returned pose is always expressed in
+ * playing-surface coordinates (u, v in [0,1] between the cushion noses, Z = 0 on the slate),
+ * whichever physical rectangle the corners mark.
  */
 export function solveTablePoseFromCorners(
   corners: QuadCorners,
   imgW: number,
   imgH: number,
   tableSizeId: TableSizeId,
-  focalLengthOverridePx?: number
+  focalLengthOverridePx?: number,
+  cornerKind: TableCornerKind = 'bed'
 ): TableCameraPose | null {
+  if (!(focalLengthOverridePx && focalLengthOverridePx > 50)) {
+    // The closed-form focal estimate is fragile with real (noisy) corners. A rectangle of known
+    // proportions over-determines the camera by one degree of freedom, so pick the focal length
+    // whose rigid pose reprojects the 4 corners best.
+    const maxDim = Math.max(imgW, imgH);
+    const fPrior = maxDim * 0.92;
+    const fLo = maxDim * 0.5;
+    const fHi = maxDim * 2.2;
+    const cost = (f: number): { pose: TableCameraPose | null; c: number } => {
+      const pose = solveTablePoseFromCorners(corners, imgW, imgH, tableSizeId, f, cornerKind);
+      if (!pose) return { pose: null, c: Infinity };
+      return { pose, c: pose.reprojectionErrPx + 0.35 * Math.abs(Math.log(f / fPrior)) };
+    };
+    let best = cost(fPrior);
+    let bestF = fPrior;
+    const STEPS = 22;
+    const ratio = Math.pow(fHi / fLo, 1 / STEPS);
+    for (let i = 0; i <= STEPS; i++) {
+      const f = fLo * Math.pow(ratio, i);
+      const r = cost(f);
+      if (r.c < best.c) {
+        best = r;
+        bestF = f;
+      }
+    }
+    // Local refinement around the best grid cell
+    let lo = bestF / ratio;
+    let hi = bestF * ratio;
+    for (let i = 0; i < 12; i++) {
+      const m1 = lo + (hi - lo) * 0.382;
+      const m2 = lo + (hi - lo) * 0.618;
+      const r1c = cost(m1);
+      const r2c = cost(m2);
+      if (r1c.c < r2c.c) {
+        hi = m2;
+        if (r1c.c < best.c) best = r1c;
+      } else {
+        lo = m1;
+        if (r2c.c < best.c) best = r2c;
+      }
+    }
+    return best.pose;
+  }
+
   const spec = TABLE_SIZES[tableSizeId];
-  const W = spec.bedWidthM;
-  const H = spec.bedHeightM;
+  const insetM = cornerKind === 'cloth-edge' ? CUSHION_CLOTH_WIDTH_M : 0;
+  const planeHeightM = cornerKind === 'cloth-edge' ? RAIL_TOP_HEIGHT_M : 0;
+  const W = spec.bedWidthM + insetM * 2;
+  const H = spec.bedHeightM + insetM * 2;
   const R = spec.ballDiameterM * 0.5;
 
   const metricRect: QuadCorners = [
@@ -212,10 +281,7 @@ export function solveTablePoseFromCorners(
 
   const cx = imgW * 0.5;
   const cy = imgH * 0.5;
-  const f =
-    focalLengthOverridePx && focalLengthOverridePx > 50
-      ? focalLengthOverridePx
-      : estimateFocalLengthFromHomography(H_mToPx, imgW, imgH);
+  const f = focalLengthOverridePx;
 
   // K^-1 * [h1, h2, h3]
   const invKCol = (c0: number, c1: number, c2: number): Vec3 => ({
@@ -271,40 +337,119 @@ export function solveTablePoseFromCorners(
   const sinElev = Math.max(0, Math.min(1, cameraHeightM / distToCenterM));
   const cameraElevationDeg = (Math.asin(sinElev) * 180) / Math.PI;
 
+  // Re-express the solved plane in playing-surface coordinates: the bed origin sits one cushion
+  // width in from the solved rectangle's corner, and planeHeightM below it.
+  const tBed = add3(
+    t,
+    add3(add3(scale3(r1, insetM), scale3(r2, insetM)), scale3(nUp, -planeHeightM))
+  );
+
   const pose: TableCameraPose = {
     K: { fx: f, fy: f, cx, cy },
     r1,
     r2,
     nUp,
-    t,
+    t: tBed,
     H_feltToPx,
     H_pxToFelt,
-    bedWidthM: W,
-    bedHeightM: H,
+    bedWidthM: spec.bedWidthM,
+    bedHeightM: spec.bedHeightM,
     ballRadiusM: R,
     tableSizeId,
     imageWidth: imgW,
     imageHeight: imgH,
-    cameraHeightM,
+    cameraHeightM: cameraHeightM + planeHeightM,
     cameraElevationDeg,
     reprojectionErrPx: 0,
   };
 
   // Measure corner reprojection error to quantify 3D pose quality
+  const uIn = insetM / spec.bedWidthM;
+  const vIn = insetM / spec.bedHeightM;
   const unitCorners: FeltPoint[] = [
-    { u: 0, v: 0 },
-    { u: 1, v: 0 },
-    { u: 1, v: 1 },
-    { u: 0, v: 1 },
+    { u: -uIn, v: -vIn },
+    { u: 1 + uIn, v: -vIn },
+    { u: 1 + uIn, v: 1 + vIn },
+    { u: -uIn, v: 1 + vIn },
   ];
   let errSum = 0;
+  const ideal: ImagePoint[] = [];
+  let allVisible = true;
   for (let i = 0; i < 4; i++) {
-    const p = projectTable3D(pose, unitCorners[i].u, unitCorners[i].v, 0);
+    const p = projectTable3D(pose, unitCorners[i].u, unitCorners[i].v, planeHeightM);
+    if (!p.visible) allVisible = false;
+    ideal.push({ x: p.x, y: p.y });
     errSum += Math.hypot(p.x - corners[i].x, p.y - corners[i].y);
   }
-  pose.reprojectionErrPx = Number((errSum / 4).toFixed(2));
+  pose.reprojectionErrPx = Number((errSum / 4).toFixed(3));
+
+  // Snap the rigid solution onto the observed corners with a near-identity 2D correction, so
+  // everything drawn on the reference plane lines up with the real table to the pixel.
+  if (allVisible && pose.reprojectionErrPx > 0.05) {
+    const idealQuad = ideal as unknown as QuadCorners;
+    const fix = computeHomography(idealQuad, corners);
+    const fixInv = computeHomography(corners, idealQuad);
+    if (fix && fixInv) {
+      pose.H_fix = fix;
+      pose.H_fixInv = fixInv;
+    }
+  }
+
+  if (cornerKind !== 'bed') {
+    // Slate-plane homographies for the real playing surface
+    const bedQuad = tableQuadAtHeight(pose, 0);
+    const hFelt = bedQuad ? computeHomography(unitRect, bedQuad) : null;
+    const hPx = bedQuad ? computeHomography(bedQuad, unitRect) : null;
+    if (!hFelt || !hPx) return null;
+    pose.H_feltToPx = hFelt;
+    pose.H_pxToFelt = hPx;
+  }
 
   return pose;
+}
+
+/**
+ * Which pair of opposite sides are the long rails cannot be read off pixel lengths under
+ * perspective (the near short rail often looks longer than a far long rail). A 2:1 rectangle
+ * only fits the 4 corners well one way round, so solve both and keep the better fit.
+ * Returns the corners rotated so [0]->[1] runs along a long rail, plus the solved pose.
+ */
+export function solveTablePoseAutoOrient(
+  corners: QuadCorners,
+  imgW: number,
+  imgH: number,
+  tableSizeId: TableSizeId,
+  cornerKind: TableCornerKind = 'bed'
+): { corners: QuadCorners; pose: TableCameraPose; rotated: boolean } | null {
+  const asIs = solveTablePoseFromCorners(corners, imgW, imgH, tableSizeId, undefined, cornerKind);
+  const turned: QuadCorners = [corners[3], corners[0], corners[1], corners[2]];
+  const alt = solveTablePoseFromCorners(turned, imgW, imgH, tableSizeId, undefined, cornerKind);
+  if (!asIs && !alt) return null;
+  if (asIs && (!alt || asIs.reprojectionErrPx <= alt.reprojectionErrPx * 1.15)) {
+    return { corners, pose: asIs, rotated: false };
+  }
+  return { corners: turned, pose: alt!, rotated: true };
+}
+
+/**
+ * Image-space quad of the playing surface lifted to a height above the slate.
+ * At zMeters = ballRadiusM this is the plane every ball CENTRE lies in, so a top-down warp of
+ * it puts each ball exactly where it sits on the table with no height parallax.
+ */
+export function tableQuadAtHeight(pose: TableCameraPose, zMeters: number): QuadCorners | null {
+  const pts = [
+    projectTable3D(pose, 0, 0, zMeters),
+    projectTable3D(pose, 1, 0, zMeters),
+    projectTable3D(pose, 1, 1, zMeters),
+    projectTable3D(pose, 0, 1, zMeters),
+  ];
+  if (!pts.every((p) => p.visible)) return null;
+  return [
+    { x: pts[0].x, y: pts[0].y },
+    { x: pts[1].x, y: pts[1].y },
+    { x: pts[2].x, y: pts[2].y },
+    { x: pts[3].x, y: pts[3].y },
+  ];
 }
 
 /**
@@ -327,12 +472,13 @@ export function projectTable3D(
     return { x: pose.K.cx, y: pose.K.cy, zCam: pz, visible: false };
   }
 
-  return {
-    x: pose.K.fx * (px / pz) + pose.K.cx,
-    y: pose.K.fy * (py / pz) + pose.K.cy,
-    zCam: pz,
-    visible: true,
-  };
+  const ix = pose.K.fx * (px / pz) + pose.K.cx;
+  const iy = pose.K.fy * (py / pz) + pose.K.cy;
+  if (pose.H_fix) {
+    const fixed = applyHomography(pose.H_fix, { x: ix, y: iy });
+    return { x: fixed.x, y: fixed.y, zCam: pz, visible: true };
+  }
+  return { x: ix, y: iy, zCam: pz, visible: true };
 }
 
 /**
@@ -347,6 +493,11 @@ export function unprojectPixelToHeight(
   py: number,
   zMeters: number = 0
 ): FeltPoint | null {
+  if (pose.H_fixInv) {
+    const ideal = applyHomography(pose.H_fixInv, { x: px, y: py });
+    px = ideal.x;
+    py = ideal.y;
+  }
   const d: Vec3 = {
     x: (px - pose.K.cx) / pose.K.fx,
     y: (py - pose.K.cy) / pose.K.fy,

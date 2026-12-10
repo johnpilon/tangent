@@ -68,7 +68,10 @@ import TableCanvas, {
   type TableCanvasHandle,
 } from '@/components/TableCanvas';
 import BallRack from '@/components/BallRack';
-import DrawToolbar from '@/components/DrawToolbar';
+import DrawToolbar, {
+  CURVE_BEND_PRESETS,
+  type CurveBendPreset,
+} from '@/components/DrawToolbar';
 import CueSpinPad from '@/components/CueSpinPad';
 import SceneStrip from '@/components/SceneStrip';
 import DrillCoachBar from '@/components/DrillCoachBar';
@@ -150,6 +153,7 @@ export default function App() {
   const [drawColor, setDrawColor] = useState('#fbbf24');
   const [drawStrokeStyle, setDrawStrokeStyle] = useState<StrokeStyle>('solid');
   const [drawArrowEnd, setDrawArrowEnd] = useState(true);
+  const [curveBendPreset, setCurveBendPreset] = useState<CurveBendPreset>('gentle');
   const [selectedAnnotationId, setSelectedAnnotationId] = useState<string | null>(null);
 
   // Physics Shot Lab state
@@ -287,7 +291,17 @@ export default function App() {
   const initSmartAim = useCallback((balls: readonly PlacedBall[]) => {
     const cue = balls.find((b) => b.ballType === 'cue');
     if (!cue) return;
-    const firstObj = balls.find((b) => b.ballType !== 'cue');
+    // Nearest object ball (table is 2:1, so u counts double)
+    let firstObj: PlacedBall | null = null;
+    let nearest = Infinity;
+    for (const b of balls) {
+      if (b.ballType === 'cue') continue;
+      const d = Math.hypot((b.u - cue.u) * 2, b.v - cue.v);
+      if (d < nearest) {
+        nearest = d;
+        firstObj = b;
+      }
+    }
     if (firstObj) {
       setAimTargetFelt({ u: firstObj.u, v: firstObj.v });
     } else {
@@ -630,6 +644,79 @@ export default function App() {
     setSelectedAnnotationId(null);
   }, [activeFrame.annotations.length, pushUndo, updateActiveFrame]);
 
+  const selectedAnnotation = selectedAnnotationId
+    ? activeFrame.annotations.find((a) => a.id === selectedAnnotationId) ?? null
+    : null;
+  const selectedIsCurve = selectedAnnotation?.type === 'curve';
+
+  // Mirror a curve's bend to the other side of its start->end line
+  const handleFlipSelectedCurve = useCallback(() => {
+    if (!selectedAnnotationId) return;
+    handleUpdateAnnotation(
+      selectedAnnotationId,
+      (ann) => {
+        if (ann.type !== 'curve') return ann;
+        // Work in true table proportions (bed is 2:1) so the mirror is a real mirror
+        const sx = ann.start.u * 2;
+        const sy = ann.start.v;
+        const dx = ann.end.u * 2 - sx;
+        const dy = ann.end.v - sy;
+        const len2 = dx * dx + dy * dy || 1;
+        const cx = ann.control.u * 2 - sx;
+        const cy = ann.control.v - sy;
+        const t = (cx * dx + cy * dy) / len2;
+        const footX = dx * t;
+        const footY = dy * t;
+        return {
+          ...ann,
+          control: {
+            u: (sx + 2 * footX - cx) / 2,
+            v: sy + 2 * footY - cy,
+          },
+        };
+      },
+      true
+    );
+  }, [handleUpdateAnnotation, selectedAnnotationId]);
+
+  // Gentle / Swerve / Heavy Massé: sets the bend for new curves AND re-bends the selected one
+  const handleChangeCurveBendPreset = useCallback(
+    (preset: CurveBendPreset) => {
+      setCurveBendPreset(preset);
+      if (!selectedAnnotationId) return;
+      const factor = CURVE_BEND_PRESETS.find((p) => p.id === preset)?.factor ?? 0.24;
+      handleUpdateAnnotation(
+        selectedAnnotationId,
+        (ann) => {
+          if (ann.type !== 'curve') return ann;
+          const sx = ann.start.u * 2;
+          const sy = ann.start.v;
+          const ex = ann.end.u * 2;
+          const ey = ann.end.v;
+          const dx = ex - sx;
+          const dy = ey - sy;
+          const len = Math.hypot(dx, dy) || 1;
+          const nx = -dy / len;
+          const ny = dx / len;
+          const mx = (sx + ex) / 2;
+          const my = (sy + ey) / 2;
+          // Keep the bend on whichever side it is already on
+          const side = (ann.control.u * 2 - mx) * nx + (ann.control.v - my) * ny >= 0 ? 1 : -1;
+          const offset = Math.min(0.42, len * factor) * side;
+          return {
+            ...ann,
+            control: {
+              u: (mx + nx * offset) / 2,
+              v: my + ny * offset,
+            },
+          };
+        },
+        true
+      );
+    },
+    [handleUpdateAnnotation, selectedAnnotationId]
+  );
+
   const handleCommitText = (e: React.FormEvent) => {
     e.preventDefault();
     const txt = pendingTextValue.trim();
@@ -871,6 +958,31 @@ export default function App() {
         return;
       }
 
+      if (mode === 'simulate') {
+        // Map & Shoot: mirror the real table, then drop straight into the physics Shot Lab
+        let simBalls = sanitizeAllBalls(rawBalls, prefs.tableSizeId);
+        if (!simBalls.some((b) => b.ballType === 'cue')) {
+          const placed = resolveBallPlaceFelt({ u: 0.25, v: 0.5 }, simBalls, prefs.tableSizeId);
+          if (placed) {
+            simBalls = [
+              ...simBalls,
+              { id: `cue-${Date.now()}`, ballType: 'cue', u: placed.u, v: placed.v },
+            ];
+          }
+        }
+        handleScannerImport({
+          balls: simBalls,
+          warpedPhotoUrl,
+          detectedClothColor,
+          isDrillAfterShot: false,
+        });
+        setToolMode('shoot');
+        setDrawTrayOpen(false);
+        initSmartAim(simBalls);
+        notify(`Table mapped: ${simBalls.length} balls. Aim, then SHOOT`);
+        return;
+      }
+
       if (mode === 'grade-drill' && drill) {
         if (!activeDrill || activeDrill.id !== drill.id) {
           setActiveDrill(drill);
@@ -892,7 +1004,7 @@ export default function App() {
         isDrillAfterShot: false,
       });
     },
-    [activeDrill, clearReplay, handleScannerImport, notify, prefs.tableSizeId, pushUndo]
+    [activeDrill, clearReplay, handleScannerImport, initSmartAim, notify, prefs.tableSizeId, pushUndo]
   );
 
   const handleLaunchAr = useCallback((intent: ArEntryIntent) => {
@@ -1068,6 +1180,7 @@ export default function App() {
           drawColor={drawColor}
           drawStrokeStyle={drawStrokeStyle}
           drawArrowEnd={drawArrowEnd}
+          curveBendFactor={CURVE_BEND_PRESETS.find((p) => p.id === curveBendPreset)?.factor}
           selectedAnnotationId={selectedAnnotationId}
           isOverRemoveZone={isOverRemoveZone}
           aimTargetFelt={aimTargetFelt}
@@ -1524,9 +1637,13 @@ export default function App() {
                 drawColor={drawColor}
                 drawStrokeStyle={drawStrokeStyle}
                 drawArrowEnd={drawArrowEnd}
+                curveBendPreset={curveBendPreset}
                 snapEnabled={prefs.snapEnabled}
                 annotationCount={activeFrame.annotations.length}
                 selectedAnnotationId={selectedAnnotationId}
+                selectedIsCurve={selectedIsCurve}
+                onChangeCurveBendPreset={handleChangeCurveBendPreset}
+                onFlipSelectedCurve={handleFlipSelectedCurve}
                 onSelectTool={(mode, color, style) => {
                   handleSelectTool(mode, color, style);
                   if (mode === 'move' || mode === 'shoot') {
@@ -1560,8 +1677,11 @@ export default function App() {
                 currentTime={replayTime}
                 isPlaying={isReplayPlaying}
                 playbackRate={playbackRate}
-                onChangeSpeed={(speed: CueSpeed) =>
-                  updateActiveFrame((f) => ({ ...f, cueTip: { ...f.cueTip, speed, enabled: true } }))
+                onChangeSpeed={(speed: CueSpeed, speedFine: number) =>
+                  updateActiveFrame((f) => ({
+                    ...f,
+                    cueTip: { ...f.cueTip, speed, speedFine, enabled: true },
+                  }))
                 }
                 onOpenSpinPad={() => setSpinPadOpen((v) => !v)}
                 onShoot={handleShoot}

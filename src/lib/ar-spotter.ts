@@ -5,22 +5,33 @@ import {
   projectTable3D,
   projectTableCircle,
   projectWorldPointWithMat4,
+  solveTablePoseFromCorners,
+  tableQuadAtHeight,
   tableToWebXrWorld,
   unprojectPixelToHeight,
   unprojectWebXrPixelToPlane,
   webXrWorldToTable,
   type ProjectedBallAR,
   type TableCameraPose,
+  type TableCornerKind,
   type WebXrTableFrame,
 } from './ar-pose';
 import {
+  classifyBallCandidates,
+  clothSampleFromRgbLists,
+  computeHomography,
   detectBallsFromWarpedPixels,
   detectClothColorPreset,
+  inspectBallDisc,
+  isBallPixelVsCloth,
   WARP_HEIGHT,
   WARP_WIDTH,
   warpPixelsPerspective,
+  type ClothSample,
+  type DetectedBall,
   type ImagePoint,
   type QuadCorners,
+  type RawCandidate,
 } from './table-scanner';
 
 export type ArToleranceId = 'league' | 'tight' | 'pro';
@@ -1217,38 +1228,368 @@ export function verifyWebXrBallsInFrame(
 }
 
 /**
- * Capture a 1-tap live AR Snapshot of the physical table + all balls currently on it,
- * flattening via homography, detecting every ball & cloth color, and producing a warped
- * photo URL ready for Tangent's cinematic Real -> Virtual crossfade!
+ * Find every ball on the table directly in the camera image (NOT in a flattened top-down warp).
+ *
+ * From a standing position the camera looks across the table at 15-40 degrees, so a top-down
+ * warp smears each ball into a long streak that reads as several balls. In the camera image a
+ * ball is always a round disc of a known size (the pose gives its expected radius at every
+ * spot on the table), so blobs are measured there and each centre is then dropped onto the
+ * ball-centre plane (one radius above the slate) through the 3D pose: no height parallax.
+ */
+export function detectBallsInCameraFrame(
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number,
+  pose: TableCameraPose,
+  sensitivity: number = 0.52,
+  debug?: { mask?: Uint8Array; roi?: [number, number, number, number] }
+): DetectedBall[] {
+  const spec = TABLE_SIZES[pose.tableSizeId];
+  const R = pose.ballRadiusM;
+  const bedW = pose.bedWidthM;
+  const bedH = pose.bedHeightM;
+  const quadR = tableQuadAtHeight(pose, R);
+  const quad0 = tableQuadAtHeight(pose, 0);
+  if (!quadR || !quad0) return [];
+
+  const unit: QuadCorners = [
+    { x: 0, y: 0 },
+    { x: 1, y: 0 },
+    { x: 1, y: 1 },
+    { x: 0, y: 1 },
+  ];
+  const Hm = computeHomography(quadR, unit);
+  if (!Hm) return [];
+
+  // Region of interest: bounding box of the playing surface in the image
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const q of [...quadR, ...quad0]) {
+    if (q.x < minX) minX = q.x;
+    if (q.x > maxX) maxX = q.x;
+    if (q.y < minY) minY = q.y;
+    if (q.y > maxY) maxY = q.y;
+  }
+  const x0 = Math.max(1, Math.floor(minX) - 2);
+  const y0 = Math.max(1, Math.floor(minY) - 2);
+  const x1 = Math.min(w - 2, Math.ceil(maxX) + 2);
+  const y1 = Math.min(h - 2, Math.ceil(maxY) + 2);
+  const rw = x1 - x0 + 1;
+  const rh = y1 - y0 + 1;
+  if (rw < 24 || rh < 12) return [];
+
+  // 1. Local cloth colour in an 8x4 grid of table tiles (lamps light the table unevenly)
+  const tilesU = 8;
+  const tilesV = 4;
+  const allR: number[] = [];
+  const allG: number[] = [];
+  const allB: number[] = [];
+  const tileLists: Array<[number[], number[], number[]]> = [];
+  for (let i = 0; i < tilesU * tilesV; i++) tileLists.push([[], [], []]);
+  const SU = 72;
+  const SV = 36;
+  for (let iv = 0; iv < SV; iv++) {
+    const v = 0.06 + (0.88 * (iv + 0.5)) / SV;
+    for (let iu = 0; iu < SU; iu++) {
+      const u = 0.04 + (0.92 * (iu + 0.5)) / SU;
+      const p = projectTable3D(pose, u, v, 0);
+      if (!p.visible) continue;
+      const px = Math.round(p.x);
+      const py = Math.round(p.y);
+      if (px < 0 || py < 0 || px >= w || py >= h) continue;
+      const i = (py * w + px) * 4;
+      const tile =
+        Math.min(tilesV - 1, Math.floor(v * tilesV)) * tilesU +
+        Math.min(tilesU - 1, Math.floor(u * tilesU));
+      tileLists[tile][0].push(pixels[i]);
+      tileLists[tile][1].push(pixels[i + 1]);
+      tileLists[tile][2].push(pixels[i + 2]);
+      allR.push(pixels[i]);
+      allG.push(pixels[i + 1]);
+      allB.push(pixels[i + 2]);
+    }
+  }
+  if (allR.length < 24) return [];
+  const globalCloth = clothSampleFromRgbLists(allR, allG, allB);
+  const tileCloth: ClothSample[] = tileLists.map((t) =>
+    t[0].length >= 12 ? clothSampleFromRgbLists(t[0], t[1], t[2]) : globalCloth
+  );
+
+  // 2. Foreground mask in camera pixels, limited to the playing surface and skipping pockets
+  const rgbThresh = 54 - sensitivity * 24;
+  const hueThresh = 28 - sensitivity * 10;
+  const marginU = (R * 0.45) / bedW;
+  const marginV = (R * 0.45) / bedH;
+  const pocketsUv: Array<[number, number, number]> = [
+    [0, 0, R * 2.1],
+    [0.5, 0, R * 1.9],
+    [1, 0, R * 2.1],
+    [0, 1, R * 2.1],
+    [0.5, 1, R * 1.9],
+    [1, 1, R * 2.1],
+  ];
+  const h0 = Hm[0], h1 = Hm[1], h2 = Hm[2];
+  const h3 = Hm[3], h4 = Hm[4], h5 = Hm[5];
+  const h6 = Hm[6], h7 = Hm[7], h8 = Hm[8];
+
+  const fg = new Uint8Array(rw * rh);
+  for (let y = y0; y <= y1; y++) {
+    for (let x = x0; x <= x1; x++) {
+      const wq = h6 * x + h7 * y + h8;
+      const u = (h0 * x + h1 * y + h2) / wq;
+      const v = (h3 * x + h4 * y + h5) / wq;
+      if (u < -marginU || u > 1 + marginU || v < -marginV || v > 1 + marginV) continue;
+
+      let inPocket = false;
+      for (let p = 0; p < 6; p++) {
+        const du = (u - pocketsUv[p][0]) * bedW;
+        const dv = (v - pocketsUv[p][1]) * bedH;
+        if (du * du + dv * dv < pocketsUv[p][2] * pocketsUv[p][2]) {
+          inPocket = true;
+          break;
+        }
+      }
+      if (inPocket) continue;
+
+      const tu = Math.min(tilesU - 1, Math.max(0, Math.floor(u * tilesU)));
+      const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(v * tilesV)));
+      const cloth = tileCloth[tv * tilesU + tu];
+      const i = (y * w + x) * 4;
+      if (isBallPixelVsCloth(pixels[i], pixels[i + 1], pixels[i + 2], cloth, rgbThresh, hueThresh)) {
+        fg[(y - y0) * rw + (x - x0)] = 1;
+      }
+    }
+  }
+
+  // 3. Drop 1px specular dust
+  const clean = new Uint8Array(rw * rh);
+  for (let y = 1; y < rh - 1; y++) {
+    for (let x = 1; x < rw - 1; x++) {
+      const idx = y * rw + x;
+      if (!fg[idx]) continue;
+      let n = 0;
+      if (fg[idx - 1]) n++;
+      if (fg[idx + 1]) n++;
+      if (fg[idx - rw]) n++;
+      if (fg[idx + rw]) n++;
+      if (n >= 3) clean[idx] = 1;
+    }
+  }
+
+  if (debug) {
+    debug.mask = clean;
+    debug.roi = [x0, y0, rw, rh];
+  }
+
+  /** Expected on-screen ball radius (px) for a ball whose centre projects at this pixel */
+  const expectedRadiusAt = (px: number, py: number): { r: number; u: number; v: number } | null => {
+    const uv = unprojectPixelToHeight(pose, px, py, R);
+    if (!uv) return null;
+    const c = projectTable3D(pose, uv.u, uv.v, R);
+    if (!c.visible) return null;
+    const e1 = projectTable3D(pose, uv.u + R / bedW, uv.v, R);
+    const e2 = projectTable3D(pose, uv.u, uv.v + R / bedH, R);
+    // A sphere's silhouette radius is set by its distance, so use the larger of the two
+    // in-plane spans (the other is foreshortened by the viewing angle).
+    const r = Math.max(
+      Math.hypot(e1.x - c.x, e1.y - c.y),
+      Math.hypot(e2.x - c.x, e2.y - c.y),
+      (pose.K.fx * R) / Math.max(0.1, c.zCam)
+    );
+    return { r, u: uv.u, v: uv.v };
+  };
+
+  // 4. Connected components (+ greedy disc extraction for touching / overlapping balls)
+  interface Found {
+    cand: RawCandidate;
+    u: number;
+    v: number;
+  }
+  const found: Found[] = [];
+  const visited = new Uint8Array(rw * rh);
+  const queue = new Int32Array(rw * rh);
+
+  const pushCandidate = (cx: number, cy: number, radius: number, area: number, expArea: number) => {
+    const uv = unprojectPixelToHeight(pose, cx, cy, R);
+    if (!uv) return;
+    if (uv.u < -0.012 || uv.u > 1.012 || uv.v < -0.02 || uv.v > 1.02) return;
+    const cand = inspectBallDisc(pixels, w, h, cx, cy, radius, area, expArea);
+    if (!cand) return;
+    found.push({
+      cand,
+      u: Math.max(R / bedW, Math.min(1 - R / bedW, uv.u)),
+      v: Math.max(R / bedH, Math.min(1 - R / bedH, uv.v)),
+    });
+  };
+
+  for (let sy = 1; sy < rh - 1; sy++) {
+    for (let sx = 1; sx < rw - 1; sx++) {
+      const startIdx = sy * rw + sx;
+      if (!clean[startIdx] || visited[startIdx]) continue;
+
+      let head = 0;
+      let tail = 0;
+      queue[tail++] = startIdx;
+      visited[startIdx] = 1;
+      let sumX = 0;
+      let sumY = 0;
+      let bx0 = sx;
+      let bx1 = sx;
+      let by0 = sy;
+      let by1 = sy;
+
+      while (head < tail) {
+        const cur = queue[head++];
+        const cx = cur % rw;
+        const cy = (cur - cx) / rw;
+        sumX += cx;
+        sumY += cy;
+        if (cx < bx0) bx0 = cx;
+        if (cx > bx1) bx1 = cx;
+        if (cy < by0) by0 = cy;
+        if (cy > by1) by1 = cy;
+        if (cx > 0 && clean[cur - 1] && !visited[cur - 1]) { visited[cur - 1] = 1; queue[tail++] = cur - 1; }
+        if (cx < rw - 1 && clean[cur + 1] && !visited[cur + 1]) { visited[cur + 1] = 1; queue[tail++] = cur + 1; }
+        if (cy > 0 && clean[cur - rw] && !visited[cur - rw]) { visited[cur - rw] = 1; queue[tail++] = cur - rw; }
+        if (cy < rh - 1 && clean[cur + rw] && !visited[cur + rw]) { visited[cur + rw] = 1; queue[tail++] = cur + rw; }
+      }
+
+      const area = tail;
+      const centX = sumX / area + x0;
+      const centY = sumY / area + y0;
+      const exp = expectedRadiusAt(centX, centY);
+      if (!exp || exp.r < 1.6) continue;
+      const expR = exp.r;
+      const expArea = Math.PI * expR * expR;
+      if (area < expArea * 0.3) continue; // chalk, lint, glare speck
+      if (area > expArea * 22) continue; // arm, cue, bridge
+
+      const bw = bx1 - bx0 + 1;
+      const bh = by1 - by0 + 1;
+      const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
+
+      if (area <= expArea * 1.9 && bw <= expR * 3 && bh <= expR * 3 && aspect < 1.9) {
+        const cx = centX * 0.55 + ((bx0 + bx1) * 0.5 + x0) * 0.45;
+        const cy = centY * 0.55 + ((by0 + by1) * 0.5 + y0) * 0.45;
+        const estR = Math.max(expR * 0.65, Math.min(expR * 1.4, Math.sqrt(area / Math.PI)));
+        pushCandidate(cx, cy, estR, area, expArea);
+      } else {
+        // Several balls touching or overlapping in the image: peel off best-filled discs
+        const cluster = new Uint8Array(bw * bh);
+        for (let k = 0; k < tail; k++) {
+          const cur = queue[k];
+          const cx = cur % rw;
+          const cy = (cur - cx) / rw;
+          cluster[(cy - by0) * bw + (cx - bx0)] = 1;
+        }
+        const rCheck = Math.max(2, Math.floor(expR * 0.85));
+        const stepGrid = Math.max(1, Math.floor(expR * 0.3));
+        const sampleStep = rCheck > 6 ? 2 : 1;
+        const maxPeaks = Math.min(16, Math.ceil(area / (expArea * 0.65)));
+        for (let k = 0; k < maxPeaks; k++) {
+          let bestX = -1;
+          let bestY = -1;
+          let bestFill = 0;
+          for (let py = 0; py < bh; py += stepGrid) {
+            for (let px = 0; px < bw; px += stepGrid) {
+              if (!cluster[py * bw + px]) continue;
+              let hits = 0;
+              let total = 0;
+              for (let dy = -rCheck; dy <= rCheck; dy += sampleStep) {
+                for (let dx = -rCheck; dx <= rCheck; dx += sampleStep) {
+                  if (dx * dx + dy * dy > rCheck * rCheck) continue;
+                  total++;
+                  const qx = px + dx;
+                  const qy = py + dy;
+                  if (qx >= 0 && qy >= 0 && qx < bw && qy < bh && cluster[qy * bw + qx]) hits++;
+                }
+              }
+              const fill = total > 0 ? hits / total : 0;
+              if (fill > bestFill) {
+                bestFill = fill;
+                bestX = px;
+                bestY = py;
+              }
+            }
+          }
+          if (bestFill < 0.6 || bestX < 0) break;
+          pushCandidate(bestX + bx0 + x0, bestY + by0 + y0, expR, expArea * bestFill, expArea);
+          const clearR = Math.ceil(expR * 1.3);
+          for (let dy = -clearR; dy <= clearR; dy++) {
+            for (let dx = -clearR; dx <= clearR; dx++) {
+              if (dx * dx + dy * dy > clearR * clearR) continue;
+              const qx = bestX + dx;
+              const qy = bestY + dy;
+              if (qx >= 0 && qy >= 0 && qx < bw && qy < bh) cluster[qy * bw + qx] = 0;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // 5. No two balls can sit closer than a ball width (allow slack for touching balls)
+  found.sort((a, b) => b.cand.score - a.cand.score);
+  const kept: Found[] = [];
+  const minSepM = R * 1.6;
+  for (const f of found) {
+    if (
+      kept.every(
+        (k) => Math.hypot((f.u - k.u) * bedW, (f.v - k.v) * bedH) >= minSepM
+      )
+    ) {
+      kept.push(f);
+    }
+  }
+
+  const uvOf = new Map<RawCandidate, { u: number; v: number }>();
+  for (const f of kept) uvOf.set(f.cand, { u: f.u, v: f.v });
+  return classifyBallCandidates(
+    kept.map((f) => f.cand),
+    Boolean(spec.isSnooker),
+    (c) => uvOf.get(c) ?? { u: 0.5, v: 0.5 }
+  );
+}
+
+/**
+ * Turn one camera frame + the table's 4 image corners into a virtual table:
+ * every ball's position and identity, a flattened photo for the real -> virtual crossfade,
+ * and the cloth colour.
  */
 export function snapshotTableFromCameraPixels(
   srcPixels: Uint8ClampedArray,
   srcW: number,
   srcH: number,
   corners: QuadCorners,
-  tableSizeId: TableSizeId
+  tableSizeId: TableSizeId,
+  cornerKind: TableCornerKind = 'bed'
 ): {
   balls: PlacedBall[];
   warpedPhotoUrl: string;
   detectedClothColor: ClothColorId;
 } | null {
+  // Flatten the plane the ball CENTRES live in (one ball radius above the slate), solved in
+  // true 3D from the corners, so virtual balls sit dead-on over the real ones in the crossfade.
+  const pose = solveTablePoseFromCorners(corners, srcW, srcH, tableSizeId, undefined, cornerKind);
+  const ballPlaneQuad = pose ? tableQuadAtHeight(pose, pose.ballRadiusM) : null;
+  if (!ballPlaneQuad && cornerKind !== 'bed') return null;
+
   const warped = warpPixelsPerspective(
     srcPixels,
     srcW,
     srcH,
-    corners,
+    ballPlaneQuad ?? corners,
     WARP_WIDTH,
     WARP_HEIGHT
   );
   if (!warped) return null;
 
-  const detected = detectBallsFromWarpedPixels(
-    warped,
-    WARP_WIDTH,
-    WARP_HEIGHT,
-    tableSizeId,
-    0.52
-  );
+  const detected =
+    pose && ballPlaneQuad
+      ? detectBallsInCameraFrame(srcPixels, srcW, srcH, pose, 0.52)
+      : detectBallsFromWarpedPixels(warped, WARP_WIDTH, WARP_HEIGHT, tableSizeId, 0.52);
   const detectedClothColor = detectClothColorPreset(warped, WARP_WIDTH, WARP_HEIGHT);
 
   const balls: PlacedBall[] = detected.map((d, idx) => ({

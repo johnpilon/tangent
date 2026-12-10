@@ -10,8 +10,21 @@ import {
   Eraser,
   Magnet,
   Trash2,
+  FlipVertical2,
 } from 'lucide-react';
 import type { StrokeStyle, ToolMode } from '@/types/tangent';
+
+export type CurveBendPreset = 'gentle' | 'swerve' | 'masse';
+
+export const CURVE_BEND_PRESETS: ReadonlyArray<{
+  id: CurveBendPreset;
+  label: string;
+  factor: number;
+}> = [
+  { id: 'gentle', label: 'Gentle', factor: 0.24 },
+  { id: 'swerve', label: 'Swerve', factor: 0.54 },
+  { id: 'masse', label: 'Heavy Massé', factor: 1.05 },
+];
 
 const COLORS = [
   { hex: '#fbbf24', label: 'Gold (Object)' },
@@ -73,13 +86,17 @@ interface DrawToolbarProps {
   drawColor: string;
   drawStrokeStyle: StrokeStyle;
   drawArrowEnd: boolean;
+  curveBendPreset: CurveBendPreset;
   snapEnabled: boolean;
   annotationCount: number;
   selectedAnnotationId: string | null;
+  selectedIsCurve: boolean;
   onSelectTool: (mode: ToolMode, defaultColor?: string, defaultStyle?: StrokeStyle) => void;
   onChangeColor: (color: string) => void;
   onChangeStrokeStyle: (style: StrokeStyle) => void;
   onToggleArrowEnd: () => void;
+  onChangeCurveBendPreset: (preset: CurveBendPreset) => void;
+  onFlipSelectedCurve: () => void;
   onToggleSnap: () => void;
   onDeleteSelected: () => void;
   onClearAnnotations: () => void;
@@ -90,13 +107,17 @@ export default function DrawToolbar({
   drawColor,
   drawStrokeStyle,
   drawArrowEnd,
+  curveBendPreset,
   snapEnabled,
   annotationCount,
   selectedAnnotationId,
+  selectedIsCurve,
   onSelectTool,
   onChangeColor,
   onChangeStrokeStyle,
   onToggleArrowEnd,
+  onChangeCurveBendPreset,
+  onFlipSelectedCurve,
   onToggleSnap,
   onDeleteSelected,
   onClearAnnotations,
@@ -108,24 +129,46 @@ export default function DrawToolbar({
     toolMode === 'freehand' ||
     toolMode === 'text';
 
+  const showContextualBar =
+    showStyleBar ||
+    Boolean(selectedAnnotationId) ||
+    annotationCount > 0 ||
+    toolMode === 'eraser';
+
   return (
     <div className="flex-shrink-0 z-30 px-2 sm:px-4 pt-1 flex flex-col items-center gap-1.5">
-      {/* Contextual Drawing Style Sub-Bar */}
-      {(showStyleBar || selectedAnnotationId) && (
-        <div className="max-w-full flex items-center gap-2 px-2.5 py-1 rounded-xl bg-zinc-900/90 border border-white/10 backdrop-blur-md shadow-lg overflow-x-auto no-scrollbar">
+      {/* Contextual Drawing Style / Curve Massé / Eraser / Always-Accessible Clear All Bar */}
+      {showContextualBar && (
+        <div className="max-w-full flex items-center gap-2 px-2.5 py-1 rounded-xl bg-zinc-900/92 border border-white/10 backdrop-blur-md shadow-lg overflow-x-auto no-scrollbar">
           {selectedAnnotationId && toolMode === 'move' ? (
-            <button
-              type="button"
-              onClick={onDeleteSelected}
-              className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 text-xs font-medium transition-colors"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-              Delete Selected Markup
-            </button>
-          ) : (
+            <>
+              {selectedIsCurve && (
+                <button
+                  type="button"
+                  onClick={onFlipSelectedCurve}
+                  className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 text-xs font-medium transition-colors whitespace-nowrap"
+                >
+                  <FlipVertical2 className="w-3.5 h-3.5" />
+                  Flip Arc
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={onDeleteSelected}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 text-xs font-medium transition-colors whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete Markup
+              </button>
+            </>
+          ) : toolMode === 'eraser' ? (
+            <span className="text-[11px] font-medium text-rose-200/90 whitespace-nowrap px-1">
+              Swipe or tap markups to erase · Tap ball to rack
+            </span>
+          ) : showStyleBar ? (
             <>
               {/* Color swatches */}
-              <div className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5 flex-shrink-0">
                 {COLORS.map((c) => (
                   <button
                     key={c.hex}
@@ -143,11 +186,49 @@ export default function DrawToolbar({
                 ))}
               </div>
 
+              {/* Curve Bend Intensity Presets (Gentle · Swerve · Heavy Massé) + Flip Arc */}
+              {toolMode === 'curve' && (
+                <>
+                  <div className="w-px h-4 bg-white/10 flex-shrink-0" />
+                  <div className="flex items-center gap-0.5 bg-zinc-950/75 p-0.5 rounded-lg border border-sky-400/20 flex-shrink-0">
+                    {CURVE_BEND_PRESETS.map((preset) => (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`curve-preset-${preset.id}`}
+                        onClick={() => onChangeCurveBendPreset(preset.id)}
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-semibold whitespace-nowrap transition-colors ${
+                          curveBendPreset === preset.id
+                            ? preset.id === 'masse'
+                              ? 'bg-amber-400 text-zinc-950'
+                              : 'bg-sky-400 text-zinc-950'
+                            : 'text-zinc-400 hover:text-zinc-200'
+                        }`}
+                      >
+                        {preset.label}
+                      </button>
+                    ))}
+                  </div>
+                  {selectedIsCurve && (
+                    <button
+                      type="button"
+                      data-testid="curve-flip-arc"
+                      onClick={onFlipSelectedCurve}
+                      title="Flip selected curve direction"
+                      className="flex-shrink-0 flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-semibold bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-sky-200 whitespace-nowrap transition-colors"
+                    >
+                      <FlipVertical2 className="w-3 h-3" />
+                      Flip Arc
+                    </button>
+                  )}
+                </>
+              )}
+
               {toolMode !== 'text' && (
                 <>
-                  <div className="w-px h-4 bg-white/10" />
+                  <div className="w-px h-4 bg-white/10 flex-shrink-0" />
                   {/* Stroke style */}
-                  <div className="flex items-center gap-0.5 bg-zinc-950/70 p-0.5 rounded-lg border border-white/5">
+                  <div className="flex items-center gap-0.5 bg-zinc-950/70 p-0.5 rounded-lg border border-white/5 flex-shrink-0">
                     {(['solid', 'dashed', 'dotted'] as StrokeStyle[]).map((style) => (
                       <button
                         key={style}
@@ -168,11 +249,11 @@ export default function DrawToolbar({
 
               {(toolMode === 'object-line' || toolMode === 'cue-path' || toolMode === 'curve') && (
                 <>
-                  <div className="w-px h-4 bg-white/10" />
+                  <div className="w-px h-4 bg-white/10 flex-shrink-0" />
                   <button
                     type="button"
                     onClick={onToggleArrowEnd}
-                    className={`px-2 py-0.5 rounded-lg text-[11px] font-medium border transition-colors ${
+                    className={`flex-shrink-0 px-2 py-0.5 rounded-lg text-[11px] font-medium border whitespace-nowrap transition-colors ${
                       drawArrowEnd
                         ? 'bg-emerald-500/20 border-emerald-400/40 text-emerald-200'
                         : 'bg-zinc-950/60 border-white/10 text-zinc-400'
@@ -183,12 +264,12 @@ export default function DrawToolbar({
                 </>
               )}
 
-              <div className="w-px h-4 bg-white/10" />
+              <div className="w-px h-4 bg-white/10 flex-shrink-0" />
               <button
                 type="button"
                 onClick={onToggleSnap}
                 title="Snap lines to balls and pockets"
-                className={`flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium border transition-colors ${
+                className={`flex-shrink-0 flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium border whitespace-nowrap transition-colors ${
                   snapEnabled
                     ? 'bg-sky-500/20 border-sky-400/40 text-sky-200'
                     : 'bg-zinc-950/60 border-white/10 text-zinc-400'
@@ -197,17 +278,25 @@ export default function DrawToolbar({
                 <Magnet className="w-3 h-3" />
                 Snap
               </button>
+            </>
+          ) : null}
 
-              {annotationCount > 0 && (
-                <button
-                  type="button"
-                  onClick={onClearAnnotations}
-                  title="Clear all drawn markups on this frame"
-                  className="px-2 py-0.5 rounded-lg text-[11px] font-medium text-rose-300 hover:bg-rose-500/20 transition-colors"
-                >
-                  Clear Lines
-                </button>
+          {/* Always-Accessible Clear All Markup Button whenever ANY markup exists */}
+          {annotationCount > 0 && (
+            <>
+              {(showStyleBar || toolMode === 'eraser' || (selectedAnnotationId && toolMode === 'move')) && (
+                <div className="w-px h-4 bg-white/10 flex-shrink-0" />
               )}
+              <button
+                type="button"
+                data-testid="draw-clear-all"
+                onClick={onClearAnnotations}
+                title="Clear all drawn markups on this frame"
+                className="flex-shrink-0 flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[11px] font-semibold bg-rose-500/18 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 whitespace-nowrap transition-colors"
+              >
+                <Trash2 className="w-3 h-3" />
+                Clear All ({annotationCount})
+              </button>
             </>
           )}
         </div>

@@ -211,7 +211,7 @@ export function hitTestAnnotation(
   px: TablePoint,
   annotations: readonly Annotation[],
   tableSizeId: TableSizeId,
-  tolerancePx: number = 22
+  tolerancePx: number = 34
 ): Annotation | null {
   for (let i = annotations.length - 1; i >= 0; i--) {
     const ann = annotations[i];
@@ -229,9 +229,11 @@ export function hitTestAnnotation(
         const s = feltToTablePx(ann.start);
         const c = feltToTablePx(ann.control);
         const e = feltToTablePx(ann.end);
+        // Also hit-test near the bend handle itself for effortless erasing/selection
+        if (Math.hypot(px.x - c.x, px.y - c.y) <= tolerancePx * 1.1) return ann;
         let prev = s;
-        for (let step = 1; step <= 16; step++) {
-          const t = step / 16;
+        for (let step = 1; step <= 24; step++) {
+          const t = step / 24;
           const mt = 1 - t;
           const curr = {
             x: mt * mt * s.x + 2 * mt * t * c.x + t * t * e.x,
@@ -303,3 +305,41 @@ export const SPEED_LABELS: Record<1 | 2 | 3 | 4 | 5, string> = {
   4: 'Firm',
   5: 'Power',
 };
+
+const SPEED_COLOR_STOPS: ReadonlyArray<[number, number, number]> = [
+  [56, 189, 248],  // 1: Cyan (Touch)
+  [52, 211, 153],  // 2: Emerald (Soft)
+  [251, 191, 36],  // 3: Gold (Medium)
+  [249, 115, 22],  // 4: Orange (Firm)
+  [244, 63, 94],   // 5: Crimson (Power)
+];
+
+/** Smooth color representation across continuous shot speed [1.0 .. 5.0] */
+export function getSpeedColor(speedFine: number): string {
+  const s = Math.max(1, Math.min(5, speedFine)) - 1;
+  const lo = Math.floor(s);
+  const hi = Math.min(4, Math.ceil(s));
+  const f = s - lo;
+  const c0 = SPEED_COLOR_STOPS[lo];
+  const c1 = SPEED_COLOR_STOPS[hi];
+  const r = Math.round(c0[0] + (c1[0] - c0[0]) * f);
+  const g = Math.round(c0[1] + (c1[1] - c0[1]) * f);
+  const b = Math.round(c0[2] + (c1[2] - c0[2]) * f);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
+export function describeSpeedFine(speedFine: number): string {
+  const clamped = Math.max(1, Math.min(5, speedFine));
+  const rounded = Math.round(clamped) as 1 | 2 | 3 | 4 | 5;
+  const diff = clamped - rounded;
+  const base = SPEED_LABELS[rounded];
+  if (Math.abs(diff) < 0.12) return base;
+  return diff > 0 ? `${base}+` : `${base}-`;
+}
+
+export function describeCueElevation(deg: number = 5): string {
+  if (deg <= 10) return `${Math.round(deg)}° Level`;
+  if (deg <= 28) return `${Math.round(deg)}° Light Swerve`;
+  if (deg <= 52) return `${Math.round(deg)}° Semi-Massé`;
+  return `${Math.round(deg)}° Heavy Massé`;
+}

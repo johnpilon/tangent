@@ -34,6 +34,16 @@ export const SPEED_TO_MPS: Record<CueSpeed, number> = {
   5: 4.85, // Power / Break
 };
 
+/** Smoothly interpolate physical stroke speed (m/s) across continuous speedFine in [1.0, 5.0] */
+export function speedFineToMps(speedFine: number): number {
+  const clamped = Math.max(1, Math.min(5, speedFine));
+  const lo = Math.floor(clamped) as CueSpeed;
+  const hi = Math.min(5, Math.ceil(clamped)) as CueSpeed;
+  if (lo === hi) return SPEED_TO_MPS[lo];
+  const frac = clamped - lo;
+  return SPEED_TO_MPS[lo] + (SPEED_TO_MPS[hi] - SPEED_TO_MPS[lo]) * frac;
+}
+
 interface PhysBall {
   id: string;
   ballType: PlacedBall['ballType'];
@@ -298,23 +308,40 @@ export function simulateShot({
   }
 
   const baseAngle = Math.atan2(aimDy, aimDx);
-  const v0 = speedMpsOverride ?? SPEED_TO_MPS[cueTip.speed];
-  // Subtle cue-ball squirt (deflection opposite horizontal tip offset, ~1.4 deg at max English)
-  const squirtRad = -cueTip.tipX * 0.018 * Math.min(1.2, v0 / 3.0);
+  const vStroke =
+    speedMpsOverride ?? speedFineToMps(cueTip.speedFine ?? cueTip.speed);
+  const elevDeg = Math.max(0, Math.min(80, cueTip.elevationDeg ?? 5));
+  const elevRad = (elevDeg * Math.PI) / 180;
+  const cosElev = Math.cos(elevRad);
+  const sinElev = Math.sin(elevRad);
+
+  // Horizontal launch speed diminishes at steep cue elevation (energy driven downward into slate)
+  const v0 = vStroke * Math.max(0.2, cosElev);
+  // Subtle cue-ball squirt (deflection opposite horizontal tip offset, scales with cosElev)
+  const squirtRad = -cueTip.tipX * 0.018 * cosElev * Math.min(1.2, vStroke / 3.0);
   const launchAngle = baseAngle + squirtRad;
   const dirX = Math.cos(launchAngle);
   const dirY = Math.sin(launchAngle);
+  // Perpendicular vector pointing to the RIGHT of aim line in screen Y-down coordinates
+  const rightX = -dirY;
+  const rightY = dirX;
 
   cue.vx = dirX * v0;
   cue.vy = dirY * v0;
 
-  // Vertical tip offset (tipY in [-0.72, +0.72]) -> exact solid-sphere roll velocity (5/2 * tipY * v0)
-  const uSpinMag = 2.5 * cueTip.tipY * v0;
-  cue.ux = dirX * uSpinMag;
-  cue.uy = dirY * uSpinMag;
+  // Longitudinal follow/draw spin + LATERAL MASSÉ SWERVE SPIN induced by cue elevation!
+  // Elevating the cue tilts horizontal English onto the table's lateral roll axis,
+  // making the cue ball genuinely curve/whip around obstructing balls via cloth sliding friction!
+  const uLong = 2.5 * cueTip.tipY * vStroke * cosElev;
+  // Same rigid-sphere factor (5/2) as follow/draw: a side offset struck DOWNWARD spins the ball
+  // about its direction of travel. At a normal ~5 degree cue this is the slight swerve real
+  // players see on soft english shots; jacked up to 45-70 degrees it becomes a true masse.
+  const uLatMasse = 2.5 * cueTip.tipX * vStroke * sinElev;
+  cue.ux = dirX * uLong + rightX * uLatMasse;
+  cue.uy = dirY * uLong + rightY * uLatMasse;
 
-  // Horizontal tip offset (tipX in [-0.72, +0.72]) -> sidespin angular velocity (rad/s)
-  cue.wz = (2.5 * cueTip.tipX * v0) / R;
+  // Vertical-axis sidespin (English off cushions) scales with cos(elevation)
+  cue.wz = (2.5 * cueTip.tipX * vStroke * cosElev) / R;
 
   // Trails & keyframe storage
   const trailMap = new Map<string, FeltPoint[]>();

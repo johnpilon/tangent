@@ -12,8 +12,9 @@ import type {
   CueTipState,
   ShotSimulationResult,
 } from '@/types/tangent';
-import { describeCueTip, SPEED_LABELS } from '@/lib/geometry';
+import { describeCueElevation, describeCueTip, getSpeedColor } from '@/lib/geometry';
 import Ball from './Ball';
+import SpeedSlider from './SpeedSlider';
 
 interface ShotLabBarProps {
   cueTip: CueTipState;
@@ -24,7 +25,7 @@ interface ShotLabBarProps {
   currentTime: number;
   isPlaying: boolean;
   playbackRate: 0.25 | 0.5 | 1;
-  onChangeSpeed: (speed: CueSpeed) => void;
+  onChangeSpeed: (speed: CueSpeed, speedFine: number) => void;
   onOpenSpinPad: () => void;
   onShoot: () => void;
   onTogglePlay: () => void;
@@ -160,62 +161,71 @@ export default function ShotLabBar({
   }
 
   // AIMING & SHOT SETUP STATE
+  const speedFine = cueTip.speedFine ?? cueTip.speed;
+  const speedColor = getSpeedColor(speedFine);
+  const elevDeg = Math.round(cueTip.elevationDeg ?? 5);
+  const isElevated = elevDeg > 12;
+  const darkTextOnPower = speedFine < 4.55;
+
   return (
     <div
       data-testid="shot-aim-bar"
       className="flex-shrink-0 z-30 px-2 sm:px-4 pb-[max(0.55rem,env(safe-area-inset-bottom))] pt-1"
     >
-      <div className="mx-auto max-w-3xl rounded-2xl bg-zinc-900/95 border border-emerald-500/35 backdrop-blur-md shadow-2xl px-2.5 sm:px-3 py-2 flex items-center justify-between gap-2">
-        {/* Mini Cue-Ball Contact Trigger */}
+      <div className="mx-auto max-w-3xl rounded-2xl bg-zinc-900/95 border border-white/15 backdrop-blur-md shadow-2xl px-2 sm:px-3 py-2 flex items-center justify-between gap-2">
+        {/* Mini Cue-Ball Contact & Elevation Trigger */}
         <button
           type="button"
+          data-testid="shot-spin-trigger"
           onClick={onOpenSpinPad}
-          title="Adjust English / Follow / Draw contact point"
-          className="flex items-center gap-2 px-2 py-1 rounded-xl bg-zinc-950/80 hover:bg-zinc-800 border border-white/10 transition-colors flex-shrink-0"
+          title="Adjust English, Follow/Draw & Cue Elevation"
+          className={`flex items-center gap-1.5 sm:gap-2 px-2 py-1.5 rounded-xl border transition-colors flex-shrink-0 ${
+            isElevated
+              ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/45'
+              : 'bg-zinc-950/80 hover:bg-zinc-800 border-white/10'
+          }`}
         >
-          <svg width="30" height="30" viewBox="-16 -16 32 32">
+          <svg width="28" height="28" viewBox="-16 -16 32 32" className="flex-shrink-0">
             <circle cx="0" cy="0" r="14" fill="#faf7ef" stroke="rgba(255,255,255,0.35)" strokeWidth="1.2" />
             <line x1="-10" y1="0" x2="10" y2="0" stroke="rgba(0,0,0,0.18)" strokeWidth="0.8" />
             <line x1="0" y1="-10" x2="0" y2="10" stroke="rgba(0,0,0,0.18)" strokeWidth="0.8" />
             <circle cx={cueTip.tipX * 13} cy={-cueTip.tipY * 13} r="3.4" fill="#dc2626" />
           </svg>
           <div className="text-left leading-tight">
-            <div className="text-[11px] font-semibold text-white whitespace-nowrap">
+            <div className="text-[10.5px] sm:text-[11px] font-semibold text-white whitespace-nowrap max-w-[78px] sm:max-w-[115px] truncate">
               {describeCueTip(cueTip.tipX, cueTip.tipY)}
             </div>
-            <div className="text-[10px] text-emerald-300">Tap for Spin</div>
+            <div
+              className={`text-[9.5px] sm:text-[10px] font-semibold whitespace-nowrap ${
+                isElevated ? 'text-amber-300' : 'text-emerald-300'
+              }`}
+            >
+              {isElevated ? `${elevDeg}° ${describeCueElevation(elevDeg)}` : `${elevDeg}° · Spin`}
+            </div>
           </div>
         </button>
 
-        {/* Speed 1-5 Selector */}
-        <div className="flex items-center gap-1 flex-1 justify-center max-w-[230px]">
-          <span className="hidden sm:inline text-[11px] text-zinc-400 mr-1 whitespace-nowrap">
-            {SPEED_LABELS[cueTip.speed]}
-          </span>
-          {([1, 2, 3, 4, 5] as CueSpeed[]).map((spd) => (
-            <button
-              key={spd}
-              type="button"
-              onClick={() => onChangeSpeed(spd)}
-              title={`Speed ${spd}: ${SPEED_LABELS[spd]}`}
-              className={`w-8 h-8 sm:w-8 sm:h-8 rounded-lg text-xs font-bold transition-colors ${
-                cueTip.speed === spd
-                  ? 'bg-emerald-500 text-zinc-950 shadow-sm'
-                  : 'bg-zinc-800 hover:bg-zinc-700 text-zinc-300 border border-white/10'
-              }`}
-            >
-              {spd}
-            </button>
-          ))}
+        {/* Continuous Color-Coded Fine Speed Slider + 1-5 Detents */}
+        <div className="flex-1 min-w-[120px] max-w-[260px]">
+          <SpeedSlider
+            compact
+            speedFine={speedFine}
+            onChange={onChangeSpeed}
+          />
         </div>
 
-        {/* Big Thumb-Friendly SHOOT Button */}
+        {/* Big Thumb-Friendly Power-Tinted SHOOT Button */}
         <button
           type="button"
           data-testid="shoot-action-button"
           onClick={onShoot}
           disabled={!hasCueBall}
-          className="h-10 px-4 sm:px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-40 text-zinc-950 text-xs sm:text-sm font-extrabold flex items-center gap-1.5 shadow-lg shadow-emerald-950/50 flex-shrink-0 transition-all active:scale-95"
+          style={{
+            backgroundColor: speedColor,
+            color: darkTextOnPower ? '#090b0f' : '#ffffff',
+            boxShadow: `0 6px 20px ${speedColor}44`,
+          }}
+          className="h-11 px-3.5 sm:px-5 rounded-xl hover:brightness-110 disabled:opacity-40 text-xs sm:text-sm font-extrabold flex items-center gap-1.5 flex-shrink-0 transition-all active:scale-95"
         >
           <Zap className="w-4 h-4 fill-current" />
           <span>SHOOT</span>

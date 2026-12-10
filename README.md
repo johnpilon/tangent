@@ -15,13 +15,16 @@ A mobile-first, zero-backend pool & billiards shot diagrammer, 3D-spin physics S
 - **Live 3D AR Ball Spotter (`AR Spot`):**
   - Projects any saved shot or drill onto a real physical pool table using **3D camera pose estimation (`solvePnP`)** with **$Z = +R$ ball-height parallax correction**.
   - **Real-Time Green-Ring Verification:** detects physical balls as you place them, displays live amber directional nudges (`← 0.9"`), ignores cast felt shadows & hand occlusion, and locks each ring **glowing green** with a subtle chime & haptic pulse once spotted within tolerance (`±½ ball` League, `±¼ ball` Drill, or `±8 mm` Pro).
-  - **Android Chrome Walk-Up 6-DoF (`WebXR`):** tap 2 corner pockets along one rail (Short Rail or Long Rail) and walk freely around all 4 sides of the table.
+  - **Map & Shoot:** point the camera at a table, tap **Map Table**, and the real layout becomes a virtual one ready to aim and shoot in the Shot Lab. The frame freezes so the result can be checked: tap a ball to rename or remove it, tap bare cloth to add one, drag a corner and it snaps to the pocket.
+  - **Camera-vision table lock (default on every phone):** finds the cloth by colour, fits the four cushion lines, solves a true 3D pose that accounts for the raised cushions, and finds balls directly in the camera image. Built-in zoom, exposure and torch controls (hardware where the browser exposes them, digital otherwise).
+  - **Android Chrome Walk-Up 6-DoF (`WebXR`, beta):** optional world-tracked mode for Spot / Drill. It cannot read camera pixels on every phone, so snapshots always use the camera-vision lock.
   - **Interactive 3D AR Simulator:** test the live pixel CV engine & orbit the 3D table from any desktop or phone away from a table.
 - **On-Device Camera Photo Scanner (`Scan`):**
   - Automatic 4-corner rail line-intersection detection (handles skewed angles & pocket cutouts) + 2.5× magnifying corner loupe fallback.
   - Cloth-agnostic ball detection, automatic virtual cushion/felt color matching, cinematic **Real ↔ Virtual** crossfade, and **Before/After Drill Grading** in physical inches & ball-widths.
 - **Real 3D-Spin Physics Shot Lab (`Shoot`):**
   - Pure-TypeScript 480 Hz physics solver modeling sliding→rolling friction, topspin follow curves, stun, draw, 4-rail sidespin (English), squirt, collision-induced throw, and pocket drops.
+  - **Cue elevation** (level → jacked-up massé) and a continuous, colour-coded **speed slider** that snaps to the 5 classic speeds.
   - Live trajectory preview, 60fps forward/reverse replay scrubber (`0.25×` / `0.5×` / `1×`), and synthesized **Web Audio phenolic click, cushion thud, and pocket-drop sound effects**.
 - **Full Diagramming Studio & Curated Coaching Drills:**
   - Shot arrows, multi-rail cue paths, curved Bézier paths, ghost ball + 90° tangent line & cut-angle badge, target/danger zones, freehand chalk, text callouts, multi-frame play-by-play scenes, shareable URL links, and high-res PNG export.
@@ -41,5 +44,5 @@ Open [http://localhost:5173](http://localhost:5173) — or install the live HTTP
 ## Scripts
 - `npm run dev` — Start local dev server (LAN-accessible via `--host`)
 - `npm run check` — Strict TypeScript check (`tsc --noEmit`)
-- `npm run test` — Run 22 unit tests (3D-spin physics, homography, 3D pose & parallax, AR ball verification, drills)
+- `npm run test` — Run the unit tests (3D-spin physics incl. cue elevation & massé, homography, 3D pose & parallax, table/ball detection on ray-traced scenes, AR ball verification, drills)
 - `npm run build` — Production build to `dist/`

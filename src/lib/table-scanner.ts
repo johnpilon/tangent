@@ -20,6 +20,13 @@ export interface AutoCornerResult {
   corners: QuadCorners;
   confidence: number; // 0..1
   autoDetected: boolean;
+  /** The cloth outline runs off the edge of the photo, so the whole table is not in frame */
+  clipped?: boolean;
+  /** Cloth colour the winning outline was segmented with */
+  clothRgb?: [number, number, number];
+  fillRatio?: number;
+  /** Outline area as a fraction of the photo */
+  areaFrac?: number;
 }
 export type Matrix3x3 = [
   number, number, number,
@@ -459,10 +466,11 @@ function orderQuadClockwise(pts: QuadCorners): QuadCorners {
  * 4. Robust straight-line fitting along the 4 cushion edges (skipping corner & side pocket cutouts)
  *    and intersecting the 4 lines to recover the exact inner corner pocket intersections!
  */
-export function detectTableCornersAuto(
+function detectCornersForCloth(
   pixels: Uint8ClampedArray,
   w: number,
-  h: number
+  h: number,
+  forcedClothRgb?: [number, number, number]
 ): AutoCornerResult {
   const fallback: QuadCorners = [
     { x: w * 0.16, y: h * 0.2 },
@@ -530,6 +538,7 @@ export function detectTableCornersAuto(
       clothRgb = patchColors[i];
     }
   }
+  if (forcedClothRgb) clothRgb = forcedClothRgb;
   const [clothH, clothS, clothV] = rgbToHsv(clothRgb[0], clothRgb[1], clothRgb[2]);
 
   // 2. Build binary cloth mask
@@ -710,11 +719,147 @@ export function detectTableCornersAuto(
   const inlierCoverage = Math.min(1, totalEdgeInliers / Math.max(40, boundary.length * 0.45));
   const confidence = Number((0.45 * fillRatio + 0.55 * inlierCoverage).toFixed(2));
 
+  // A table that runs off the photo leaves its cloth outline glued to the frame border:
+  // the fitted "corners" are then the frame edge, not the pockets.
+  let borderPts = 0;
+  for (let i = 0; i < boundary.length; i++) {
+    const p = boundary[i];
+    if (p.x <= 1 || p.y <= 1 || p.x >= gw - 2 || p.y >= gh - 2) borderPts++;
+  }
+  // Cloth pixels sitting on the outermost ring of the frame: the region continues past the photo.
+  let frameTouch = 0;
+  for (let x = 0; x < gw; x++) {
+    if (compId[x] === bestComp) frameTouch++;
+    if (compId[(gh - 1) * gw + x] === bestComp) frameTouch++;
+  }
+  for (let y = 1; y < gh - 1; y++) {
+    if (compId[y * gw] === bestComp) frameTouch++;
+    if (compId[y * gw + gw - 1] === bestComp) frameTouch++;
+  }
+  let cornersOnBorder = 0;
+  for (const c of ordered) {
+    if (c.x <= w * 0.015 || c.y <= h * 0.015 || c.x >= w * 0.985 || c.y >= h * 0.985) {
+      cornersOnBorder++;
+    }
+  }
+  const clipped =
+    borderPts > boundary.length * 0.1 ||
+    frameTouch > boundary.length * 0.1 ||
+    cornersOnBorder >= 2;
+
   return {
     corners: ordered,
     confidence,
-    autoDetected: confidence >= 0.55,
+    autoDetected: confidence >= 0.55 && !clipped,
+    clipped,
+    clothRgb,
+    fillRatio,
+    areaFrac: approxArea / (gw * gh),
   };
+}
+
+/** How plausible a colour is as billiard cloth (vs. wood rails, floors, walls). */
+function clothHuePrior(rgb: [number, number, number]): number {
+  const [hDeg, sat] = rgbToHsv(rgb[0], rgb[1], rgb[2]);
+  if (sat < 0.16) return 0.62; // grey / washed out: possible (shark grey) but usually floor or wall
+  if (hDeg >= 65 && hDeg <= 265) return 1; // greens, teals, blues
+  if (hDeg > 265 && hDeg < 345) return 0.85; // purple / wine
+  if (hDeg >= 345 || hDeg < 12) return 0.8; // red / burgundy
+  return 0.5; // orange / tan / brown: almost always the wood, occasionally camel cloth
+}
+
+/**
+ * Automatic high-precision 4-corner detector for skewed/rotated pool table photos.
+ *
+ * The cloth colour is NOT assumed to sit in the middle of the photo: on a real table shot from
+ * a standing position the centre of the frame is often the wooden side panel. Instead the
+ * dominant saturated hues of the whole photo (plus the centre medoid) each get a full
+ * mask -> largest region -> hull quad -> cushion line fit, and the candidate that forms the
+ * cleanest solid quadrilateral in a cloth-like colour wins.
+ *
+ * The returned corners are where the CLOTH ends (outer edge of the cushion cloth), because
+ * cushions wear the same cloth as the bed. Use `solveTablePoseFromCorners(..., 'cloth-edge')`
+ * to convert that into playing-surface coordinates.
+ */
+export function detectTableCornersAuto(
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number,
+  hintClothRgb?: [number, number, number] | null
+): AutoCornerResult {
+  const candidates: Array<[number, number, number] | undefined> = [undefined];
+  if (hintClothRgb) candidates.push(hintClothRgb);
+
+  // Dominant saturated hues across the whole frame
+  const step = Math.max(1, Math.floor(Math.max(w, h) / 200));
+  const BINS = 36;
+  const hist = new Float32Array(BINS);
+  const sums: Array<[number, number, number, number]> = [];
+  for (let i = 0; i < BINS; i++) sums.push([0, 0, 0, 0]);
+  for (let y = 0; y < h; y += step) {
+    for (let x = 0; x < w; x += step) {
+      const i = (y * w + x) * 4;
+      const r = pixels[i];
+      const g = pixels[i + 1];
+      const b = pixels[i + 2];
+      const [hd, sat, val] = rgbToHsv(r, g, b);
+      if (sat < 0.24 || val < 0.14) continue;
+      const bin = Math.min(BINS - 1, Math.floor(hd / (360 / BINS)));
+      hist[bin] += 1;
+      const acc = sums[bin];
+      acc[0] += r;
+      acc[1] += g;
+      acc[2] += b;
+      acc[3] += 1;
+    }
+  }
+  const used = new Uint8Array(BINS);
+  for (let k = 0; k < 3; k++) {
+    let best = -1;
+    let bestCount = 0;
+    for (let i = 0; i < BINS; i++) {
+      if (used[i]) continue;
+      if (hist[i] > bestCount) {
+        bestCount = hist[i];
+        best = i;
+      }
+    }
+    if (best < 0 || bestCount < 40) break;
+    let r = 0;
+    let g = 0;
+    let b = 0;
+    let n = 0;
+    for (let d = -1; d <= 1; d++) {
+      const acc = sums[(best + d + BINS) % BINS];
+      r += acc[0];
+      g += acc[1];
+      b += acc[2];
+      n += acc[3];
+    }
+    for (let d = -2; d <= 2; d++) used[(best + d + BINS) % BINS] = 1;
+    if (n > 0) candidates.push([r / n, g / n, b / n]);
+  }
+
+  let bestResult: AutoCornerResult | null = null;
+  let bestScore = -1;
+  for (const cand of candidates) {
+    const res = detectCornersForCloth(pixels, w, h, cand);
+    if (!res.clothRgb) {
+      if (!bestResult) bestResult = res;
+      continue;
+    }
+    const sizeTerm = Math.min(1, (res.areaFrac ?? 0) / 0.14);
+    const score =
+      res.confidence *
+      clothHuePrior(res.clothRgb) *
+      (0.55 + 0.45 * sizeTerm) *
+      (res.clipped ? 0.8 : 1);
+    if (score > bestScore) {
+      bestScore = score;
+      bestResult = res;
+    }
+  }
+  return bestResult ?? detectCornersForCloth(pixels, w, h);
 }
 
 export function estimateTableCorners(
@@ -814,7 +959,7 @@ const SNOOKER_COLOR_PROTOS: ReadonlyArray<{ type: BallType; h: number; s: number
   { type: 'pink', h: 334, s: 0.54, v: 0.92 },
 ];
 
-interface RawCandidate {
+export interface RawCandidate {
   cx: number;
   cy: number;
   area: number;
@@ -826,6 +971,268 @@ interface RawCandidate {
   colorS: number;
   colorV: number;
   colorCount: number;
+  /** Fraction of the disc that is a saturated colour (not white, not black) */
+  colorRatio: number;
+}
+
+/** Cloth colour sample used by the ball/cloth pixel test */
+export interface ClothSample {
+  r: number;
+  g: number;
+  b: number;
+  h: number;
+  s: number;
+  v: number;
+}
+
+/**
+ * True when a pixel is something sitting ON the cloth (a ball) rather than cloth itself.
+ * Lambertian shadow-aware: drop shadows preserve cloth chromaticity while attenuating
+ * luminance, so they stay "cloth"; near-black 8-balls (very dark, low sat) stay "ball".
+ */
+export function isBallPixelVsCloth(
+  r: number,
+  g: number,
+  b: number,
+  cloth: ClothSample,
+  rgbThresh: number,
+  hueThresh: number
+): boolean {
+  const rgbDist = Math.hypot(r - cloth.r, g - cloth.g, b - cloth.b);
+  if (rgbDist < rgbThresh) return false;
+
+  const [ph, ps, pv] = rgbToHsv(r, g, b);
+  const clothNorm2 = cloth.r * cloth.r + cloth.g * cloth.g + cloth.b * cloth.b;
+  let isClothShadow =
+    cloth.s > 0.18 &&
+    ps > 0.18 &&
+    hueDiff(ph, cloth.h) < hueThresh &&
+    pv < cloth.v &&
+    pv > cloth.v * 0.28;
+  if (!isClothShadow && clothNorm2 > 100 && pv > 0.14) {
+    const k = (r * cloth.r + g * cloth.g + b * cloth.b) / clothNorm2;
+    // k < 1: cloth in shadow. k > 1: the same cloth under a brighter patch of lamp light.
+    if (k >= 0.26 && k <= 1.45) {
+      const resid = Math.hypot(r - k * cloth.r, g - k * cloth.g, b - k * cloth.b);
+      if (resid < 19 && (cloth.s < 0.18 || hueDiff(ph, cloth.h) < Math.max(22, hueThresh))) {
+        isClothShadow = true;
+      }
+    }
+  }
+  return !isClothShadow;
+}
+
+/** Median cloth colour of a list of RGB samples */
+export function clothSampleFromRgbLists(rs: number[], gs: number[], bs: number[]): ClothSample {
+  const mr = median(rs);
+  const mg = median(gs);
+  const mb = median(bs);
+  const [mh, ms, mv] = rgbToHsv(mr, mg, mb);
+  return { r: mr, g: mg, b: mb, h: mh, s: ms, v: mv };
+}
+
+/** Colour statistics of the disc where a ball is believed to sit (any image space). */
+export function inspectBallDisc(
+pixels: Uint8ClampedArray,
+w: number,
+h: number,
+cx: number,
+cy: number,
+radius: number,
+area: number,
+expectedArea: number
+): RawCandidate | null {
+  const rScan = Math.max(3, Math.floor(radius * 0.84));
+  let sumR = 0, sumG = 0, sumB = 0, total = 0;
+  let whiteCount = 0;
+  let darkCount = 0;
+  let colorSin = 0, colorCos = 0, colorS = 0, colorV = 0, colorCount = 0;
+
+  for (let dy = -rScan; dy <= rScan; dy++) {
+    const py = Math.round(cy + dy);
+    if (py < 0 || py >= h) continue;
+    for (let dx = -rScan; dx <= rScan; dx++) {
+      if (dx * dx + dy * dy > rScan * rScan) continue;
+      const px = Math.round(cx + dx);
+      if (px < 0 || px >= w) continue;
+      const pIdx = (py * w + px) * 4;
+      const r = pixels[pIdx];
+      const g = pixels[pIdx + 1];
+      const b = pixels[pIdx + 2];
+      sumR += r;
+      sumG += g;
+      sumB += b;
+      total++;
+
+      const [ph, ps, pv] = rgbToHsv(r, g, b);
+      if (pv > 0.72 && ps < 0.24) {
+        whiteCount++;
+      } else if (pv < 0.2 || (pv < 0.23 && ps < 0.45)) {
+        // Very dark pixels count as black whatever their hue: a black ball mirrors the cloth
+        darkCount++;
+      } else if (ps >= 0.24 && pv >= 0.22) {
+        const rad = (ph * Math.PI) / 180;
+        colorCos += Math.cos(rad);
+        colorSin += Math.sin(rad);
+        colorS += ps;
+        colorV += pv;
+        colorCount++;
+      }
+    }
+  }
+
+  if (total < 12) return null;
+  let colorH = (Math.atan2(colorSin, colorCos) * 180) / Math.PI;
+  if (colorH < 0) colorH += 360;
+
+  return {
+    cx,
+    cy,
+    area,
+    score: Math.min(1, area / expectedArea),
+    meanRgb: [Math.round(sumR / total), Math.round(sumG / total), Math.round(sumB / total)],
+    whiteRatio: whiteCount / total,
+    darkRatio: darkCount / total,
+    colorH,
+    colorS: colorCount > 0 ? colorS / colorCount : 0,
+    colorV: colorCount > 0 ? colorV / colorCount : 0,
+    colorCount,
+    colorRatio: colorCount / total,
+  };
+}
+
+/**
+ * Name each detected ball (unique assignment in Pool; multi-red in Snooker).
+ * `toUv` turns a candidate's image position into normalized table coordinates.
+ */
+export function classifyBallCandidates(
+  kept: readonly RawCandidate[],
+  isSnooker: boolean,
+  toUv: (c: RawCandidate) => { u: number; v: number }
+): DetectedBall[] {
+  const results: DetectedBall[] = [];
+  const usedPoolTypes = new Set<BallType>();
+
+  // Identify Cue Ball first (highest pure-white coverage with low chroma)
+  let cueIdx = -1;
+  let bestCueScore = 0.56;
+  kept.forEach((c, i) => {
+    const score = c.whiteRatio - c.colorS * 0.45 - c.darkRatio * 0.5;
+    if (score > bestCueScore) {
+      bestCueScore = score;
+      cueIdx = i;
+    }
+  });
+
+  // A cue ball under warm bar lighting reads cream, not white: fall back to "the palest ball"
+  if (cueIdx < 0) {
+    let palest = 0.3;
+    kept.forEach((c, i) => {
+      const mx = Math.max(c.meanRgb[0], c.meanRgb[1], c.meanRgb[2]);
+      const mn = Math.min(c.meanRgb[0], c.meanRgb[1], c.meanRgb[2]);
+      const meanSat = mx > 0 ? (mx - mn) / mx : 0;
+      if (mx > 150 && c.whiteRatio > 0.12 && c.darkRatio < 0.1 && meanSat < palest) {
+        palest = meanSat;
+        cueIdx = i;
+        bestCueScore = 0.62;
+      }
+    });
+  }
+
+  const isBlackBall = (c: RawCandidate) =>
+    (c.darkRatio > 0.45 && c.colorRatio < 0.25) || (c.darkRatio > 0.2 && c.colorRatio < 0.1);
+
+  if (cueIdx >= 0) {
+    const c = kept[cueIdx];
+    usedPoolTypes.add('cue');
+    results.push({
+      id: `scan-cue-${Date.now()}`,
+      ballType: 'cue',
+      u: Number(toUv(c).u.toFixed(4)),
+      v: Number(toUv(c).v.toFixed(4)),
+      confidence: Math.min(0.99, Math.max(0.6, bestCueScore)),
+      meanRgb: c.meanRgb,
+    });
+  }
+
+  kept.forEach((c, i) => {
+    if (i === cueIdx) return;
+    let ballType: BallType;
+    let conf = 0.78;
+
+    if (isSnooker) {
+      if (isBlackBall(c)) {
+        ballType = 'black';
+        conf = 0.9;
+      } else {
+        let bestProto = SNOOKER_COLOR_PROTOS[0];
+        let bestDist = Infinity;
+        for (const p of SNOOKER_COLOR_PROTOS) {
+          const d = hueDiff(c.colorH, p.h) * 1.2 + Math.abs(c.colorS - p.s) * 45 + Math.abs(c.colorV - p.v) * 65;
+          if (d < bestDist) {
+            bestDist = d;
+            bestProto = p;
+          }
+        }
+        ballType = bestProto.type;
+        conf = Math.max(0.55, Math.min(0.95, 1 - bestDist / 160));
+      }
+    } else {
+      // Pool ball classification (8-ball, solids 1-7, stripes 9-15)
+      if (isBlackBall(c) && !usedPoolTypes.has('8')) {
+        ballType = '8';
+        conf = 0.92;
+      } else {
+        const isStripe = c.whiteRatio >= 0.34;
+        const ranked = [...POOL_COLOR_PROTOS]
+          .map((p) => ({
+            proto: p,
+            dist:
+              hueDiff(c.colorH, p.h) * 1.3 +
+              Math.abs(c.colorS - p.s) * 40 +
+              Math.abs(c.colorV - p.v) * 55,
+          }))
+          .sort((a, b) => a.dist - b.dist);
+
+        let chosen: BallType | null = null;
+        for (const entry of ranked) {
+          const primary = isStripe && entry.proto.stripe ? entry.proto.stripe : entry.proto.solid;
+          const secondary = isStripe ? entry.proto.solid : entry.proto.stripe;
+          if (!usedPoolTypes.has(primary)) {
+            chosen = primary;
+            conf = Math.max(0.55, Math.min(0.95, 1 - entry.dist / 160));
+            break;
+          }
+          if (secondary && !usedPoolTypes.has(secondary)) {
+            chosen = secondary;
+            conf = Math.max(0.5, Math.min(0.88, 1 - entry.dist / 180));
+            break;
+          }
+        }
+
+        if (!chosen) {
+          const fallbackPool: BallType[] = [
+            '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15',
+          ];
+          chosen = fallbackPool.find((t) => !usedPoolTypes.has(t)) ?? '1';
+          conf = 0.5;
+        }
+        ballType = chosen;
+      }
+      usedPoolTypes.add(ballType);
+    }
+
+    results.push({
+      id: `scan-${ballType}-${i}-${Date.now()}`,
+      ballType,
+      u: Number(toUv(c).u.toFixed(4)),
+      v: Number(toUv(c).v.toFixed(4)),
+      confidence: Number(conf.toFixed(2)),
+      meanRgb: c.meanRgb,
+    });
+  });
+
+  return results;
 }
 
 /**
@@ -915,30 +1322,7 @@ export function detectBallsFromWarpedPixels(
       const g = pixels[idx + 1];
       const b = pixels[idx + 2];
 
-      const rgbDist = Math.hypot(r - cloth.r, g - cloth.g, b - cloth.b);
-      if (rgbDist < rgbThresh) continue;
-
-      const [ph, ps, pv] = rgbToHsv(r, g, b);
-      // Lambertian shadow-aware rejection: drop shadows preserve cloth chromaticity ratio
-      // while attenuating luminance; preserve near-black 8-balls (pv <= 0.14 && low sat).
-      const clothNorm2 = cloth.r * cloth.r + cloth.g * cloth.g + cloth.b * cloth.b;
-      let isClothShadow =
-        cloth.s > 0.18 &&
-        ps > 0.18 &&
-        hueDiff(ph, cloth.h) < hueThresh &&
-        pv < cloth.v &&
-        pv > cloth.v * 0.28;
-      if (!isClothShadow && clothNorm2 > 100 && pv > 0.14) {
-        const k = (r * cloth.r + g * cloth.g + b * cloth.b) / clothNorm2;
-        if (k >= 0.26 && k <= 1.08) {
-          const resid = Math.hypot(r - k * cloth.r, g - k * cloth.g, b - k * cloth.b);
-          if (resid < 19 && (cloth.s < 0.18 || hueDiff(ph, cloth.h) < Math.max(22, hueThresh))) {
-            isClothShadow = true;
-          }
-        }
-      }
-
-      if (!isClothShadow) {
+      if (isBallPixelVsCloth(r, g, b, cloth, rgbThresh, hueThresh)) {
         fg[y * w + x] = 1;
       }
     }
@@ -964,63 +1348,8 @@ export function detectBallsFromWarpedPixels(
   const candidates: RawCandidate[] = [];
   const queue = new Int32Array(w * h);
 
-  const inspectCircle = (cx: number, cy: number, radius: number, area: number): RawCandidate | null => {
-    const rScan = Math.max(3, Math.floor(radius * 0.84));
-    let sumR = 0, sumG = 0, sumB = 0, total = 0;
-    let whiteCount = 0;
-    let darkCount = 0;
-    let colorSin = 0, colorCos = 0, colorS = 0, colorV = 0, colorCount = 0;
-
-    for (let dy = -rScan; dy <= rScan; dy++) {
-      const py = Math.round(cy + dy);
-      if (py < 0 || py >= h) continue;
-      for (let dx = -rScan; dx <= rScan; dx++) {
-        if (dx * dx + dy * dy > rScan * rScan) continue;
-        const px = Math.round(cx + dx);
-        if (px < 0 || px >= w) continue;
-        const pIdx = (py * w + px) * 4;
-        const r = pixels[pIdx];
-        const g = pixels[pIdx + 1];
-        const b = pixels[pIdx + 2];
-        sumR += r;
-        sumG += g;
-        sumB += b;
-        total++;
-
-        const [ph, ps, pv] = rgbToHsv(r, g, b);
-        if (pv > 0.72 && ps < 0.24) {
-          whiteCount++;
-        } else if (pv < 0.23 && ps < 0.45) {
-          darkCount++;
-        } else if (ps >= 0.24 && pv >= 0.22) {
-          const rad = (ph * Math.PI) / 180;
-          colorCos += Math.cos(rad);
-          colorSin += Math.sin(rad);
-          colorS += ps;
-          colorV += pv;
-          colorCount++;
-        }
-      }
-    }
-
-    if (total < 12) return null;
-    let colorH = (Math.atan2(colorSin, colorCos) * 180) / Math.PI;
-    if (colorH < 0) colorH += 360;
-
-    return {
-      cx,
-      cy,
-      area,
-      score: Math.min(1, area / expectedArea),
-      meanRgb: [Math.round(sumR / total), Math.round(sumG / total), Math.round(sumB / total)],
-      whiteRatio: whiteCount / total,
-      darkRatio: darkCount / total,
-      colorH,
-      colorS: colorCount > 0 ? colorS / colorCount : 0,
-      colorV: colorCount > 0 ? colorV / colorCount : 0,
-      colorCount,
-    };
-  };
+  const inspectCircle = (cx: number, cy: number, radius: number, area: number) =>
+    inspectBallDisc(pixels, w, h, cx, cy, radius, area, expectedArea);
 
   for (let y = borderPad; y < h - borderPad; y++) {
     for (let x = borderPad; x < w - borderPad; x++) {
@@ -1133,111 +1462,7 @@ export function detectBallsFromWarpedPixels(
   }
 
   // 5. Classify detected balls cleanly (unique assignment in Pool; multi-red in Snooker)
-  const results: DetectedBall[] = [];
-  const usedPoolTypes = new Set<BallType>();
-
-  // Identify Cue Ball first (highest pure-white coverage with low chroma)
-  let cueIdx = -1;
-  let bestCueScore = 0.56;
-  kept.forEach((c, i) => {
-    const score = c.whiteRatio - c.colorS * 0.45 - c.darkRatio * 0.5;
-    if (score > bestCueScore) {
-      bestCueScore = score;
-      cueIdx = i;
-    }
-  });
-
-  if (cueIdx >= 0) {
-    const c = kept[cueIdx];
-    usedPoolTypes.add('cue');
-    results.push({
-      id: `scan-cue-${Date.now()}`,
-      ballType: 'cue',
-      u: Number((c.cx / w).toFixed(4)),
-      v: Number((c.cy / h).toFixed(4)),
-      confidence: Math.min(0.99, Math.max(0.6, bestCueScore)),
-      meanRgb: c.meanRgb,
-    });
-  }
-
-  kept.forEach((c, i) => {
-    if (i === cueIdx) return;
-    let ballType: BallType;
-    let conf = 0.78;
-
-    if (spec.isSnooker) {
-      if (c.darkRatio > 0.45 && c.colorCount < 18) {
-        ballType = 'black';
-        conf = 0.9;
-      } else {
-        let bestProto = SNOOKER_COLOR_PROTOS[0];
-        let bestDist = Infinity;
-        for (const p of SNOOKER_COLOR_PROTOS) {
-          const d = hueDiff(c.colorH, p.h) * 1.2 + Math.abs(c.colorS - p.s) * 45 + Math.abs(c.colorV - p.v) * 65;
-          if (d < bestDist) {
-            bestDist = d;
-            bestProto = p;
-          }
-        }
-        ballType = bestProto.type;
-        conf = Math.max(0.55, Math.min(0.95, 1 - bestDist / 160));
-      }
-    } else {
-      // Pool ball classification (8-ball, solids 1-7, stripes 9-15)
-      if (c.darkRatio > 0.45 && c.colorCount < 20 && !usedPoolTypes.has('8')) {
-        ballType = '8';
-        conf = 0.92;
-      } else {
-        const isStripe = c.whiteRatio >= 0.34;
-        const ranked = [...POOL_COLOR_PROTOS]
-          .map((p) => ({
-            proto: p,
-            dist:
-              hueDiff(c.colorH, p.h) * 1.3 +
-              Math.abs(c.colorS - p.s) * 40 +
-              Math.abs(c.colorV - p.v) * 55,
-          }))
-          .sort((a, b) => a.dist - b.dist);
-
-        let chosen: BallType | null = null;
-        for (const entry of ranked) {
-          const primary = isStripe && entry.proto.stripe ? entry.proto.stripe : entry.proto.solid;
-          const secondary = isStripe ? entry.proto.solid : entry.proto.stripe;
-          if (!usedPoolTypes.has(primary)) {
-            chosen = primary;
-            conf = Math.max(0.55, Math.min(0.95, 1 - entry.dist / 160));
-            break;
-          }
-          if (secondary && !usedPoolTypes.has(secondary)) {
-            chosen = secondary;
-            conf = Math.max(0.5, Math.min(0.88, 1 - entry.dist / 180));
-            break;
-          }
-        }
-
-        if (!chosen) {
-          const fallbackPool: BallType[] = [
-            '1', '2', '3', '4', '5', '6', '7', '8', '9', '10', '11', '12', '13', '14', '15',
-          ];
-          chosen = fallbackPool.find((t) => !usedPoolTypes.has(t)) ?? '1';
-          conf = 0.5;
-        }
-        ballType = chosen;
-      }
-      usedPoolTypes.add(ballType);
-    }
-
-    results.push({
-      id: `scan-${ballType}-${i}-${Date.now()}`,
-      ballType,
-      u: Number((c.cx / w).toFixed(4)),
-      v: Number((c.cy / h).toFixed(4)),
-      confidence: Number(conf.toFixed(2)),
-      meanRgb: c.meanRgb,
-    });
-  });
-
-  return results;
+  return classifyBallCandidates(kept, Boolean(spec.isSnooker), (c) => ({ u: c.cx / w, v: c.cy / h }));
 }
 
 // ---------- Before / After Drill Outcome Grader ----------

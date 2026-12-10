@@ -14,10 +14,11 @@ import {
   Sparkles,
   Target,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
 
-export type ArEntryIntent = 'spot' | 'capture' | 'drill';
+export type ArEntryIntent = 'simulate' | 'spot' | 'capture' | 'drill';
 
 export interface RadialWheelAction {
   id: 'ar' | 'drills' | 'spin' | 'table' | 'save' | 'photo';
@@ -56,7 +57,7 @@ interface RadialNavWheelProps {
  * Tangent Magic Radial Command Wheel:
  * - Lives as one glowing orb in the bottom-right thumb zone (zero wasted table pixels!)
  * - Supports BOTH tap-to-fan-open AND press-hold-drag-flick release in one fluid thumb gesture!
- * - Tapping "AR" expands an ultra-clean 3-option AR submenu (Spot Balls · Capture Table · AR Drill)
+ * - Tapping "AR" expands a 4-option AR submenu (Map & Shoot · Spot Balls · Capture · AR Drill)
  *   with zero reading and instant full-screen launch!
  */
 export default function RadialNavWheel({
@@ -178,10 +179,18 @@ export default function RadialNavWheel({
     iconBg: string;
   }> = [
     {
+      intent: 'simulate',
+      label: 'Map & Shoot',
+      icon: Wand2,
+      offset: { x: -9, y: -178 },
+      ringClass: 'border-fuchsia-400/75 text-fuchsia-200',
+      iconBg: 'bg-fuchsia-500/25 text-fuchsia-300',
+    },
+    {
       intent: 'spot',
       label: 'Spot Balls',
       icon: Crosshair,
-      offset: { x: -12, y: -156 },
+      offset: { x: -81, y: -159 },
       ringClass: 'border-emerald-400/75 text-emerald-200',
       iconBg: 'bg-emerald-500/25 text-emerald-300',
     },
@@ -189,7 +198,7 @@ export default function RadialNavWheel({
       intent: 'capture',
       label: 'Capture',
       icon: Camera,
-      offset: { x: -94, y: -124 },
+      offset: { x: -138, y: -112 },
       ringClass: 'border-sky-400/75 text-sky-200',
       iconBg: 'bg-sky-500/25 text-sky-300',
     },
@@ -197,7 +206,7 @@ export default function RadialNavWheel({
       intent: 'drill',
       label: 'AR Drill',
       icon: Target,
-      offset: { x: -142, y: -56 },
+      offset: { x: -172, y: -46 },
       ringClass: 'border-amber-400/75 text-amber-200',
       iconBg: 'bg-amber-500/25 text-amber-300',
     },
@@ -445,7 +454,7 @@ export default function RadialNavWheel({
           </div>
         )}
 
-        {/* AR 3-OPTION SUB-MENU (Spot Balls · Capture · AR Drill) — Zero text walls! */}
+        {/* AR sub-menu (Map & Shoot · Spot Balls · Capture · AR Drill) */}
         {open && arSubmenuOpen && (
           <>
             <button
