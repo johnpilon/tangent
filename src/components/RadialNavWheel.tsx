@@ -3,6 +3,7 @@ import {
   Bookmark,
   Camera,
   ChevronLeft,
+  CopyPlus,
   Crosshair,
   Disc,
   Download,
@@ -35,6 +36,7 @@ interface RadialNavWheelProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   hidden?: boolean;
+  compact?: boolean;
   activeDrill: boolean;
   spinEnabled: boolean;
   showDiamondGrid: boolean;
@@ -47,6 +49,7 @@ interface RadialNavWheelProps {
   onToggleSpin: () => void;
   onOpenTableStyle: () => void;
   onOpenSaveShare: () => void;
+  onAddShotFrame?: () => void;
   onToggleGrid: () => void;
   onToggleRotate: () => void;
   onExportPng: () => void;
@@ -64,6 +67,7 @@ export default function RadialNavWheel({
   open,
   onOpenChange,
   hidden = false,
+  compact = false,
   activeDrill,
   spinEnabled,
   showDiamondGrid,
@@ -75,6 +79,7 @@ export default function RadialNavWheel({
   onToggleSpin,
   onOpenTableStyle,
   onOpenSaveShare,
+  onAddShotFrame,
   onToggleGrid,
   onToggleRotate,
   onExportPng,
@@ -159,17 +164,26 @@ export default function RadialNavWheel({
     },
   ];
 
-  // Clean nested quarter-fan coordinates clearing the bottom dock completely
-  const itemOffsets: Array<{ x: number; y: number }> = [
-    { x: -10, y: -162 },  // AR
-    { x: -78, y: -146 },  // Photo
-    { x: -134, y: -106 }, // Drills
-    { x: -156, y: -48 },  // Spin
-    { x: -76, y: -68 },   // Table
-    { x: -6, y: -90 },    // Save
-  ];
+  // Clean nested quarter-fan coordinates clearing the bottom dock & viewport edges
+  const itemOffsets: Array<{ x: number; y: number }> = compact
+    ? [
+        { x: -10, y: -134 },  // AR
+        { x: -72, y: -124 },  // Photo
+        { x: -126, y: -92 },  // Drills
+        { x: -152, y: -44 },  // Spin
+        { x: -74, y: -58 },   // Table
+        { x: -8, y: -74 },    // Save
+      ]
+    : [
+        { x: -10, y: -162 },  // AR
+        { x: -78, y: -146 },  // Photo
+        { x: -134, y: -106 }, // Drills
+        { x: -156, y: -48 },  // Spin
+        { x: -76, y: -68 },   // Table
+        { x: -6, y: -90 },    // Save
+      ];
 
-  // 3 clean AR submenu radial satellites when AR is selected!
+  // 4 clean AR submenu radial satellites when AR is selected!
   const arSubItems: Array<{
     intent: ArEntryIntent;
     label: string;
@@ -182,7 +196,7 @@ export default function RadialNavWheel({
       intent: 'simulate',
       label: 'Map & Shoot',
       icon: Wand2,
-      offset: { x: -9, y: -178 },
+      offset: compact ? { x: -8, y: -142 } : { x: -9, y: -178 },
       ringClass: 'border-fuchsia-400/75 text-fuchsia-200',
       iconBg: 'bg-fuchsia-500/25 text-fuchsia-300',
     },
@@ -190,7 +204,7 @@ export default function RadialNavWheel({
       intent: 'spot',
       label: 'Place Balls',
       icon: Crosshair,
-      offset: { x: -81, y: -159 },
+      offset: compact ? { x: -76, y: -128 } : { x: -81, y: -159 },
       ringClass: 'border-emerald-400/75 text-emerald-200',
       iconBg: 'bg-emerald-500/25 text-emerald-300',
     },
@@ -198,7 +212,7 @@ export default function RadialNavWheel({
       intent: 'capture',
       label: 'Capture',
       icon: Camera,
-      offset: { x: -138, y: -112 },
+      offset: compact ? { x: -136, y: -92 } : { x: -138, y: -112 },
       ringClass: 'border-sky-400/75 text-sky-200',
       iconBg: 'bg-sky-500/25 text-sky-300',
     },
@@ -206,7 +220,7 @@ export default function RadialNavWheel({
       intent: 'drill',
       label: 'AR Drill',
       icon: Target,
-      offset: { x: -172, y: -46 },
+      offset: compact ? { x: -168, y: -38 } : { x: -172, y: -46 },
       ringClass: 'border-amber-400/75 text-amber-200',
       iconBg: 'bg-amber-500/25 text-amber-300',
     },
@@ -256,17 +270,19 @@ export default function RadialNavWheel({
     ]
   );
 
-  // Close on Escape key
+  // Close on Escape key (before App-level Escape exits tool mode)
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.stopImmediatePropagation();
+        e.preventDefault();
         if (arSubmenuOpen) setArSubmenuOpen(false);
         else onOpenChange(false);
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
   }, [arSubmenuOpen, open, onOpenChange]);
 
   // Press-hold-and-flick pointer tracking on the floating hub orb
@@ -360,6 +376,20 @@ export default function RadialNavWheel({
     }
   };
 
+  const handleOrbPointerCancel = (e: React.PointerEvent<HTMLButtonElement>) => {
+    const h = holdRef.current;
+    if (h?.timer) clearTimeout(h.timer);
+    holdRef.current = null;
+    setHoveredId(null);
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
   const hoveredAction = actions.find((a) => a.id === hoveredId) ?? null;
 
   return (
@@ -383,7 +413,11 @@ export default function RadialNavWheel({
       >
         {/* Flick Preview Pill */}
         {open && !arSubmenuOpen && hoveredAction && (
-          <div className="absolute right-1 -top-[228px] px-3 py-1 rounded-full bg-zinc-900/95 border border-emerald-400/50 text-xs font-bold text-white shadow-2xl whitespace-nowrap pointer-events-none">
+          <div
+            className={`absolute right-1 ${
+              compact ? '-top-[192px]' : '-top-[228px]'
+            } px-3 py-1 rounded-full bg-zinc-900/95 border border-emerald-400/50 text-xs font-bold text-white shadow-2xl whitespace-nowrap pointer-events-none`}
+          >
             <span className={hoveredAction.accentText}>{hoveredAction.label}</span>
             <span className="text-zinc-400 font-normal ml-1.5">· {hoveredAction.subLabel}</span>
           </div>
@@ -392,12 +426,29 @@ export default function RadialNavWheel({
         {/* Quick Utility Strip (main wheel level) */}
         {open && !arSubmenuOpen && (
           <div
-            className="absolute right-0 -top-[230px] flex items-center gap-1 p-1 rounded-2xl bg-zinc-900/92 border border-white/15 backdrop-blur-xl shadow-2xl"
+            className={`absolute right-0 ${
+              compact ? '-top-[194px]' : '-top-[230px]'
+            } max-w-[calc(100vw-20px)] overflow-x-auto no-scrollbar flex items-center gap-1 p-1 rounded-2xl bg-zinc-900/92 border border-white/15 backdrop-blur-xl shadow-2xl`}
             style={{
               opacity: hoveredAction ? 0 : 1,
               transition: 'opacity 140ms ease',
             }}
           >
+            {onAddShotFrame && (
+              <button
+                type="button"
+                data-testid="radial-utility-add-shot"
+                onClick={() => {
+                  onAddShotFrame();
+                  onOpenChange(false);
+                }}
+                title="Add next play-by-play shot frame"
+                className="h-7 px-2 rounded-xl text-[11px] font-semibold bg-emerald-500/18 text-emerald-200 hover:bg-emerald-500/28 border border-emerald-400/35 flex items-center gap-1 whitespace-nowrap flex-shrink-0"
+              >
+                <CopyPlus className="w-3.5 h-3.5 text-emerald-300" />
+                <span>+ Shot</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -405,7 +456,7 @@ export default function RadialNavWheel({
                 onOpenChange(false);
               }}
               title={isPortrait ? 'Landscape Table' : 'Portrait Table'}
-              className="h-7 px-2 rounded-xl text-[11px] font-medium text-zinc-200 hover:bg-white/10 flex items-center gap-1 whitespace-nowrap"
+              className="h-7 px-2 rounded-xl text-[11px] font-medium text-zinc-200 hover:bg-white/10 flex items-center gap-1 whitespace-nowrap flex-shrink-0"
             >
               <RotateCw className="w-3.5 h-3.5 text-sky-300" />
               <span>Rotate</span>
@@ -417,7 +468,7 @@ export default function RadialNavWheel({
                 onOpenChange(false);
               }}
               title="Toggle 8×4 Diamond Grid"
-              className={`h-7 px-2 rounded-xl text-[11px] font-medium flex items-center gap-1 whitespace-nowrap ${
+              className={`h-7 px-2 rounded-xl text-[11px] font-medium flex items-center gap-1 whitespace-nowrap flex-shrink-0 ${
                 showDiamondGrid
                   ? 'bg-sky-500/25 text-sky-200'
                   : 'text-zinc-200 hover:bg-white/10'
@@ -433,7 +484,7 @@ export default function RadialNavWheel({
                 onOpenChange(false);
               }}
               title="Export High-Res PNG"
-              className="h-7 px-2 rounded-xl text-[11px] font-medium text-zinc-200 hover:bg-white/10 flex items-center gap-1 whitespace-nowrap"
+              className="h-7 px-2 rounded-xl text-[11px] font-medium text-zinc-200 hover:bg-white/10 flex items-center gap-1 whitespace-nowrap flex-shrink-0"
             >
               <Download className="w-3.5 h-3.5 text-emerald-300" />
               <span>PNG</span>
@@ -446,7 +497,7 @@ export default function RadialNavWheel({
                 onOpenChange(false);
               }}
               title="Clear Table & Markups"
-              className="h-7 px-2 rounded-xl text-[11px] font-medium text-rose-300 hover:bg-rose-500/15 disabled:opacity-30 flex items-center gap-1 whitespace-nowrap"
+              className="h-7 px-2 rounded-xl text-[11px] font-medium text-rose-300 hover:bg-rose-500/15 disabled:opacity-30 flex items-center gap-1 whitespace-nowrap flex-shrink-0"
             >
               <Trash2 className="w-3.5 h-3.5" />
               <span>Clear</span>
@@ -460,7 +511,7 @@ export default function RadialNavWheel({
             <button
               type="button"
               onClick={() => setArSubmenuOpen(false)}
-              style={{ transform: 'translate(-12px, -84px)' }}
+              style={{ transform: compact ? 'translate(-10px, -68px)' : 'translate(-12px, -84px)' }}
               className="absolute bottom-0 right-0 h-8 px-2.5 rounded-full bg-zinc-900/92 border border-white/15 text-zinc-300 hover:text-white text-[11px] font-semibold flex items-center gap-1 shadow-xl"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
@@ -484,12 +535,14 @@ export default function RadialNavWheel({
                     transform: `translate(${item.offset.x}px, ${item.offset.y}px) scale(1)`,
                     transition: `transform 220ms cubic-bezier(0.22, 1.35, 0.36, 1) ${idx * 30}ms`,
                   }}
-                  className={`absolute bottom-0 right-0 w-[68px] h-[68px] rounded-2xl border bg-zinc-900/95 backdrop-blur-xl shadow-[0_12px_32px_rgba(0,0,0,0.7)] flex flex-col items-center justify-center gap-1 hover:scale-105 active:scale-95 ${item.ringClass}`}
+                  className={`absolute bottom-0 right-0 ${
+                    compact ? 'w-[60px] h-[60px]' : 'w-[68px] h-[68px]'
+                  } rounded-2xl border bg-zinc-900/95 backdrop-blur-xl shadow-[0_12px_32px_rgba(0,0,0,0.7)] flex flex-col items-center justify-center gap-1 hover:scale-105 active:scale-95 ${item.ringClass}`}
                 >
-                  <div className={`w-8 h-8 rounded-xl flex items-center justify-center ${item.iconBg}`}>
+                  <div className={`${compact ? 'w-7 h-7' : 'w-8 h-8'} rounded-xl flex items-center justify-center ${item.iconBg}`}>
                     <Icon className="w-4 h-4" />
                   </div>
-                  <span className="text-[10px] font-bold text-white leading-none">
+                  <span className="text-[9.5px] font-bold text-white leading-none">
                     {item.label}
                   </span>
                 </button>
@@ -521,7 +574,9 @@ export default function RadialNavWheel({
                   pointerEvents: open ? 'auto' : 'none',
                   transition: `transform 240ms cubic-bezier(0.22, 1.35, 0.36, 1) ${open ? idx * 24 : 0}ms, opacity 160ms ease ${open ? idx * 18 : 0}ms`,
                 }}
-                className={`absolute bottom-0 right-0 w-[54px] h-[54px] rounded-2xl border backdrop-blur-xl shadow-[0_10px_28px_rgba(0,0,0,0.65)] flex flex-col items-center justify-center gap-0.5 ${
+                className={`absolute bottom-0 right-0 ${
+                  compact ? 'w-[48px] h-[48px]' : 'w-[54px] h-[54px]'
+                } rounded-2xl border backdrop-blur-xl shadow-[0_10px_28px_rgba(0,0,0,0.65)] flex flex-col items-center justify-center gap-0.5 ${
                   isHovered
                     ? 'bg-zinc-800 border-white ring-2 ring-emerald-400/50'
                     : `bg-zinc-900/92 ${act.accentBorder}`
@@ -549,7 +604,7 @@ export default function RadialNavWheel({
           onPointerDown={handleOrbPointerDown}
           onPointerMove={handleOrbPointerMove}
           onPointerUp={handleOrbPointerUp}
-          onPointerCancel={handleOrbPointerUp}
+          onPointerCancel={handleOrbPointerCancel}
           className={`relative w-11 h-11 rounded-2xl flex items-center justify-center border transition-all duration-200 touch-none select-none shadow-xl ${
             open
               ? 'bg-zinc-100 text-zinc-950 border-white rotate-90 scale-95'

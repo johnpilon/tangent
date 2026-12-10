@@ -2,6 +2,7 @@ import type {
   Annotation,
   FeltPoint,
   PlacedBall,
+  ShotCueMode,
   TablePoint,
   TableSizeId,
 } from '@/types/tangent';
@@ -9,6 +10,7 @@ import {
   feltToTablePx,
   getBallRadiusPx,
   TABLE_ARTWORK,
+  TABLE_SIZES,
   tablePxToFelt,
 } from './table-spec';
 
@@ -33,43 +35,44 @@ export function computeGhostBallGeometry(
   tableSizeId: TableSizeId,
   cuePos?: FeltPoint
 ): GhostBallGeometry {
-  const r = getBallRadiusPx(tableSizeId);
-  const objectPx = feltToTablePx(objectPos);
-  const targetPx = feltToTablePx(targetPos);
+  // Work in true physical meters: the artwork felt is ~2.1:1 rather than 2:1, so pixel maths
+  // would skew the ghost ball off the real contact line (badly on thin cuts).
+  const spec = TABLE_SIZES[tableSizeId];
+  const W = spec.bedWidthM;
+  const H = spec.bedHeightM;
+  const R = spec.ballDiameterM / 2;
+  const toPx = (xM: number, yM: number): TablePoint => feltToTablePx({ u: xM / W, v: yM / H });
 
-  const vx = targetPx.x - objectPx.x;
-  const vy = targetPx.y - objectPx.y;
+  const ox = objectPos.u * W;
+  const oy = objectPos.v * H;
+  const vx = targetPos.u * W - ox;
+  const vy = targetPos.v * H - oy;
   const len = Math.hypot(vx, vy) || 1;
-  const ux = vx / len; // unit vector from object ball toward pocket
+  const ux = vx / len; // unit vector from object ball toward pocket (meters)
   const uy = vy / len;
 
-  // Ghost ball sits 2*R behind object ball along the pocket line
-  const ghostPx: TablePoint = {
-    x: objectPx.x - ux * (r * 2),
-    y: objectPx.y - uy * (r * 2),
-  };
-
-  // Contact point on object ball surface is 1*R behind center
-  const contactPx: TablePoint = {
-    x: objectPx.x - ux * r,
-    y: objectPx.y - uy * r,
-  };
+  const gx = ox - ux * R * 2;
+  const gy = oy - uy * R * 2;
+  const objectPx = feltToTablePx(objectPos);
+  const targetPx = feltToTablePx(targetPos);
+  const ghostPx = toPx(gx, gy);
+  const contactPx = toPx(ox - ux * R, oy - uy * R);
 
   // Perpendicular unit vector (90 degrees to object-ball travel line)
   const px = -uy;
   const py = ux;
-  const tangentLen = r * 8.5;
+  const tangentLen = R * 8.5;
 
   let cuePx: TablePoint | undefined;
   let cutAngleDeg: number | null = null;
   let isBackCut = false;
-  let tangentA: TablePoint = { x: ghostPx.x - px * tangentLen * 0.45, y: ghostPx.y - py * tangentLen * 0.45 };
-  let tangentB: TablePoint = { x: ghostPx.x + px * tangentLen * 0.85, y: ghostPx.y + py * tangentLen * 0.85 };
+  let tangentA = toPx(gx - px * tangentLen * 0.45, gy - py * tangentLen * 0.45);
+  let tangentB = toPx(gx + px * tangentLen * 0.85, gy + py * tangentLen * 0.85);
 
   if (cuePos) {
     cuePx = feltToTablePx(cuePos);
-    const cx = ghostPx.x - cuePx.x;
-    const cy = ghostPx.y - cuePx.y;
+    const cx = gx - cuePos.u * W;
+    const cy = gy - cuePos.v * H;
     const clen = Math.hypot(cx, cy) || 1;
     const cux = cx / clen;
     const cuy = cy / clen;
@@ -82,11 +85,8 @@ export function computeGhostBallGeometry(
     // Orient tangent line toward the natural side the cue ball deflects to
     const sideDot = cux * px + cuy * py;
     const sign = sideDot >= 0 ? 1 : -1;
-    tangentA = { x: ghostPx.x, y: ghostPx.y };
-    tangentB = {
-      x: ghostPx.x + px * sign * tangentLen,
-      y: ghostPx.y + py * sign * tangentLen,
-    };
+    tangentA = { ...ghostPx };
+    tangentB = toPx(gx + px * sign * tangentLen, gy + py * sign * tangentLen);
   }
 
   return {
@@ -100,6 +100,16 @@ export function computeGhostBallGeometry(
     cutAngleDeg,
     isBackCut,
   };
+}
+
+/** Ghost-ball aim point in normalized felt coords (true-scale), handy for aiming simulateShot */
+export function computeGhostBallFelt(
+  objectPos: FeltPoint,
+  targetPos: FeltPoint,
+  tableSizeId: TableSizeId
+): FeltPoint {
+  const g = computeGhostBallGeometry(objectPos, targetPos, tableSizeId);
+  return tablePxToFelt(g.ghostPx);
 }
 
 export interface SnapResult {
@@ -337,9 +347,16 @@ export function describeSpeedFine(speedFine: number): string {
   return diff > 0 ? `${base}+` : `${base}-`;
 }
 
-export function describeCueElevation(deg: number = 5): string {
-  if (deg <= 10) return `${Math.round(deg)}° Level`;
-  if (deg <= 28) return `${Math.round(deg)}° Light Swerve`;
-  if (deg <= 52) return `${Math.round(deg)}° Semi-Massé`;
-  return `${Math.round(deg)}° Heavy Massé`;
+export function describeCueElevation(deg: number = 5, shotMode?: ShotCueMode): string {
+  const d = Math.round(deg);
+  if (shotMode === 'jump') return d >= 15 ? `${d}° Jump` : `${d}° Jump (raise cue)`;
+  if (shotMode === 'masse') {
+    if (d <= 28) return `${d}° Light Swerve`;
+    if (d <= 52) return `${d}° Semi-Massé`;
+    return `${d}° Heavy Massé`;
+  }
+  if (deg <= 10) return `${d}° Level`;
+  if (deg <= 28) return `${d}° Light Swerve`;
+  if (deg <= 52) return `${d}° Semi-Massé`;
+  return `${d}° Heavy Massé`;
 }

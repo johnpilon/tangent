@@ -906,3 +906,146 @@ describe('cue elevation, masse and fine shot speed', () => {
     expect(Math.abs(maxSwerve(shoot(0, 65)))).toBeLessThan(0.005);
   });
 });
+
+describe('AR vision: a lone 15-ball and identity-aware homing', () => {
+  const W = 800;
+  const H = 500;
+  const size: TableSizeId = '7ft';
+  const pose = createOrbitTablePose(size, W, H, { azimuthDeg: 10, elevationDeg: 36, distanceM: 2.9 });
+  const spec = TABLE_SIZES[size];
+  const WHITE: Rgb = [236, 232, 214];
+  const MAROON: Rgb = [128, 30, 44];
+  const TV_TAN: Rgb = [176, 122, 66];
+  const AXES: Array<[number, number, number]> = [
+    [1, 0, 0], // band across the top
+    [0, 1, 0], // a cap roughly at the camera
+    [0.17, 0.78, 0.6], // a cap straight at the camera
+    [0.3, 0.2, 1], // a cap straight up
+    [1, 0.9, 0.5], // in between
+  ];
+  const nearest = (found: ReturnType<typeof detectBallsInCameraFrame>, u: number, v: number) => {
+    let best: (typeof found)[number] | null = null;
+    let bestD = spec.ballDiameterM;
+    for (const f of found) {
+      const d = Math.hypot((f.u - u) * spec.bedWidthM, (f.v - v) * spec.bedHeightM);
+      if (d < bestD) {
+        bestD = d;
+        best = f;
+      }
+    }
+    return best;
+  };
+
+  it('names a 15 sitting alone on the cloth as the 15 (never the cue ball or the 8), any way up, any light', () => {
+    for (const band of [MAROON, TV_TAN]) {
+      for (const axis of AXES) {
+        for (const gain of [0.6, 1, 1.2]) {
+          const pixels = renderTableScene(pose, W, H, [{ u: 0.62, v: 0.4, rgb: band, capRgb: WHITE, axis }], { gain });
+          const found = detectBallsInCameraFrame(pixels, W, H, pose);
+          const f = nearest(found, 0.62, 0.4);
+          const tag = `band ${band.join('/')} axis ${axis.join(',')} gain ${gain}`;
+          expect(f, tag).not.toBeNull();
+          expect(`${tag}: ${f!.ballType}`).toBe(`${tag}: 15`);
+          // Full identity costs come with every detection
+          expect(f!.typeCosts?.['15']).toBe(0);
+          expect(f!.typeCosts!.cue!, tag).toBeGreaterThan(55);
+          expect(f!.typeCosts!['8']!, tag).toBeGreaterThan(55);
+          expect(f!.isStripeLikelihood!, tag).toBeGreaterThan(0.5);
+        }
+      }
+    }
+  });
+
+  it('homes the real 15 onto the 15 spot from across the table, with distance and direction', () => {
+    const pixels = renderTableScene(pose, W, H, [
+      { u: 0.2, v: 0.72, rgb: MAROON, capRgb: WHITE, axis: [1, 0.9, 0.5] },
+    ]);
+    const targets: PlacedBall[] = [{ id: 't15', ballType: '15', u: 0.8, v: 0.3 }];
+    const res = verifyTargetsByDetection(pixels, W, H, pose, targets);
+    const b = res.balls[0];
+    // About 1.3 m away: far beyond the plain proximity range, tracked by identity
+    expect(b.errorMm!).toBeGreaterThan(1000);
+    expect(b.status).toBe('close');
+    expect(b.detectedFelt).not.toBeNull();
+    expect(b.nudgeText).toMatch(/^15 [←→↑↓↖↗↘↙] \d+\.\d"$/);
+    expect(res.lockedCount).toBe(0);
+
+    // A plain {u, v} detection that far away is not linked to the spot (legacy behaviour)
+    const legacy = verifyTargetsByDetection(pixels, W, H, pose, targets, {
+      detections: [{ u: 0.2, v: 0.72 }],
+    });
+    expect(legacy.balls[0].status).toBe('missing');
+
+    // The 15 rolled onto its spot locks (two steady frames)
+    const onSpot = renderTableScene(pose, W, H, [
+      { u: 0.8, v: 0.3, rgb: MAROON, capRgb: WHITE, axis: [1, 0.9, 0.5] },
+    ]);
+    const memory = new Map<string, BallSpotTrackMemory>();
+    let r = verifyTargetsByDetection(onSpot, W, H, pose, targets, { previousMemory: memory });
+    for (const x of r.balls) memory.set(x.ballId, x.nextMemory);
+    r = verifyTargetsByDetection(onSpot, W, H, pose, targets, { previousMemory: memory });
+    expect(r.balls[0].status).toBe('locked');
+    expect(r.balls[0].justLocked).toBe(true);
+    expect(r.lockedCount).toBe(1);
+  });
+
+  it('prefers the real 15 across the table over a different ball sitting nearer the spot', () => {
+    const pixels = renderTableScene(pose, W, H, [
+      { u: 0.2, v: 0.72, rgb: MAROON, capRgb: WHITE, axis: [0.3, 0.2, 1] },
+      // A yellow 1 about 15 cm from the 15's spot
+      { u: 0.8 - 0.15 / spec.bedWidthM, v: 0.3, rgb: [240, 198, 30] },
+    ]);
+    const res = verifyTargetsByDetection(pixels, W, H, pose, [
+      { id: 't15', ballType: '15', u: 0.8, v: 0.3 },
+    ]);
+    const b = res.balls[0];
+    expect(b.status).toBe('close');
+    expect(b.detectedFelt!.u).toBeLessThan(0.4);
+  });
+
+  it('flags the wrong ball on the 15 spot and never counts it as locked', () => {
+    const targets: PlacedBall[] = [{ id: 't15', ballType: '15', u: 0.6, v: 0.45 }];
+    for (const [wrong, label] of [
+      [{ u: 0.6, v: 0.45, rgb: [22, 22, 24] as Rgb }, '8'],
+      [{ u: 0.6, v: 0.45, rgb: [240, 238, 228] as Rgb }, 'Cue'],
+    ] as const) {
+      const pixels = renderTableScene(pose, W, H, [wrong]);
+      const memory = new Map<string, BallSpotTrackMemory>();
+      for (let frame = 0; frame < 3; frame++) {
+        const res = verifyTargetsByDetection(pixels, W, H, pose, targets, {
+          previousMemory: memory,
+        });
+        for (const x of res.balls) memory.set(x.ballId, x.nextMemory);
+        const b = res.balls[0];
+        expect(b.status).toBe('wrong-ball');
+        expect(b.justLocked).toBe(false);
+        expect(b.colorWarning).toBe(`Found ${label} · place 15 here`);
+        expect(res.lockedCount).toBe(0);
+        expect(res.allLocked).toBe(false);
+      }
+    }
+  });
+
+  it('treats a same-colour ball as a soft match and plain {u, v} detections as compatible', () => {
+    const targets: PlacedBall[] = [{ id: 't15', ballType: '15', u: 0.6, v: 0.45 }];
+    // Detector unsure between 7 and 15 (glancing angle): close enough to count
+    const soft = verifyTargetsByDetection(new Uint8ClampedArray(W * H * 4), W, H, pose, targets, {
+      detections: [{ u: 0.6, v: 0.45, ballType: '7', typeCosts: { '7': 0, '15': 22, '8': 90 } }],
+      requiredLockFrames: 1,
+    });
+    expect(soft.balls[0].status).toBe('locked');
+    // ...but a ball whose costs say "clearly not a 15" is the wrong ball
+    const hard = verifyTargetsByDetection(new Uint8ClampedArray(W * H * 4), W, H, pose, targets, {
+      detections: [{ u: 0.6, v: 0.45, ballType: '1', typeCosts: { '1': 0, '15': 70 } }],
+      requiredLockFrames: 1,
+    });
+    expect(hard.balls[0].status).toBe('wrong-ball');
+    expect(hard.balls[0].colorWarning).toBe('Found 1 · place 15 here');
+    // Legacy position-only detections behave exactly as before
+    const legacy = verifyTargetsByDetection(new Uint8ClampedArray(W * H * 4), W, H, pose, targets, {
+      detections: [{ u: 0.6, v: 0.45 }],
+      requiredLockFrames: 1,
+    });
+    expect(legacy.balls[0].status).toBe('locked');
+  });
+});

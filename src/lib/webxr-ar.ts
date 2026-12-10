@@ -847,10 +847,13 @@ export async function startWebXrArSession(
         const isLocked = manualSpotted.has(ball.id) || cv?.status === 'locked';
         const isClose = !isLocked && cv?.status === 'close';
         const isOccluded = !isLocked && cv?.status === 'occluded';
+        const isWrong = !isLocked && cv?.status === 'wrong-ball';
         const meta = BALL_META[ball.ballType];
 
         const color = isLocked
           ? '#10b981'
+          : isWrong
+          ? '#f43f5e'
           : isClose
           ? '#f59e0b'
           : isOccluded
@@ -883,11 +886,13 @@ export async function startWebXrArSession(
           ctx.closePath();
           ctx.fillStyle = isLocked
             ? 'rgba(16, 185, 129, 0.28)'
+            : isWrong
+            ? `rgba(244, 63, 94, ${0.16 + pulse * 0.14})`
             : isClose
             ? 'rgba(245, 158, 11, 0.18)'
             : 'rgba(56, 189, 248, 0.14)';
           ctx.fill();
-          if (!isLocked && !isClose) ctx.setLineDash([6, 4]);
+          if (!isLocked && !isClose && !isWrong) ctx.setLineDash([6, 4]);
           ctx.strokeStyle = color;
           ctx.lineWidth = isLocked ? 4 : 2.8;
           ctx.stroke();
@@ -948,8 +953,12 @@ export async function startWebXrArSession(
           const label = meta.isCue ? 'Cue' : getBallLabel(ball.ballType);
           const badgeText = isLocked
             ? `${label} ✓`
+            : isWrong && cv?.colorWarning
+            ? `✕ ${cv.colorWarning}`
             : isClose && cv?.nudgeText
-            ? `${label} ${cv.nudgeText}`
+            ? cv.nudgeText.startsWith(`${getBallLabel(ball.ballType)} `)
+              ? cv.nudgeText
+              : `${label} ${cv.nudgeText}`
             : label;
           const badgeY = spherePt.y - screenR * 1.35 - 12;
 
@@ -962,6 +971,8 @@ export async function startWebXrArSession(
           ctx.roundRect(spherePt.x - pw * 0.5, badgeY - ph * 0.5, pw, ph, 11);
           ctx.fillStyle = isLocked
             ? 'rgba(5, 150, 105, 0.95)'
+            : isWrong
+            ? 'rgba(190, 18, 60, 0.95)'
             : isClose
             ? 'rgba(180, 83, 9, 0.94)'
             : 'rgba(15, 23, 42, 0.88)';

@@ -83,6 +83,13 @@ export async function exportDiagramToPng({
   clone.setAttribute('height', String(TABLE_ARTWORK.height));
   // Strip any editor-only selection handles from exported PNG
   clone.querySelectorAll('[data-export-ignore="true"]').forEach((el) => el.remove());
+  // Normalize portrait counter-rotations (rotate(90)) so exported landscape PNG has upright ball numbers & labels!
+  clone.querySelectorAll('[transform]').forEach((el) => {
+    const tf = el.getAttribute('transform');
+    if (tf && tf.includes('rotate(90)')) {
+      el.setAttribute('transform', tf.replace(/rotate\(90\)/g, 'rotate(0)'));
+    }
+  });
 
   const svgXml = new XMLSerializer().serializeToString(clone);
   const svgBlob = new Blob([svgXml], { type: 'image/svg+xml;charset=utf-8' });

@@ -12,6 +12,7 @@ import {
   Trash2,
   Wand2,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   BallStyleId,
@@ -58,6 +59,8 @@ export interface ScanImportPayload {
   warpedPhotoUrl: string;
   isDrillAfterShot: boolean;
   detectedClothColor?: ClothColorId;
+  /** When true, open straight into Shot Lab ('shoot' mode) ready to aim & fire */
+  openInShootMode?: boolean;
 }
 
 interface TableScannerModalProps {
@@ -398,6 +401,27 @@ export default function TableScannerModal({
     if (pose && src) {
       const data = src.getContext('2d')!.getImageData(0, 0, src.width, src.height);
       detected = detectBallsInCameraFrame(data.data, src.width, src.height, pose, nextVal);
+      // Re-square the flattened photo around the balls found now, so a ball the new setting
+      // picked up is drawn round instead of as a smeared streak
+      const shown = new Uint8ClampedArray(warpedPixels);
+      squareUpWarpedPhoto(
+        data.data,
+        src.width,
+        src.height,
+        pose,
+        shown,
+        WARP_WIDTH,
+        WARP_HEIGHT,
+        detected
+      );
+      const wCanvas = document.createElement('canvas');
+      wCanvas.width = WARP_WIDTH;
+      wCanvas.height = WARP_HEIGHT;
+      const wCtx = wCanvas.getContext('2d');
+      if (wCtx) {
+        wCtx.putImageData(new ImageData(shown, WARP_WIDTH, WARP_HEIGHT), 0, 0);
+        setWarpedDataUrl(wCanvas.toDataURL('image/jpeg', 0.92));
+      }
     } else {
       detected = detectBallsFromWarpedPixels(
         warpedPixels,
@@ -439,9 +463,23 @@ export default function TableScannerModal({
   };
 
   const handleChangeBallType = (ballId: string, nextType: BallType) => {
-    setDetectedBalls((prev) =>
-      prev.map((b) => (b.id === ballId ? { ...b, ballType: nextType } : b))
-    );
+    setDetectedBalls((prev) => {
+      const current = prev.find((b) => b.id === ballId);
+      if (!current) return prev;
+      // Every ball but a red is one of a kind: if another ball already carries the new type,
+      // the two swap names instead of leaving two 7s on the table
+      const holder =
+        nextType !== 'red'
+          ? prev.find((b) => b.id !== ballId && b.ballType === nextType)
+          : undefined;
+      return prev.map((b) =>
+        b.id === ballId
+          ? { ...b, ballType: nextType }
+          : holder && b.id === holder.id
+          ? { ...b, ballType: current.ballType }
+          : b
+      );
+    });
     setEditingBallId(null);
   };
 
@@ -450,7 +488,7 @@ export default function TableScannerModal({
     setEditingBallId(null);
   };
 
-  const handleConfirmImport = () => {
+  const handleConfirmImport = (openInShootMode = false) => {
     if (!warpedDataUrl) return;
     const balls: PlacedBall[] = detectedBalls.map((b) => ({
       id: b.id,
@@ -463,6 +501,7 @@ export default function TableScannerModal({
       warpedPhotoUrl: warpedDataUrl,
       isDrillAfterShot: isDrillAfterShotMode,
       detectedClothColor: syncClothColor && detectedCloth ? detectedCloth : undefined,
+      openInShootMode,
     });
     onClose();
   };
@@ -473,6 +512,12 @@ export default function TableScannerModal({
 
   const editingBall = detectedBalls.find((b) => b.id === editingBallId) ?? null;
   const spec = TABLE_SIZES[tableSizeId];
+  // The loupe sits in the top corner away from the dragged handle, so the finger never covers it
+  const dragCorner = activeCornerIdx !== null ? corners[activeCornerIdx] : null;
+  const loupeOnRight =
+    dragCorner !== null &&
+    dragCorner !== undefined &&
+    dragCorner.x < (sourceCanvasRef.current?.width ?? 0) / 2;
   const verifyBallR = Math.max(9, ((spec.ballDiameterM / 2 / spec.bedWidthM) * WARP_WIDTH) * 1.15);
 
   return (
@@ -733,7 +778,11 @@ export default function TableScannerModal({
 
                   {/* 2.5x Magnifying Loupe (top-left corner while dragging so finger never obscures pocket!) */}
                   {activeCornerIdx !== null && (
-                    <div className="absolute top-2.5 left-2.5 z-20 rounded-2xl overflow-hidden border-2 border-emerald-400 shadow-2xl pointer-events-none bg-black">
+                    <div
+                      className={`absolute top-2.5 ${
+                        loupeOnRight ? 'right-2.5' : 'left-2.5'
+                      } z-20 rounded-2xl overflow-hidden border-2 border-emerald-400 shadow-2xl pointer-events-none bg-black`}
+                    >
                       <canvas ref={loupeCanvasRef} width={104} height={104} className="block" />
                       <div className="text-[10px] font-bold text-center bg-zinc-950/90 text-emerald-300 py-0.5">
                         Corner {CORNER_LABELS[activeCornerIdx]}
@@ -936,23 +985,44 @@ export default function TableScannerModal({
                 </div>
               )}
 
-              <div className="flex items-center justify-between gap-2 pt-1">
+              <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
                 <span className="text-[11px] text-zinc-400 flex items-center gap-1">
                   <Plus className="w-3.5 h-3.5 text-emerald-400" />
                   Tap empty felt to add a missed ball
                 </span>
 
-                <button
-                  type="button"
-                  data-testid="scanner-import-btn"
-                  onClick={handleConfirmImport}
-                  className="h-10 px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-sm font-extrabold flex items-center gap-1.5 shadow-lg shadow-emerald-950/50 transition-all"
-                >
-                  <Check className="w-4 h-4 stroke-[2.5]" />
-                  <span>
-                    {isDrillAfterShotMode ? 'Grade Shot & Crossfade' : 'Import & Crossfade'}
-                  </span>
-                </button>
+                {isDrillAfterShotMode ? (
+                  <button
+                    type="button"
+                    data-testid="scanner-import-btn"
+                    onClick={() => handleConfirmImport(false)}
+                    className="h-10 px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-sm font-extrabold flex items-center gap-1.5 shadow-lg shadow-emerald-950/50 transition-all"
+                  >
+                    <Check className="w-4 h-4 stroke-[2.5]" />
+                    <span>Grade Shot & Crossfade</span>
+                  </button>
+                ) : (
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      data-testid="scanner-import-btn"
+                      onClick={() => handleConfirmImport(false)}
+                      className="h-10 px-3.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-100 text-sm font-bold flex items-center gap-1.5 transition-all"
+                    >
+                      <Check className="w-4 h-4 stroke-[2.5]" />
+                      <span>Import Diagram</span>
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="scanner-map-shoot-btn"
+                      onClick={() => handleConfirmImport(true)}
+                      className="h-10 px-5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-sm font-extrabold flex items-center gap-1.5 shadow-lg shadow-emerald-950/50 transition-all"
+                    >
+                      <Zap className="w-4 h-4 stroke-[2.5]" />
+                      <span>Map & Shoot</span>
+                    </button>
+                  </div>
+                )}
               </div>
             </div>
           )}

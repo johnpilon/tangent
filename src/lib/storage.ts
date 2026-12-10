@@ -1,6 +1,7 @@
 import type {
   BallStyleId,
   ClothColorId,
+  ClothSpeedId,
   DrillProgress,
   SavedDiagram,
   ShotFrame,
@@ -16,6 +17,7 @@ export interface UserPrefs {
   tableSizeId: TableSizeId;
   tableBrandId: TableBrandId;
   clothColorId: ClothColorId;
+  clothSpeedId: ClothSpeedId;
   ballStyleId: BallStyleId;
   showDiamondGrid: boolean;
   snapEnabled: boolean;
@@ -25,6 +27,7 @@ export const DEFAULT_PREFS: UserPrefs = {
   tableSizeId: '8ft',
   tableBrandId: 'brunswick',
   clothColorId: 'classic-green',
+  clothSpeedId: 'medium',
   ballStyleId: 'classic',
   showDiamondGrid: false,
   snapEnabled: true,
@@ -92,6 +95,7 @@ export interface SharePayload {
   tableSizeId: TableSizeId;
   tableBrandId?: TableBrandId;
   clothColorId: ClothColorId;
+  clothSpeedId?: ClothSpeedId;
   ballStyleId: BallStyleId;
 }
 

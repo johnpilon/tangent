@@ -186,6 +186,118 @@ export function playArLockChime(): void {
   });
 }
 
+/** Sharp phenolic jump-cue strike with bright resin crack and downward slate thock */
+export function playJumpStrike(intensity: number = 0.8): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  const vol = Math.max(0.15, Math.min(1, intensity));
+  const now = ctx.currentTime;
+
+  // Crisp high-frequency phenolic tip crack
+  const src = ctx.createBufferSource();
+  src.buffer = getNoiseBuffer(ctx);
+  const bp = ctx.createBiquadFilter();
+  bp.type = 'bandpass';
+  bp.frequency.setValueAtTime(2550, now);
+  bp.Q.setValueAtTime(2.4, now);
+
+  const gNoise = ctx.createGain();
+  gNoise.gain.setValueAtTime(0.42 * vol, now);
+  gNoise.gain.exponentialRampToValueAtTime(0.001, now + 0.024);
+
+  src.connect(bp);
+  bp.connect(gNoise);
+  gNoise.connect(ctx.destination);
+  src.start(now);
+  src.stop(now + 0.028);
+
+  // Phenolic ferrule ping
+  const ping = ctx.createOscillator();
+  ping.type = 'sine';
+  ping.frequency.setValueAtTime(1280, now);
+  ping.frequency.exponentialRampToValueAtTime(760, now + 0.026);
+  const gPing = ctx.createGain();
+  gPing.gain.setValueAtTime(0.22 * vol, now);
+  gPing.gain.exponentialRampToValueAtTime(0.001, now + 0.03);
+  ping.connect(gPing);
+  gPing.connect(ctx.destination);
+  ping.start(now);
+  ping.stop(now + 0.034);
+
+  // Downward slate compression thock
+  const slate = ctx.createOscillator();
+  slate.type = 'triangle';
+  slate.frequency.setValueAtTime(205, now);
+  slate.frequency.exponentialRampToValueAtTime(78, now + 0.055);
+  const gSlate = ctx.createGain();
+  gSlate.gain.setValueAtTime(0.32 * vol, now);
+  gSlate.gain.exponentialRampToValueAtTime(0.001, now + 0.06);
+  slate.connect(gSlate);
+  gSlate.connect(ctx.destination);
+  slate.start(now);
+  slate.stop(now + 0.065);
+}
+
+/** Dense cloth-covered slate touchdown bounce when an airborne jump ball lands */
+export function playSlateBounce(intensity: number = 0.6): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  const vol = Math.max(0.06, Math.min(1, intensity));
+  const now = ctx.currentTime;
+
+  const osc = ctx.createOscillator();
+  osc.type = 'sine';
+  osc.frequency.setValueAtTime(220, now);
+  osc.frequency.exponentialRampToValueAtTime(74, now + 0.06);
+
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0.34 * vol, now);
+  g.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+
+  osc.connect(g);
+  g.connect(ctx.destination);
+  osc.start(now);
+  osc.stop(now + 0.075);
+
+  const src = ctx.createBufferSource();
+  src.buffer = getNoiseBuffer(ctx);
+  const lp = ctx.createBiquadFilter();
+  lp.type = 'bandpass';
+  lp.frequency.setValueAtTime(780, now);
+  lp.Q.setValueAtTime(1.5, now);
+  const gN = ctx.createGain();
+  gN.gain.setValueAtTime(0.18 * vol, now);
+  gN.gain.exponentialRampToValueAtTime(0.001, now + 0.022);
+  src.connect(lp);
+  lp.connect(gN);
+  gN.connect(ctx.destination);
+  src.start(now);
+  src.stop(now + 0.026);
+}
+
+/** Distinct low two-tone alert when the wrong numbered ball is placed on an AR target ring */
+export function playArWrongBallTone(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+  const now = ctx.currentTime;
+
+  [310, 225].forEach((freq, i) => {
+    const osc = ctx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(freq, now + i * 0.085);
+
+    const g = ctx.createGain();
+    g.gain.setValueAtTime(0.0001, now + i * 0.085);
+    g.gain.linearRampToValueAtTime(0.12, now + i * 0.085 + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + i * 0.085 + 0.11);
+
+    osc.connect(g);
+    g.connect(ctx.destination);
+    osc.start(now + i * 0.085);
+    osc.stop(now + i * 0.085 + 0.12);
+  });
+}
+
 /** Parking-sensor style blip while a ball homes in on its spot (closeness 0 = far, 1 = on it) */
 export function playArProximityTick(closeness: number): void {
   const ctx = getAudioContext();
@@ -194,10 +306,10 @@ export function playArProximityTick(closeness: number): void {
   const c = Math.max(0, Math.min(1, closeness));
   const osc = ctx.createOscillator();
   osc.type = 'sine';
-  osc.frequency.setValueAtTime(520 + 700 * c, now);
+  osc.frequency.setValueAtTime(480 + 780 * c, now);
   const g = ctx.createGain();
   g.gain.setValueAtTime(0.0001, now);
-  g.gain.linearRampToValueAtTime(0.07, now + 0.006);
+  g.gain.linearRampToValueAtTime(0.075, now + 0.006);
   g.gain.exponentialRampToValueAtTime(0.0008, now + 0.055);
   osc.connect(g);
   g.connect(ctx.destination);
@@ -210,6 +322,9 @@ export function playSimSoundEvent(ev: SimSoundEvent): void {
     case 'cue':
       playCueStrike(ev.intensity);
       break;
+    case 'jump-cue':
+      playJumpStrike(ev.intensity);
+      break;
     case 'ball':
       playBallClick(ev.intensity);
       break;
@@ -218,6 +333,12 @@ export function playSimSoundEvent(ev: SimSoundEvent): void {
       break;
     case 'pocket':
       playPocketDrop(ev.intensity);
+      break;
+    case 'slate-bounce':
+      playSlateBounce(ev.intensity);
+      break;
+    case 'rail-foul':
+      playArWrongBallTone();
       break;
   }
 }

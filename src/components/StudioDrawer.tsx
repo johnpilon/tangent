@@ -16,6 +16,7 @@ import {
 import type {
   BallStyleId,
   ClothColorId,
+  ClothSpeedId,
   Drill,
   DrillDifficulty,
   DrillProgress,
@@ -27,6 +28,7 @@ import type {
 import {
   BALL_STYLES,
   CLOTH_COLORS,
+  CLOTH_SPEEDS,
   feltToTablePx,
   TABLE_ARTWORK,
   TABLE_BRANDS,
@@ -53,6 +55,7 @@ interface StudioDrawerProps {
   tableSizeId: TableSizeId;
   tableBrandId: TableBrandId;
   clothColorId: ClothColorId;
+  clothSpeedId: ClothSpeedId;
   ballStyleId: BallStyleId;
   showDiamondGrid: boolean;
   savedDiagrams: readonly SavedDiagram[];
@@ -70,6 +73,7 @@ interface StudioDrawerProps {
   onChangeTableSize: (size: TableSizeId) => void;
   onChangeTableBrand: (brand: TableBrandId) => void;
   onChangeClothColor: (color: ClothColorId) => void;
+  onChangeClothSpeed: (speed: ClothSpeedId) => void;
   onChangeBallStyle: (style: BallStyleId) => void;
   onToggleDiamondGrid: () => void;
 }
@@ -137,6 +141,7 @@ export default function StudioDrawer({
   tableSizeId,
   tableBrandId,
   clothColorId,
+  clothSpeedId,
   ballStyleId,
   showDiamondGrid,
   savedDiagrams,
@@ -154,6 +159,7 @@ export default function StudioDrawer({
   onChangeTableSize,
   onChangeTableBrand,
   onChangeClothColor,
+  onChangeClothSpeed,
   onChangeBallStyle,
   onToggleDiamondGrid,
 }: StudioDrawerProps) {
@@ -568,6 +574,39 @@ export default function StudioDrawer({
                           style={{ backgroundColor: c.swatch }}
                         />
                         <span className="text-xs font-medium truncate">{c.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Cloth Speed */}
+              <div className="space-y-2">
+                <div className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                  Cloth Speed &amp; Felt Physics
+                </div>
+                <div className="space-y-1.5">
+                  {Object.values(CLOTH_SPEEDS).map((preset) => {
+                    const active = clothSpeedId === preset.id;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`drawer-cloth-speed-${preset.id}`}
+                        onClick={() => onChangeClothSpeed(preset.id)}
+                        className={`w-full p-2.5 rounded-xl border flex items-center justify-between gap-2.5 text-left transition-all ${
+                          active
+                            ? 'bg-emerald-950/40 border-emerald-400/60 text-white'
+                            : 'bg-zinc-900/70 border-white/10 hover:border-white/25'
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-xs font-semibold text-white">{preset.label}</div>
+                          <div className="text-[11px] text-zinc-400 leading-snug">
+                            {preset.tagline}
+                          </div>
+                        </div>
+                        {active && <Check className="w-4 h-4 text-emerald-400 flex-shrink-0" />}
                       </button>
                     );
                   })}

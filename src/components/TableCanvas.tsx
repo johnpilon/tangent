@@ -120,20 +120,22 @@ export const TABLE_ASSET_SRCS = {
   rails: brunswickRailsPng,
 };
 
-/** Smoothly interpolate ball positions from recorded 60fps physics keyframes at any time t */
-function sampleReplayBalls(sim: ShotSimulationResult, t: number): PlacedBall[] {
+export type RenderedBall = PlacedBall & { z?: number };
+
+/** Smoothly interpolate 3D ball positions (u, v, z) from recorded 60fps physics keyframes at any time t */
+function sampleReplayBalls(sim: ShotSimulationResult, t: number): RenderedBall[] {
   const { frames } = sim;
   if (frames.length === 0) return sim.finalBalls;
   if (t <= frames[0].t) {
     return frames[0].balls
-      .filter((b) => !b.pocketed)
-      .map((b) => ({ id: b.id, ballType: b.ballType, u: b.u, v: b.v }));
+      .filter((b) => !(b.pocketed || b.offTable))
+      .map((b) => ({ id: b.id, ballType: b.ballType, u: b.u, v: b.v, z: b.z ?? 0 }));
   }
   const lastFrame = frames[frames.length - 1];
   if (t >= lastFrame.t) {
     return lastFrame.balls
-      .filter((b) => !b.pocketed)
-      .map((b) => ({ id: b.id, ballType: b.ballType, u: b.u, v: b.v }));
+      .filter((b) => !(b.pocketed || b.offTable))
+      .map((b) => ({ id: b.id, ballType: b.ballType, u: b.u, v: b.v, z: b.z ?? 0 }));
   }
 
   // Binary search for bracketing frames
@@ -149,17 +151,20 @@ function sampleReplayBalls(sim: ShotSimulationResult, t: number): PlacedBall[] {
   const f1 = frames[hi];
   const alpha = f1.t > f0.t ? Math.max(0, Math.min(1, (t - f0.t) / (f1.t - f0.t))) : 0;
 
-  const result: PlacedBall[] = [];
+  const result: RenderedBall[] = [];
   for (let i = 0; i < f0.balls.length; i++) {
     const b0 = f0.balls[i];
     const b1 = f1.balls[i];
-    if (b0.pocketed) continue;
-    if (b1 && b1.pocketed && alpha > 0.5) continue;
+    if (b0.pocketed || b0.offTable) continue;
+    if (b1 && (b1.pocketed || b1.offTable) && alpha > 0.5) continue;
+    const z0 = b0.z ?? 0;
+    const z1 = b1?.z ?? 0;
     result.push({
       id: b0.id,
       ballType: b0.ballType,
       u: b1 ? b0.u + (b1.u - b0.u) * alpha : b0.u,
       v: b1 ? b0.v + (b1.v - b0.v) * alpha : b0.v,
+      z: z0 + (z1 - z0) * alpha,
     });
   }
   return result;
@@ -409,7 +414,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         return;
       }
 
-      if (toolMode !== 'move') return;
+      // Allow dragging any ball in Move mode, AND dragging the cue ball directly in Shoot mode (Ball in Hand!)
+      const canDragBall = toolMode === 'move' || (toolMode === 'shoot' && ball.ballType === 'cue');
+      if (!canDragBall) return;
 
       e.preventDefault();
       e.stopPropagation();
@@ -1102,9 +1109,26 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   // Boost diagram typography & stroke readability on narrow mobile portrait viewports
   const visualScale = isPortrait ? 1.42 : 1.0;
 
-  const renderedBalls = useMemo(
+  const renderedBalls: readonly RenderedBall[] = useMemo(
     () => (replaySimulation ? sampleReplayBalls(replaySimulation, replayTime) : balls),
     [balls, replaySimulation, replayTime]
+  );
+
+  // Orientation-aware 2.5D screen-UP and shadow vectors (in portrait, table is rotated -90deg CSS)
+  const screenUpSvg = isPortrait ? { x: 1, y: 0 } : { x: 0, y: -1 };
+  const shadowDownSvg = isPortrait ? { x: -0.45, y: 0.35 } : { x: 0.35, y: 0.45 };
+  const pxPerM = TABLE_ARTWORK.felt.width / tableSpec.bedWidthM;
+
+  const groundedBalls = useMemo(
+    () => renderedBalls.filter((b) => (b.z ?? 0) <= 0.0015),
+    [renderedBalls]
+  );
+  const airborneBalls = useMemo(
+    () =>
+      renderedBalls
+        .filter((b) => (b.z ?? 0) > 0.0015)
+        .sort((a, b) => (a.z ?? 0) - (b.z ?? 0)),
+    [renderedBalls]
   );
 
   const cueBall = useMemo(() => balls.find((b) => b.ballType === 'cue') ?? null, [balls]);
@@ -1134,7 +1158,99 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     [activeSimToRender]
   );
 
-  // Cue stick geometry while aiming in Shoot mode (with fine speed pullback + 3D cue elevation foreshortening!)
+  // First-contact ghost ball outline & cut-angle calculation while aiming in Shoot mode
+  const firstContactGhost = useMemo(() => {
+    if (toolMode !== 'shoot' || replaySimulation || !liveSimPreview?.firstContactBallId) {
+      return null;
+    }
+    const targetObj = balls.find((b) => b.id === liveSimPreview.firstContactBallId);
+    const cueTrail = liveSimPreview.trails.find((t) => t.ballType === 'cue');
+    if (!targetObj || !cueTrail || cueTrail.points.length < 2) return null;
+
+    const W = tableSpec.bedWidthM;
+    const H = tableSpec.bedHeightM;
+    const D = tableSpec.ballDiameterM;
+    const objMx = targetObj.u * W;
+    const objMy = targetObj.v * H;
+
+    let bestIdx = -1;
+    let bestDistM = Infinity;
+    for (let i = 1; i < cueTrail.points.length; i++) {
+      const pt = cueTrail.points[i];
+      const d = Math.hypot(pt.u * W - objMx, pt.v * H - objMy);
+      if (d < bestDistM) {
+        bestDistM = d;
+        bestIdx = i;
+      }
+      if (d <= D * 1.08) {
+        bestDistM = d;
+        bestIdx = i;
+        break;
+      }
+    }
+
+    if (bestIdx < 1 || bestDistM > D * 1.45) return null;
+
+    const curr = cueTrail.points[bestIdx];
+    const prev = cueTrail.points[bestIdx - 1];
+    const objPx = feltToTablePx({ u: targetObj.u, v: targetObj.v });
+    const currPx = feltToTablePx(curr);
+    const prevPx = feltToTablePx(prev);
+
+    const toObjX = objPx.x - currPx.x;
+    const toObjY = objPx.y - currPx.y;
+    const toObjLen = Math.hypot(toObjX, toObjY);
+    if (toObjLen < 1e-3) return null;
+
+    // Seat the optical ghost circle cleanly kissing the object ball at 2 * ballRadiusPx
+    const nx = toObjX / toObjLen;
+    const ny = toObjY / toObjLen;
+    const ghostPx: TablePoint = {
+      x: objPx.x - nx * (ballRadiusPx * 2),
+      y: objPx.y - ny * (ballRadiusPx * 2),
+    };
+    const contactPx: TablePoint = {
+      x: objPx.x - nx * ballRadiusPx,
+      y: objPx.y - ny * ballRadiusPx,
+    };
+
+    // Physical cut angle in meters (incoming cue velocity vs line of centers)
+    const inMx = (curr.u - prev.u) * W;
+    const inMy = (curr.v - prev.v) * H;
+    const inLen = Math.hypot(inMx, inMy);
+    const cMx = objMx - curr.u * W;
+    const cMy = objMy - curr.v * H;
+    const cLen = Math.hypot(cMx, cMy);
+    let cutDeg: number | null = null;
+    if (inLen > 1e-5 && cLen > 1e-5) {
+      const dot = Math.max(-1, Math.min(1, (inMx * cMx + inMy * cMy) / (inLen * cLen)));
+      cutDeg = Math.round((Math.acos(dot) * 180) / Math.PI);
+    }
+
+    // Fallback incoming direction if very short step
+    const inPxLen = Math.hypot(currPx.x - prevPx.x, currPx.y - prevPx.y);
+    const badgePx: TablePoint =
+      inPxLen > 1e-3
+        ? {
+            x: ghostPx.x - ((currPx.y - prevPx.y) / inPxLen) * (ballRadiusPx + 20 * visualScale),
+            y: ghostPx.y + ((currPx.x - prevPx.x) / inPxLen) * (ballRadiusPx + 20 * visualScale),
+          }
+        : { x: ghostPx.x, y: ghostPx.y - (ballRadiusPx + 20 * visualScale) };
+
+    return { ghostPx, contactPx, objPx, cutDeg, badgePx };
+  }, [
+    ballRadiusPx,
+    balls,
+    liveSimPreview,
+    replaySimulation,
+    tableSpec.ballDiameterM,
+    tableSpec.bedHeightM,
+    tableSpec.bedWidthM,
+    toolMode,
+    visualScale,
+  ]);
+
+  // Cue stick geometry while aiming in Shoot mode (with fine speed pullback + 3D cue elevation foreshortening + short phenolic jump cue!)
   const cueStickGeom = useMemo(() => {
     if (toolMode !== 'shoot' || replaySimulation || !cueBall || !aimTargetFelt) return null;
     const cPx = feltToTablePx({ u: cueBall.u, v: cueBall.v });
@@ -1147,20 +1263,23 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     const uy = dy / len;
     const speedFine = cueTip.speedFine ?? cueTip.speed;
     const elevDeg = Math.max(0, Math.min(80, cueTip.elevationDeg ?? 5));
+    const isJumpCue = cueTip.shotMode === 'jump';
     const cosElev = Math.cos((elevDeg * Math.PI) / 180);
     // Pull cue stick back smoothly proportional to continuous shot speed (1.0 .. 5.0)
     const tipGap = ballRadiusPx + 10 + (speedFine - 1) * 14;
-    // Overhead perspective foreshortening as cue elevates toward steep massé (0°..80°)
-    const stickLen = Math.max(92, 370 * Math.max(0.24, cosElev));
+    // Overhead perspective foreshortening as cue elevates toward steep massé / compact jump cue
+    const baseStickLen = Math.max(92, 370 * Math.max(0.24, cosElev));
+    const stickLen = isJumpCue ? Math.max(76, baseStickLen * 0.68) : baseStickLen;
     const tip = { x: cPx.x - ux * tipGap, y: cPx.y - uy * tipGap };
     const backAngleDeg = (Math.atan2(-uy, -ux) * 180) / Math.PI;
     const speedColor = getSpeedColor(speedFine);
-    return { cPx, tPx, tip, stickLen, backAngleDeg, elevDeg, speedFine, speedColor };
+    return { cPx, tPx, tip, stickLen, backAngleDeg, elevDeg, speedFine, speedColor, isJumpCue };
   }, [
     aimTargetFelt,
     ballRadiusPx,
     cueBall,
     cueTip.elevationDeg,
+    cueTip.shotMode,
     cueTip.speed,
     cueTip.speedFine,
     replaySimulation,
@@ -1191,10 +1310,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         if (eraserDraggingRef.current === null) setEraserCursorPx(null);
       }}
     >
-      {/* Multi-bounce cue path finish / cancel bar */}
+      {/* Multi-bounce cue path finish / cancel bar (anchored near bottom dock so header & drill pill stay clear) */}
       {toolMode === 'cue-path' && cueChainPoints.length > 0 && (
         <div
-          className="absolute top-2 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900/95 border border-sky-400/40 shadow-xl backdrop-blur-md"
+          className="absolute bottom-16 left-1/2 -translate-x-1/2 z-30 flex items-center gap-2 px-3 py-1.5 rounded-full bg-zinc-900/95 border border-sky-400/40 shadow-xl backdrop-blur-md"
           onPointerDown={(e) => e.stopPropagation()}
         >
           <span className="text-xs text-sky-200 font-medium">
@@ -1430,12 +1549,13 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               }
             />
 
-            {/* Real-Time Physics Simulation Preview & Replay Trails */}
+            {/* Real-Time Physics Simulation Preview & Replay Ground Trails */}
             {activeSimToRender && (
               <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
                 {activeSimToRender.trails.map((tr) => {
                   const isCue = tr.ballType === 'cue';
                   const willPocket = pocketedIdSet.has(tr.ballId);
+                  const hasAirborne = tr.points.some((p) => (p.z ?? 0) > 0.0015);
                   const ptsStr = tr.points
                     .map((p) => {
                       const px = feltToTablePx(p);
@@ -1443,7 +1563,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     })
                     .join(' ');
                   const strokeColor = isCue
-                    ? activeSimToRender.scratched
+                    ? activeSimToRender.scratched || activeSimToRender.jumpedOffTable
                       ? '#fb7185'
                       : '#38bdf8'
                     : willPocket
@@ -1453,25 +1573,40 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
                   return (
                     <g key={tr.ballId} opacity={replaySimulation ? 0.52 : 0.92}>
-                      <polyline
-                        points={ptsStr}
-                        fill="none"
-                        stroke="rgba(0,0,0,0.45)"
-                        strokeWidth={(isCue ? 5.2 : 5.6) * (isPortrait ? 1.18 : 1)}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
-                      <polyline
-                        points={ptsStr}
-                        fill="none"
-                        stroke={strokeColor}
-                        strokeWidth={(isCue ? 3.2 : 3.6) * (isPortrait ? 1.18 : 1)}
-                        strokeDasharray={isCue ? '9 6' : undefined}
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                      />
+                      {hasAirborne ? (
+                        /* Subtle dark dashed ground shadow projection along the cloth for 3D jump paths */
+                        <polyline
+                          points={ptsStr}
+                          fill="none"
+                          stroke="rgba(0, 0, 0, 0.48)"
+                          strokeWidth={2.6 * (isPortrait ? 1.18 : 1)}
+                          strokeDasharray="6 6"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      ) : (
+                        <>
+                          <polyline
+                            points={ptsStr}
+                            fill="none"
+                            stroke="rgba(0,0,0,0.45)"
+                            strokeWidth={(isCue ? 5.2 : 5.6) * (isPortrait ? 1.18 : 1)}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                          <polyline
+                            points={ptsStr}
+                            fill="none"
+                            stroke={strokeColor}
+                            strokeWidth={(isCue ? 3.2 : 3.6) * (isPortrait ? 1.18 : 1)}
+                            strokeDasharray={isCue ? '9 6' : undefined}
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                          />
+                        </>
+                      )}
                       {/* Final predicted resting ghost ring while aiming */}
-                      {!replaySimulation && !willPocket && (
+                      {!replaySimulation && !willPocket && !(isCue && activeSimToRender.jumpedOffTable) && (
                         <circle
                           cx={lastPt.x}
                           cy={lastPt.y}
@@ -1485,6 +1620,56 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     </g>
                   );
                 })}
+
+                {/* Landing Target Ring (⊙) while aiming a 3D jump shot */}
+                {!replaySimulation && liveSimPreview?.landingPoints?.[0] && (() => {
+                  const lpPx = feltToTablePx(liveSimPreview.landingPoints[0]);
+                  return (
+                    <g opacity={0.95}>
+                      <circle
+                        cx={lpPx.x}
+                        cy={lpPx.y}
+                        r={ballRadiusPx * 0.95}
+                        fill="rgba(168, 85, 247, 0.12)"
+                        stroke="#c084fc"
+                        strokeWidth={2.2}
+                        strokeDasharray="4 3"
+                      />
+                      <circle cx={lpPx.x} cy={lpPx.y} r={4} fill="#38bdf8" stroke="#ffffff" strokeWidth={1.2} />
+                    </g>
+                  );
+                })()}
+
+                {/* Touchdown Chalk / Shockwave Ripple Rings during 3D jump replay */}
+                {replaySimulation &&
+                  replaySimulation.landingPoints &&
+                  replaySimulation.landingPoints.map((lp, idx) => {
+                    if (replayTime < lp.t || replayTime > lp.t + 0.36) return null;
+                    const progress = Math.max(0, Math.min(1, (replayTime - lp.t) / 0.36));
+                    const lpPx = feltToTablePx(lp);
+                    return (
+                      <g key={`ripple-${idx}`}>
+                        <circle
+                          cx={lpPx.x}
+                          cy={lpPx.y}
+                          r={ballRadiusPx * (0.75 + progress * 2.15)}
+                          fill="none"
+                          stroke="#38bdf8"
+                          strokeWidth={3.2 * (1 - progress * 0.55)}
+                          strokeOpacity={(1 - progress) * 0.85}
+                        />
+                        <circle
+                          cx={lpPx.x}
+                          cy={lpPx.y}
+                          r={ballRadiusPx * (0.45 + progress * 1.45)}
+                          fill="none"
+                          stroke="#c084fc"
+                          strokeWidth={2.2 * (1 - progress * 0.5)}
+                          strokeOpacity={(1 - progress) * 0.65}
+                        />
+                      </g>
+                    );
+                  })}
               </g>
             )}
 
@@ -1552,14 +1737,21 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               </g>
             )}
 
-            {/* Balls Layer */}
+            {/* Balls Layer — Pass 1: Grounded Balls (inside felt clipPath) */}
             <g clipPath={`url(#${feltClipId})`}>
-              {renderedBalls.map((ball) => {
+              {groundedBalls.map((ball) => {
                 const px = feltToTablePx({ u: ball.u, v: ball.v });
                 const isDragging = draggedBallId === ball.id;
                 const fadeRemove = isDragging && isOverRemoveZone;
+                const canInteractInShoot = toolMode === 'shoot' && ball.ballType === 'cue';
                 const ballPointerEvents =
-                  !replaySimulation && (toolMode === 'move' || toolMode === 'eraser') ? 'all' : 'none';
+                  !replaySimulation &&
+                  (toolMode === 'move' || toolMode === 'eraser' || canInteractInShoot)
+                    ? 'all'
+                    : 'none';
+                const hitRadius = Math.round(
+                  ballRadiusPx * (canInteractInShoot ? 1.25 : 1.65)
+                );
 
                 return (
                   <g
@@ -1588,7 +1780,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                       onBallRemove(ball.id);
                     }}
                   >
-                    <circle cx="0" cy="0" r={Math.round(ballRadiusPx * 1.65)} fill="transparent" />
+                    <circle cx="0" cy="0" r={hitRadius} fill="transparent" />
                     <Ball
                       ballType={ball.ballType}
                       radius={ballRadiusPx}
@@ -1600,6 +1792,312 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 );
               })}
             </g>
+
+            {/* Elevated 2.5D Jump Layer (OUTSIDE clipPath so arcs & flying balls clear obstacles and rails cleanly!) */}
+            {(activeSimToRender || airborneBalls.length > 0) && (
+              <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
+                {/* Lifted 3D Parabolic Jump Arcs */}
+                {activeSimToRender &&
+                  activeSimToRender.trails.map((tr) => {
+                    const hasAirborne = tr.points.some((p) => (p.z ?? 0) > 0.0015);
+                    if (!hasAirborne) return null;
+                    const liftedPtsStr = tr.points
+                      .map((p) => {
+                        const px = feltToTablePx(p);
+                        const liftPx = Math.max(0, p.z ?? 0) * pxPerM * 1.15;
+                        const lx = px.x + screenUpSvg.x * liftPx;
+                        const ly = px.y + screenUpSvg.y * liftPx;
+                        return `${lx.toFixed(1)},${ly.toFixed(1)}`;
+                      })
+                      .join(' ');
+                    const arcColor = activeSimToRender.jumpedOffTable ? '#fb7185' : '#38bdf8';
+                    const arcHalo = activeSimToRender.jumpedOffTable ? '#f43f5e' : '#a855f7';
+
+                    return (
+                      <g key={`arc-${tr.ballId}`} opacity={replaySimulation ? 0.65 : 0.96}>
+                        <polyline
+                          points={liftedPtsStr}
+                          fill="none"
+                          stroke={arcHalo}
+                          strokeOpacity={0.48}
+                          strokeWidth={7.2 * (isPortrait ? 1.18 : 1)}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                        <polyline
+                          points={liftedPtsStr}
+                          fill="none"
+                          stroke={arcColor}
+                          strokeWidth={3.4 * (isPortrait ? 1.18 : 1)}
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </g>
+                    );
+                  })}
+
+                {/* Aiming Clearance Halos (Emerald CLEAR ✓ / Rose CLIP!), Apex Height Badge & First-Contact Ghost Ball */}
+                {!replaySimulation && liveSimPreview && (
+                  <>
+                    {(liveSimPreview.clearedBallIds ?? []).map((id) => {
+                      const b = balls.find((x) => x.id === id);
+                      if (!b) return null;
+                      const bPx = feltToTablePx({ u: b.u, v: b.v });
+                      const badgeX = bPx.x + screenUpSvg.x * (ballRadiusPx + 20 * visualScale);
+                      const badgeY = bPx.y + screenUpSvg.y * (ballRadiusPx + 20 * visualScale);
+                      return (
+                        <g key={`clear-${id}`}>
+                          <circle
+                            cx={bPx.x}
+                            cy={bPx.y}
+                            r={ballRadiusPx + 6.5}
+                            fill="rgba(52, 211, 153, 0.12)"
+                            stroke="#34d399"
+                            strokeWidth={2.6}
+                          />
+                          <g transform={`translate(${badgeX.toFixed(1)}, ${badgeY.toFixed(1)}) rotate(${counterRotateDeg})`}>
+                            <rect
+                              x={-33 * visualScale}
+                              y={-10 * visualScale}
+                              width={66 * visualScale}
+                              height={20 * visualScale}
+                              rx={10 * visualScale}
+                              fill="rgba(6, 78, 59, 0.94)"
+                              stroke="#34d399"
+                              strokeWidth={1.4}
+                            />
+                            <text
+                              x="0"
+                              y="0.5"
+                              textAnchor="middle"
+                              dominantBaseline="central"
+                              fontSize={10.5 * visualScale}
+                              fontWeight="800"
+                              fill="#a7f3d0"
+                              fontFamily="Inter, -apple-system, sans-serif"
+                            >
+                              CLEAR ✓
+                            </text>
+                          </g>
+                        </g>
+                      );
+                    })}
+
+                    {(liveSimPreview.clippedBallIds ?? []).map((id) => {
+                      const b = balls.find((x) => x.id === id);
+                      if (!b) return null;
+                      const bPx = feltToTablePx({ u: b.u, v: b.v });
+                      const badgeX = bPx.x + screenUpSvg.x * (ballRadiusPx + 20 * visualScale);
+                      const badgeY = bPx.y + screenUpSvg.y * (ballRadiusPx + 20 * visualScale);
+                      return (
+                        <g key={`clip-${id}`}>
+                          <circle
+                            cx={bPx.x}
+                            cy={bPx.y}
+                            r={ballRadiusPx + 6.5}
+                            fill="rgba(251, 113, 133, 0.16)"
+                            stroke="#fb7185"
+                            strokeWidth={2.6}
+                            strokeDasharray="5 3"
+                          />
+                          <g transform={`translate(${badgeX.toFixed(1)}, ${badgeY.toFixed(1)}) rotate(${counterRotateDeg})`}>
+                            <rect
+                              x={-26 * visualScale}
+                              y={-10 * visualScale}
+                              width={52 * visualScale}
+                              height={20 * visualScale}
+                              rx={10 * visualScale}
+                              fill="rgba(136, 19, 55, 0.94)"
+                              stroke="#fb7185"
+                              strokeWidth={1.4}
+                            />
+                            <text
+                              x="0"
+                              y="0.5"
+                              textAnchor="middle"
+                              dominantBaseline="central"
+                              fontSize={10.5 * visualScale}
+                              fontWeight="800"
+                              fill="#fecdd3"
+                              fontFamily="Inter, -apple-system, sans-serif"
+                            >
+                              CLIP!
+                            </text>
+                          </g>
+                        </g>
+                      );
+                    })}
+
+                    {/* Apex Height Badge at peak jump altitude */}
+                    {(liveSimPreview.peakHeightM ?? 0) > 0.008 && (() => {
+                      const cueTr = liveSimPreview.trails.find((t) => t.ballType === 'cue');
+                      if (!cueTr || cueTr.points.length === 0) return null;
+                      let peakPt = cueTr.points[0];
+                      let maxZ = peakPt.z ?? 0;
+                      for (let i = 1; i < cueTr.points.length; i++) {
+                        const z = cueTr.points[i].z ?? 0;
+                        if (z > maxZ) {
+                          maxZ = z;
+                          peakPt = cueTr.points[i];
+                        }
+                      }
+                      const pPx = feltToTablePx(peakPt);
+                      const liftPx = maxZ * pxPerM * 1.15;
+                      const ax = pPx.x + screenUpSvg.x * (liftPx + 22 * visualScale);
+                      const ay = pPx.y + screenUpSvg.y * (liftPx + 22 * visualScale);
+                      const ballsHigh = (liveSimPreview.peakHeightM! / tableSpec.ballDiameterM).toFixed(1);
+                      const label = `↑ ${ballsHigh} balls`;
+                      const bw = Math.max(70, label.length * 7.2) * visualScale;
+                      const bh = 21 * visualScale;
+                      return (
+                        <g transform={`translate(${ax.toFixed(1)}, ${ay.toFixed(1)}) rotate(${counterRotateDeg})`}>
+                          <rect
+                            x={-bw / 2}
+                            y={-bh / 2}
+                            width={bw}
+                            height={bh}
+                            rx={bh / 2}
+                            fill="rgba(24, 16, 42, 0.94)"
+                            stroke="#a855f7"
+                            strokeWidth={1.5}
+                          />
+                          <text
+                            x="0"
+                            y="0.5"
+                            textAnchor="middle"
+                            dominantBaseline="central"
+                            fontSize={10.8 * visualScale}
+                            fontWeight="800"
+                            fill="#e9d5ff"
+                            fontFamily="Inter, -apple-system, sans-serif"
+                          >
+                            {label}
+                          </text>
+                        </g>
+                      );
+                    })()}
+
+                    {/* First-Contact Ghost Ball Outline & Cut-Angle Pill */}
+                    {firstContactGhost && (
+                      <g>
+                        <circle
+                          cx={firstContactGhost.ghostPx.x}
+                          cy={firstContactGhost.ghostPx.y}
+                          r={ballRadiusPx}
+                          fill="rgba(255, 255, 255, 0.1)"
+                          stroke="rgba(255, 255, 255, 0.72)"
+                          strokeWidth={1.9}
+                          strokeDasharray="4 3"
+                        />
+                        <circle
+                          cx={firstContactGhost.contactPx.x}
+                          cy={firstContactGhost.contactPx.y}
+                          r={3.2}
+                          fill="#ffffff"
+                          stroke="#090b0f"
+                          strokeWidth={1}
+                        />
+                        {firstContactGhost.cutDeg !== null && firstContactGhost.cutDeg <= 88 && (
+                          <g
+                            transform={`translate(${firstContactGhost.badgePx.x.toFixed(1)}, ${firstContactGhost.badgePx.y.toFixed(1)}) rotate(${counterRotateDeg})`}
+                          >
+                            <rect
+                              x={-21 * visualScale}
+                              y={-9.5 * visualScale}
+                              width={42 * visualScale}
+                              height={19 * visualScale}
+                              rx={9.5 * visualScale}
+                              fill="rgba(9, 11, 15, 0.88)"
+                              stroke="rgba(255, 255, 255, 0.35)"
+                              strokeWidth={1.2}
+                            />
+                            <text
+                              x="0"
+                              y="0.5"
+                              textAnchor="middle"
+                              dominantBaseline="central"
+                              fontSize={10.5 * visualScale}
+                              fontWeight="800"
+                              fill="#f8fafc"
+                              fontFamily="Inter, -apple-system, sans-serif"
+                            >
+                              {firstContactGhost.cutDeg}°
+                            </text>
+                          </g>
+                        )}
+                      </g>
+                    )}
+                  </>
+                )}
+
+                {/* Pass 2a: Grounded Soft Elliptical Drop Shadows for Airborne Balls */}
+                {airborneBalls.map((ball) => {
+                  const z = ball.z ?? 0;
+                  const px = feltToTablePx({ u: ball.u, v: ball.v });
+                  const liftPx = z * pxPerM * 1.15;
+                  const sx = px.x + shadowDownSvg.x * liftPx * 0.25;
+                  const sy = px.y + shadowDownSvg.y * liftPx * 0.25;
+                  const shadowRx = ballRadiusPx * Math.max(0.55, 1 - z * 2.8);
+                  const shadowRy = shadowRx * 0.78;
+                  const shadowOpacity = Math.max(0.14, 0.44 - z * 2.2);
+                  return (
+                    <ellipse
+                      key={`air-shadow-${ball.id}`}
+                      cx={sx}
+                      cy={sy}
+                      rx={shadowRx}
+                      ry={shadowRy}
+                      fill="#000000"
+                      fillOpacity={shadowOpacity}
+                    />
+                  );
+                })}
+
+                {/* Pass 2b: Elevated Airborne Balls (sorted by z ascending, unclipped over balls & rails!) */}
+                {airborneBalls.map((ball) => {
+                  const z = ball.z ?? 0;
+                  const px = feltToTablePx({ u: ball.u, v: ball.v });
+                  const liftPx = z * pxPerM * 1.15;
+                  const scale = 1 + Math.min(0.42, z / 0.48);
+                  const bx = px.x + screenUpSvg.x * liftPx;
+                  const by = px.y + screenUpSvg.y * liftPx;
+                  return (
+                    <g
+                      key={`air-ball-${ball.id}`}
+                      data-testid={`table-ball-${ball.ballType}`}
+                      transform={`translate(${bx.toFixed(1)}, ${by.toFixed(1)}) scale(${scale.toFixed(3)})`}
+                    >
+                      {/* Subtle glowing violet/sky rim halo while airborne */}
+                      <circle
+                        cx="0"
+                        cy="0"
+                        r={ballRadiusPx + 3.2}
+                        fill="none"
+                        stroke="#a855f7"
+                        strokeOpacity={0.58}
+                        strokeWidth={2.4}
+                      />
+                      <circle
+                        cx="0"
+                        cy="0"
+                        r={ballRadiusPx + 1.2}
+                        fill="none"
+                        stroke="#38bdf8"
+                        strokeOpacity={0.75}
+                        strokeWidth={1.2}
+                      />
+                      <Ball
+                        ballType={ball.ballType}
+                        radius={ballRadiusPx}
+                        ballStyle={ballStyleId}
+                        counterRotateDeg={counterRotateDeg}
+                        showShadow={false}
+                      />
+                    </g>
+                  );
+                })}
+              </g>
+            )}
 
             {/* Clean Rose Eraser Brush Ring Indicator (replaces circle-with-slash cursor!) */}
             {toolMode === 'eraser' && eraserCursorPx && !replaySimulation && (
@@ -1688,9 +2186,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     </>
                   );
 
-                  // Shadow shifts slightly more at higher cue elevation to sell 3D height
-                  const shX = 4 + (cueStickGeom.elevDeg / 80) * 10;
-                  const shY = 7 + (cueStickGeom.elevDeg / 80) * 14;
+                  // Shadow shifts more at higher cue elevation (and steeper for jump cues) to sell 3D height
+                  const jumpShadowBoost = cueStickGeom.isJumpCue ? 5 : 0;
+                  const shX = 4 + (cueStickGeom.elevDeg / 80) * 10 + jumpShadowBoost;
+                  const shY = 7 + (cueStickGeom.elevDeg / 80) * 14 + jumpShadowBoost * 1.2;
 
                   return (
                     <>
@@ -1702,7 +2201,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                         <path
                           d={`M 0 ${(-halfW(0)).toFixed(2)} L ${L.toFixed(1)} ${(-halfW(L)).toFixed(2)} Q ${(L + 4.6).toFixed(1)} 0 ${L.toFixed(1)} ${halfW(L).toFixed(2)} L 0 ${halfW(0).toFixed(2)} Z`}
                           fill="#000000"
-                          fillOpacity={0.42}
+                          fillOpacity={cueStickGeom.isJumpCue ? 0.36 : 0.42}
                         />
                       </g>
 
@@ -1710,100 +2209,151 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                       <g
                         transform={`translate(${cueStickGeom.tip.x.toFixed(1)}, ${cueStickGeom.tip.y.toFixed(1)}) rotate(${cueStickGeom.backAngleDeg.toFixed(2)})`}
                       >
-                        {/* 1. Master Blue Chalked Leather Dome Tip */}
-                        <path
-                          d={`M 0 ${(-halfW(0) + 0.6).toFixed(2)} Q -4.6 0 0 ${(halfW(0) - 0.6).toFixed(2)} L 4.5 ${halfW(4.5).toFixed(2)} L 4.5 ${(-halfW(4.5)).toFixed(2)} Z`}
-                          fill="#2563eb"
-                        />
-                        {/* Chalk powder highlight on tip */}
-                        <ellipse cx={-0.6} cy={-1.1} rx={1.8} ry={1.1} fill="#7dd3fc" fillOpacity={0.85} />
-                        {/* Layered leather tip pad */}
-                        <polygon points={poly(3.2, 5.4)} fill="#5c3a21" />
+                        {cueStickGeom.isJumpCue ? (
+                          <>
+                            {/* Phenolic Jump Cue: Bright Violet/Sky Phenolic Tip + Carbon-Black Shaft */}
+                            <path
+                              d={`M 0 ${(-halfW(0) + 0.5).toFixed(2)} Q -4.6 0 0 ${(halfW(0) - 0.5).toFixed(2)} L 5.2 ${halfW(5.2).toFixed(2)} L 5.2 ${(-halfW(5.2)).toFixed(2)} Z`}
+                              fill="#a855f7"
+                            />
+                            <ellipse cx={-0.6} cy={-1.1} rx={1.8} ry={1.1} fill="#38bdf8" fillOpacity={0.92} />
+                            {/* Carbon-black phenolic ferrule + cyan accent ring */}
+                            {section(5.2, xFerrule, '#18181b', 0.45, 0.35)}
+                            <polygon points={poly(xFerrule - 2.2, xFerrule)} fill="#38bdf8" />
+                            {/* Sleek Carbon-Fiber Jump Shaft */}
+                            {section(xFerrule, xJointStart, '#23232a', 0.36, 0.48)}
+                            <line
+                              x1={xFerrule + 2}
+                              y1={-1.4}
+                              x2={xJointStart - 2}
+                              y2={-2.0}
+                              stroke="rgba(192,132,252,0.45)"
+                              strokeWidth={1.1}
+                            />
+                            {/* Quick-Release Jump Joint with Violet Ringwork */}
+                            {section(xJointStart, xJointEnd, '#a1a1aa', 0.75, 0.4)}
+                            <polygon points={poly(xJointStart - 2.5, xJointStart)} fill="#a855f7" />
+                            <polygon points={poly(xJointEnd, xJointEnd + 2.5)} fill="#38bdf8" />
+                            {/* Textured Compact Carbon Jump Handle */}
+                            {section(xJointEnd + 2.5, xCapEnd, '#16161b', 0.28, 0.52)}
+                            <line
+                              x1={xWrapStart}
+                              y1={0}
+                              x2={xCapStart}
+                              y2={0}
+                              stroke="rgba(168,85,247,0.28)"
+                              strokeWidth={halfW(xWrapStart) * 1.35}
+                              strokeDasharray="2 2.4"
+                            />
+                            <path
+                              d={`M ${xCapEnd.toFixed(1)} ${(-halfW(xCapEnd)).toFixed(2)} L ${L.toFixed(1)} ${(-halfW(L) * 0.85).toFixed(2)} Q ${(L + 5.2).toFixed(1)} 0 ${L.toFixed(1)} ${(halfW(L) * 0.85).toFixed(2)} L ${xCapEnd.toFixed(1)} ${halfW(xCapEnd).toFixed(2)} Z`}
+                              fill="#09090b"
+                            />
+                            <polygon
+                              points={poly(5.2, xCapEnd)}
+                              fill="none"
+                              stroke="rgba(168,85,247,0.55)"
+                              strokeWidth={0.9}
+                            />
+                          </>
+                        ) : (
+                          <>
+                            {/* 1. Master Blue Chalked Leather Dome Tip */}
+                            <path
+                              d={`M 0 ${(-halfW(0) + 0.6).toFixed(2)} Q -4.6 0 0 ${(halfW(0) - 0.6).toFixed(2)} L 4.5 ${halfW(4.5).toFixed(2)} L 4.5 ${(-halfW(4.5)).toFixed(2)} Z`}
+                              fill="#2563eb"
+                            />
+                            {/* Chalk powder highlight on tip */}
+                            <ellipse cx={-0.6} cy={-1.1} rx={1.8} ry={1.1} fill="#7dd3fc" fillOpacity={0.85} />
+                            {/* Layered leather tip pad */}
+                            <polygon points={poly(3.2, 5.4)} fill="#5c3a21" />
 
-                        {/* 2. Ivory Ferrule */}
-                        {section(5.4, xFerrule, '#efedea', 0.7, 0.2)}
+                            {/* 2. Ivory Ferrule */}
+                            {section(5.4, xFerrule, '#efedea', 0.7, 0.2)}
 
-                        {/* 3. Pro-Taper Canadian Hard-Rock Maple Shaft */}
-                        {section(xFerrule, xJointStart, '#e6cb98', 0.55, 0.26)}
-                        {/* Specular shaft highlight ridge */}
-                        <line
-                          x1={xFerrule + 2}
-                          y1={-1.4}
-                          x2={xJointStart - 2}
-                          y2={-2.1}
-                          stroke="rgba(255,255,255,0.42)"
-                          strokeWidth={1.1}
-                        />
+                            {/* 3. Pro-Taper Canadian Hard-Rock Maple Shaft */}
+                            {section(xFerrule, xJointStart, '#e6cb98', 0.55, 0.26)}
+                            {/* Specular shaft highlight ridge */}
+                            <line
+                              x1={xFerrule + 2}
+                              y1={-1.4}
+                              x2={xJointStart - 2}
+                              y2={-2.1}
+                              stroke="rgba(255,255,255,0.42)"
+                              strokeWidth={1.1}
+                            />
 
-                        {/* 4. Stainless Joint Collar + Phenolic & Emerald/Gold Ringwork */}
-                        {section(xJointStart, xJointEnd, '#c2c2c9', 0.8, 0.45)}
-                        <polygon points={poly(xJointStart - 3.5, xJointStart)} fill="#18181b" />
-                        <polygon points={poly(xJointStart - 1.4, xJointStart)} fill="#34d399" />
-                        <polygon points={poly(xJointEnd, xJointEnd + 3.5)} fill="#18181b" />
-                        <polygon points={poly(xJointEnd, xJointEnd + 1.5)} fill="#fbbf24" />
+                            {/* 4. Stainless Joint Collar + Phenolic & Emerald/Gold Ringwork */}
+                            {section(xJointStart, xJointEnd, '#c2c2c9', 0.8, 0.45)}
+                            <polygon points={poly(xJointStart - 3.5, xJointStart)} fill="#18181b" />
+                            <polygon points={poly(xJointStart - 1.4, xJointStart)} fill="#34d399" />
+                            <polygon points={poly(xJointEnd, xJointEnd + 3.5)} fill="#18181b" />
+                            <polygon points={poly(xJointEnd, xJointEnd + 1.5)} fill="#fbbf24" />
 
-                        {/* 5. Glossy Ebony Forearm with Classic Flame-Maple Spliced Points */}
-                        {section(xJointEnd + 3.5, xWrapStart, '#1f1f24', 0.3, 0.5)}
-                        <polygon
-                          points={`${(xJointEnd + 9).toFixed(1)},0 ${(xWrapStart - 3).toFixed(1)},${(-halfW(xWrapStart) * 0.56).toFixed(2)} ${(xWrapStart - 3).toFixed(1)},${(halfW(xWrapStart) * 0.56).toFixed(2)}`}
-                          fill="#f5a524"
-                          fillOpacity={0.92}
-                        />
-                        {/* Center ivory diamond inlay inside forearm */}
-                        <polygon
-                          points={`${(xWrapStart - 16).toFixed(1)},0 ${(xWrapStart - 10).toFixed(1)},-2.3 ${(xWrapStart - 4).toFixed(1)},0 ${(xWrapStart - 10).toFixed(1)},2.3`}
-                          fill="#fefce8"
-                        />
+                            {/* 5. Glossy Ebony Forearm with Classic Flame-Maple Spliced Points */}
+                            {section(xJointEnd + 3.5, xWrapStart, '#1f1f24', 0.3, 0.5)}
+                            <polygon
+                              points={`${(xJointEnd + 9).toFixed(1)},0 ${(xWrapStart - 3).toFixed(1)},${(-halfW(xWrapStart) * 0.56).toFixed(2)} ${(xWrapStart - 3).toFixed(1)},${(halfW(xWrapStart) * 0.56).toFixed(2)}`}
+                              fill="#f5a524"
+                              fillOpacity={0.92}
+                            />
+                            {/* Center ivory diamond inlay inside forearm */}
+                            <polygon
+                              points={`${(xWrapStart - 16).toFixed(1)},0 ${(xWrapStart - 10).toFixed(1)},-2.3 ${(xWrapStart - 4).toFixed(1)},0 ${(xWrapStart - 10).toFixed(1)},2.3`}
+                              fill="#fefce8"
+                            />
 
-                        {/* 6. Textured Black Irish-Linen Grip Wrap */}
-                        {section(xWrapStart, xWrapEnd, '#26262b', 0.14, 0.45)}
-                        <line
-                          x1={xWrapStart + 3}
-                          y1={0}
-                          x2={xWrapEnd - 3}
-                          y2={0}
-                          stroke="rgba(255,255,255,0.14)"
-                          strokeWidth={halfW(xWrapStart) * 1.45}
-                          strokeDasharray="1.8 2.4"
-                        />
-                        {/* Wrap border trim rings */}
-                        <polygon points={poly(xWrapStart, xWrapStart + 1.8)} fill="#d4d4d8" />
-                        <polygon points={poly(xWrapEnd - 1.8, xWrapEnd)} fill="#d4d4d8" />
+                            {/* 6. Textured Black Irish-Linen Grip Wrap */}
+                            {section(xWrapStart, xWrapEnd, '#26262b', 0.14, 0.45)}
+                            <line
+                              x1={xWrapStart + 3}
+                              y1={0}
+                              x2={xWrapEnd - 3}
+                              y2={0}
+                              stroke="rgba(255,255,255,0.14)"
+                              strokeWidth={halfW(xWrapStart) * 1.45}
+                              strokeDasharray="1.8 2.4"
+                            />
+                            {/* Wrap border trim rings */}
+                            <polygon points={poly(xWrapStart, xWrapStart + 1.8)} fill="#d4d4d8" />
+                            <polygon points={poly(xWrapEnd - 1.8, xWrapEnd)} fill="#d4d4d8" />
 
-                        {/* 7. Ebony Butt Sleeve + Gold Diamond + Ivory Butt Cap + Rubber Bumper */}
-                        {section(xWrapEnd, xCapStart, '#1f1f24', 0.3, 0.5)}
-                        <polygon
-                          points={`${(xWrapEnd + (xCapStart - xWrapEnd) * 0.25).toFixed(1)},0 ${(xWrapEnd + (xCapStart - xWrapEnd) * 0.52).toFixed(1)},-2.7 ${(xWrapEnd + (xCapStart - xWrapEnd) * 0.78).toFixed(1)},0 ${(xWrapEnd + (xCapStart - xWrapEnd) * 0.52).toFixed(1)},2.7`}
-                          fill="#fbbf24"
-                        />
-                        {section(xCapStart, xCapEnd, '#efedea', 0.7, 0.2)}
-                        {/* Rounded rubber bumper */}
-                        <path
-                          d={`M ${xCapEnd.toFixed(1)} ${(-halfW(xCapEnd)).toFixed(2)} L ${L.toFixed(1)} ${(-halfW(L) * 0.85).toFixed(2)} Q ${(L + 5.2).toFixed(1)} 0 ${L.toFixed(1)} ${(halfW(L) * 0.85).toFixed(2)} L ${xCapEnd.toFixed(1)} ${halfW(xCapEnd).toFixed(2)} Z`}
-                          fill="#18181b"
-                        />
-                        {/* Crisp overall top rim outline for legibility on dark cloth */}
-                        <polygon
-                          points={poly(5.4, xCapEnd)}
-                          fill="none"
-                          stroke="rgba(0,0,0,0.45)"
-                          strokeWidth={0.85}
-                        />
+                            {/* 7. Ebony Butt Sleeve + Gold Diamond + Ivory Butt Cap + Rubber Bumper */}
+                            {section(xWrapEnd, xCapStart, '#1f1f24', 0.3, 0.5)}
+                            <polygon
+                              points={`${(xWrapEnd + (xCapStart - xWrapEnd) * 0.25).toFixed(1)},0 ${(xWrapEnd + (xCapStart - xWrapEnd) * 0.52).toFixed(1)},-2.7 ${(xWrapEnd + (xCapStart - xWrapEnd) * 0.78).toFixed(1)},0 ${(xWrapEnd + (xCapStart - xWrapEnd) * 0.52).toFixed(1)},2.7`}
+                              fill="#fbbf24"
+                            />
+                            {section(xCapStart, xCapEnd, '#efedea', 0.7, 0.2)}
+                            {/* Rounded rubber bumper */}
+                            <path
+                              d={`M ${xCapEnd.toFixed(1)} ${(-halfW(xCapEnd)).toFixed(2)} L ${L.toFixed(1)} ${(-halfW(L) * 0.85).toFixed(2)} Q ${(L + 5.2).toFixed(1)} 0 ${L.toFixed(1)} ${(halfW(L) * 0.85).toFixed(2)} L ${xCapEnd.toFixed(1)} ${halfW(xCapEnd).toFixed(2)} Z`}
+                              fill="#18181b"
+                            />
+                            {/* Crisp overall top rim outline for legibility on dark cloth */}
+                            <polygon
+                              points={poly(5.4, xCapEnd)}
+                              fill="none"
+                              stroke="rgba(0,0,0,0.45)"
+                              strokeWidth={0.85}
+                            />
+                          </>
+                        )}
                       </g>
 
-                      {/* Elevated Massé Angle Micro-Badge on Cue when elevated > 12° */}
-                      {cueStickGeom.elevDeg > 12 && (
+                      {/* Elevated Jump / Massé Angle Micro-Badge on Cue when elevated > 12° or Jump Mode */}
+                      {(cueStickGeom.elevDeg > 12 || cueStickGeom.isJumpCue) && (
                         <g
-                          transform={`translate(${cueStickGeom.tip.x.toFixed(1)}, ${(cueStickGeom.tip.y - 26 * visualScale).toFixed(1)}) rotate(${counterRotateDeg})`}
+                          transform={`translate(${(cueStickGeom.tip.x + screenUpSvg.x * 26 * visualScale).toFixed(1)}, ${(cueStickGeom.tip.y + screenUpSvg.y * 26 * visualScale).toFixed(1)}) rotate(${counterRotateDeg})`}
                         >
                           <rect
-                            x={-26 * visualScale}
+                            x={(cueStickGeom.isJumpCue ? -40 : -26) * visualScale}
                             y={-11 * visualScale}
-                            width={52 * visualScale}
+                            width={(cueStickGeom.isJumpCue ? 80 : 52) * visualScale}
                             height={22 * visualScale}
                             rx={11 * visualScale}
-                            fill="rgba(9, 11, 15, 0.9)"
-                            stroke="#fbbf24"
+                            fill={cueStickGeom.isJumpCue ? 'rgba(28, 16, 48, 0.94)' : 'rgba(9, 11, 15, 0.9)'}
+                            stroke={cueStickGeom.isJumpCue ? '#a855f7' : '#fbbf24'}
                             strokeWidth={1.5}
                           />
                           <text
@@ -1811,12 +2361,14 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                             y="0.5"
                             textAnchor="middle"
                             dominantBaseline="central"
-                            fontSize={11.5 * visualScale}
+                            fontSize={11 * visualScale}
                             fontWeight="800"
-                            fill="#fde68a"
+                            fill={cueStickGeom.isJumpCue ? '#e9d5ff' : '#fde68a'}
                             fontFamily="Inter, -apple-system, sans-serif"
                           >
-                            {Math.round(cueStickGeom.elevDeg)}°
+                            {cueStickGeom.isJumpCue
+                              ? `JUMP ${Math.round(cueStickGeom.elevDeg)}°`
+                              : `${Math.round(cueStickGeom.elevDeg)}°`}
                           </text>
                         </g>
                       )}

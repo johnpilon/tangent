@@ -49,6 +49,14 @@ export interface DetectedBall {
   v: number;
   confidence: number;
   meanRgb: [number, number, number];
+  /**
+   * How well this detection matches every pool ball identity (0 = best match, < 35 plausible,
+   * > 55 clear mismatch). Lets AR tell "probably the 15 seen at a glancing angle" from
+   * "definitely the 8".
+   */
+  typeCosts?: Partial<Record<BallType, number>>;
+  /** 0..1: how much the ball shows the two-tone look of a stripe */
+  isStripeLikelihood?: number;
 }
 
 export interface DrillScanGrade {
@@ -1315,6 +1323,11 @@ export interface BallTone {
    * from above, so a white ball is bright up there; a dark band or a dark body is not.
    */
   darkTopFrac: number;
+  /**
+   * Share of the ball's lit pixels that are clearly coloured (not white/cream, not cloth). Even a
+   * pale tan or pink band seen cap-on shows here; a cue ball barely registers.
+   */
+  colourFrac: number;
   /** Raw samples laid out around the ball, for the stripe test (which needs the cue ball's white first) */
   px: {
     h: Float32Array;
@@ -1555,6 +1568,20 @@ function summariseBallColour(
     if (ring[i + 2] < vHi * 0.6) continue;
     addSample(ring[i], ring[i + 1], ring[i + 2], ring[i + 3], ring[i + 4]);
   }
+  // Clearly coloured share of the lit ball (cloth caught at the edge doesn't count)
+  let litCount = 0;
+  let colourCount = 0;
+  const countColour = (hh: number, sv: number, vv: number) => {
+    if (vv < vHi * 0.4) return;
+    litCount++;
+    if (sv < 0.34) return;
+    if (clothHue !== undefined && hueDiff(hh, clothHue) < 22) return;
+    colourCount++;
+  };
+  for (let i = 0; i < n; i++) countColour(hs[i], ss[i], vs[i]);
+  for (let i = 0; i + 4 < ring.length; i += 5) countColour(ring[i], ring[i + 1], ring[i + 2]);
+  const colourFrac = litCount >= 8 ? colourCount / litCount : 0;
+
   litS.sort((a, b) => a - b);
   const m = Math.max(1, litS.length);
   const sMed = litS[m >> 1] ?? 0;
@@ -1673,6 +1700,7 @@ function summariseBallColour(
     rimColourFrac,
     vHi,
     darkTopFrac,
+    colourFrac,
     px: {
       h: Float32Array.from(pxH),
       s: Float32Array.from(pxS),
@@ -1869,7 +1897,12 @@ function assignMinCost(cost: number[][]): number[] {
 function namePoolBallsByTone(
   cands: readonly RawCandidate[],
   clothV: number | undefined
-): { types: Array<BallType | null>; conf: number[] } | null {
+): {
+  types: Array<BallType | null>;
+  conf: number[];
+  typeCosts: Array<Partial<Record<BallType, number>>>;
+  stripe: number[];
+} | null {
   if (cands.some((c) => !c.tone)) return null;
   const tones = cands.map((c) => c.tone!);
   const n = cands.length;
@@ -1889,15 +1922,21 @@ function namePoolBallsByTone(
   }
 
   // Cue ball: the least colourful ball (white, or cream under warm light)
+  const cueExcluded = (t: BallTone) =>
+    t.sHi >= 0.64 ||
+    t.sMed >= 0.55 ||
+    t.rimColourFrac >= 0.12 ||
+    // A pale tan or pink band (a TV-set 15 or 12 seen cap-on) is still clearly coloured
+    t.colourFrac >= 0.14 ||
+    // A white ball is bright all over its top. Dark up there means a dark band (a stripe seen
+    // cap-on) or a dark body with its white number circle towards the camera.
+    t.darkTopFrac >= 0.08;
   let cue = -1;
   let cueScore = Infinity;
   for (let i = 0; i < n; i++) {
     if (i === eight) continue;
     const t = tones[i];
-    if (t.sHi >= 0.64 || t.sMed >= 0.55 || t.rimColourFrac >= 0.12) continue;
-    // A white ball is bright all over its top. Dark up there means a dark band (a stripe seen
-    // cap-on) or a dark body with its white number circle towards the camera.
-    if (t.darkTopFrac >= 0.08) continue;
+    if (cueExcluded(t)) continue;
     // Least colourful wins; between two near-white balls the brighter one is the cue
     const score = t.sHi - 0.25 * t.vMed + t.rimColourFrac + 1.5 * t.darkTopFrac;
     if (cue < 0 || score < cueScore) {
@@ -1911,38 +1950,45 @@ function namePoolBallsByTone(
   }
   const white = cue >= 0 ? { s: tones[cue].sMed, hue: tones[cue].hue } : null;
 
+  const labels: Array<{ type: BallType; stripe: boolean; proto: number }> = [];
+  POOL_TONE_PROTOS.forEach((pr, k) => {
+    labels.push({ type: pr.solid, stripe: false, proto: k });
+    labels.push({ type: pr.stripe, stripe: true, proto: k });
+  });
+
   const rest: number[] = [];
   for (let i = 0; i < n; i++) if (types[i] === null) rest.push(i);
+
+  // Brightness reference for the coloured balls, so exposure cancels out. With several coloured
+  // balls they are compared with each other; with only one or two the cloth is the reference.
+  const vTops = rest.map((i) => tones[i].vTop).sort((a, b) => a - b);
+  const vRef =
+    rest.length >= 3
+      ? vTops[Math.floor(vTops.length * 0.6)]
+      : clothV !== undefined && clothV > 0.05
+        ? Math.max(0.35, Math.min(1.05, clothV * 1.85))
+        : 0.92;
+
+  const stripe = tones.map((t) => stripeScore(t, white));
+  const numberedCosts = (i: number): number[] => {
+    const t = tones[i];
+    const stripey = stripe[i];
+    const vRel = t.vTop / vRef;
+    return labels.map((lab) => {
+      let best = Infinity;
+      for (const look of POOL_TONE_PROTOS[lab.proto].looks) {
+        const d =
+          hueDiff(t.hue, look.h) * 1.3 + Math.abs(t.sTop - look.s) * 26 + Math.abs(vRel - look.v) * 22;
+        if (d < best) best = d;
+      }
+      // Soft, so two balls of one colour sort themselves: the whiter one takes the stripe
+      return best + 34 * (lab.stripe ? 1 - stripey : stripey);
+    });
+  };
+  const allCosts = tones.map((_, i) => numberedCosts(i));
+
   if (rest.length > 0) {
-    // Brightness relative to the other coloured balls (so exposure cancels out)
-    const vTops = rest.map((i) => tones[i].vTop).sort((a, b) => a - b);
-    const vRef = rest.length >= 3 ? vTops[Math.floor(vTops.length * 0.6)] : 0;
-
-    const labels: Array<{ type: BallType; stripe: boolean; proto: number }> = [];
-    POOL_TONE_PROTOS.forEach((pr, k) => {
-      labels.push({ type: pr.solid, stripe: false, proto: k });
-      labels.push({ type: pr.stripe, stripe: true, proto: k });
-    });
-
-    const cost = rest.map((i) => {
-      const t = tones[i];
-      const stripey = stripeScore(t, white);
-      // With too few balls to compare, fall back to plain brightness
-      const vRel = vRef > 0 ? t.vTop / vRef : t.vTop / 0.92;
-      return labels.map((lab) => {
-        let best = Infinity;
-        for (const look of POOL_TONE_PROTOS[lab.proto].looks) {
-          const d =
-            hueDiff(t.hue, look.h) * 1.3 +
-            Math.abs(t.sTop - look.s) * 26 +
-            Math.abs(vRel - look.v) * 22;
-          if (d < best) best = d;
-        }
-        // Soft, so two balls of one colour sort themselves: the whiter one takes the stripe
-        return best + 34 * (lab.stripe ? 1 - stripey : stripey);
-      });
-    });
-
+    const cost = rest.map((i) => allCosts[i]);
     if (rest.length <= labels.length) {
       const picked = assignMinCost(cost);
       rest.forEach((i, row) => {
@@ -1963,7 +2009,33 @@ function namePoolBallsByTone(
     }
   }
 
-  return { types, conf };
+  // Full identity costs for every detection (relative: the best-fitting identity scores 0)
+  const typeCosts = tones.map((t, i) => {
+    const raw: Partial<Record<BallType, number>> = {};
+    labels.forEach((lab, col) => {
+      raw[lab.type] = allCosts[i][col];
+    });
+    // Cue: white all over, bright on top, no coloured band anywhere
+    raw.cue =
+      Math.max(0, t.sHi - 0.26) * 120 +
+      t.rimColourFrac * 160 +
+      t.colourFrac * 170 +
+      t.darkTopFrac * 320 +
+      (cueExcluded(t) ? 30 : 0);
+    // 8: far darker than the cloth, and not a coloured body
+    const darkness = clothV !== undefined ? t.vMed / Math.max(0.08, clothV) : t.vMed / 0.45;
+    raw['8'] =
+      Math.max(0, darkness - 0.4) * 95 + Math.max(0, t.colourFrac - 0.2) * 60 + stripe[i] * 20;
+    // The identity actually given gets the benefit of the doubt
+    const given = types[i];
+    if (given) raw[given] = Math.min(raw[given] ?? Infinity, Math.min(...Object.values(raw)));
+    const min = Math.min(...Object.values(raw));
+    const out: Partial<Record<BallType, number>> = {};
+    for (const [k, v] of Object.entries(raw)) out[k as BallType] = Math.round(Math.max(0, v - min));
+    return out;
+  });
+
+  return { types, conf, typeCosts, stripe };
 }
 
 /**
@@ -2003,6 +2075,8 @@ export function classifyBallCandidates(
           v: Number(uv.v.toFixed(4)),
           confidence: Number(named.conf[i].toFixed(2)),
           meanRgb: c.meanRgb,
+          typeCosts: named.typeCosts[i],
+          isStripeLikelihood: Number(named.stripe[i].toFixed(2)),
         };
       });
     }
@@ -2392,6 +2466,20 @@ export function gradeDrillOutcome(
   );
 
   if (!cueBall) {
+    if (step.expectCueScratch && objectBallPocketed) {
+      return {
+        verdict: 'perfect',
+        title: 'Follow-In Made!',
+        detail: 'Object ball pocketed and cue ball followed cleanly into the pocket!',
+        distanceInches: null,
+        distanceBallWidths: null,
+        objectBallPocketed,
+        cueBallFound: false,
+        cueFelt: null,
+        targetCenter: targetZone ? targetZone.center : null,
+        passed: true,
+      };
+    }
     return {
       verdict: 'scratch',
       title: 'Scratch Detected',

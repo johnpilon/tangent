@@ -119,24 +119,33 @@ describe('ball-placement physics', () => {
 });
 
 describe('ghost ball & 90-degree tangent geometry', () => {
-  it('places ghost ball exactly 2*R behind object ball and perpendicular tangent line', () => {
+  it('places ghost ball exactly 2*R behind object ball (true meters) with a perpendicular tangent line', () => {
     const obj = diamond(5, 2);
     const target = TABLE_ARTWORK.pockets[2].aimFelt; // top-right
     const cue = diamond(2, 2);
     const g = computeGhostBallGeometry(obj, target, '8ft', cue);
-    const r = getBallRadiusPx('8ft');
+    const spec = TABLE_SIZES['8ft'];
+    // Artwork pixels -> physical meters on the bed (the felt artwork is not exactly 2:1)
+    const toM = (p: { x: number; y: number }) => {
+      const f = tablePxToFelt(p);
+      return { x: f.u * spec.bedWidthM, y: f.v * spec.bedHeightM };
+    };
+    const o = toM(g.objectPx);
+    const gh = toM(g.ghostPx);
+    const tg = toM(g.targetPx);
+    const ta = toM(g.tangentA);
+    const tb = toM(g.tangentB);
 
-    // Distance between object ball and ghost ball must be exactly 2*R
-    const dGhost = Math.hypot(g.objectPx.x - g.ghostPx.x, g.objectPx.y - g.ghostPx.y);
-    expect(dGhost).toBeCloseTo(r * 2, 2);
+    // Distance between object ball and ghost ball must be exactly one ball diameter
+    expect(Math.hypot(o.x - gh.x, o.y - gh.y)).toBeCloseTo(spec.ballDiameterM, 4);
 
     // Tangent line must be strictly orthogonal (dot product == 0) to object->pocket vector
-    const ox = g.targetPx.x - g.objectPx.x;
-    const oy = g.targetPx.y - g.objectPx.y;
-    const tx = g.tangentB.x - g.tangentA.x;
-    const ty = g.tangentB.y - g.tangentA.y;
+    const ox = tg.x - o.x;
+    const oy = tg.y - o.y;
+    const tx = tb.x - ta.x;
+    const ty = tb.y - ta.y;
     const dot = (ox * tx + oy * ty) / (Math.hypot(ox, oy) * Math.hypot(tx, ty));
-    expect(Math.abs(dot)).toBeLessThan(1e-5);
+    expect(Math.abs(dot)).toBeLessThan(1e-4);
     expect(g.cutAngleDeg).not.toBeNull();
   });
 });
@@ -988,5 +997,383 @@ describe('Phase 5: Live 3D AR Pose, Ball-Height Parallax & Real-Time Spot Verifi
     expect(jump2.jumped).toBe(false); // 2nd consecutive frame relocks smoothly!
     expect(jump2.relocked).toBe(true);
     expect(jump2.corners[0].x).toBe(240);
+  });
+});
+
+describe('cloth speed presets', () => {
+  const lag = (clothSpeedId: 'fast' | 'medium' | 'slow') =>
+    simulateShot({
+      balls: [{ id: 'cue', ballType: 'cue', u: 0.1, v: 0.5 }],
+      aimTargetFelt: { u: 0.9, v: 0.5 },
+      cueTip: { tipX: 0, tipY: 0, speed: 1, enabled: true },
+      tableSizeId: '9ft',
+      tableBrandId: 'brunswick',
+      clothSpeedId,
+    });
+
+  it('the same stroke rolls furthest on fast cloth and shortest on slow cloth', () => {
+    const spec = TABLE_SIZES['9ft'];
+    const dist = (r: ReturnType<typeof lag>) => (r.finalBalls[0].u - 0.1) * spec.bedWidthM;
+    const fast = lag('fast');
+    const medium = lag('medium');
+    const slow = lag('slow');
+    for (const r of [fast, medium, slow]) {
+      expect(r.settled).toBe(true);
+      expect(r.pocketed).toHaveLength(0);
+    }
+    expect(dist(fast)).toBeGreaterThan(dist(medium) * 1.2);
+    expect(dist(medium)).toBeGreaterThan(dist(slow) * 1.2);
+    // Default cloth is medium
+    const dflt = simulateShot({
+      balls: [{ id: 'cue', ballType: 'cue', u: 0.1, v: 0.5 }],
+      aimTargetFelt: { u: 0.9, v: 0.5 },
+      cueTip: { tipX: 0, tipY: 0, speed: 1, enabled: true },
+      tableSizeId: '9ft',
+      tableBrandId: 'brunswick',
+    });
+    expect(dflt.finalBalls[0].u).toBeCloseTo(medium.finalBalls[0].u, 5);
+  });
+
+  it('slow cloth grabs draw spin sooner: the same draw shot pulls back less', () => {
+    const drawBack = (clothSpeedId: 'fast' | 'slow') => {
+      const r = simulateShot({
+        balls: [
+          { id: 'cue', ballType: 'cue', u: 0.3, v: 0.5 },
+          { id: 'o', ballType: '1', u: 0.6, v: 0.5 },
+        ],
+        aimTargetFelt: { u: 0.6, v: 0.5 },
+        cueTip: { tipX: 0, tipY: -0.5, speed: 3, enabled: true },
+        tableSizeId: '9ft',
+        tableBrandId: 'brunswick',
+        clothSpeedId,
+      });
+      return 0.6 - r.finalBalls.find((b) => b.id === 'cue')!.u;
+    };
+    expect(drawBack('fast')).toBeGreaterThan(drawBack('slow') + 0.03);
+  });
+});
+
+describe('true 3D jump shots', () => {
+  const spec = TABLE_SIZES['8ft'];
+  const jumpTip = (speedFine: number, elevationDeg: number) => ({
+    tipX: 0,
+    tipY: 0,
+    speed: Math.round(speedFine) as 3 | 4,
+    speedFine,
+    elevationDeg,
+    shotMode: 'jump' as const,
+    enabled: true,
+  });
+
+  it('a 45 degree jump stroke lifts the cue ball 6.5-9.5 cm and lands it about half a metre on', () => {
+    const res = simulateShot({
+      balls: [{ id: 'cue', ballType: 'cue', u: 0.3, v: 0.5 }],
+      aimTargetFelt: { u: 0.8, v: 0.5 },
+      cueTip: jumpTip(3.6, 45),
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    expect(res.peakHeightM!).toBeGreaterThan(0.065);
+    expect(res.peakHeightM!).toBeLessThan(0.095);
+    expect(res.soundEvents![0].kind).toBe('jump-cue');
+    expect(res.soundEvents!.some((e) => e.kind === 'slate-bounce')).toBe(true);
+    const firstLanding = res.landingPoints![0];
+    const flight = (firstLanding.u - 0.3) * spec.bedWidthM;
+    expect(flight).toBeGreaterThan(0.45);
+    expect(flight).toBeLessThan(0.65);
+    // The flight is in the keyframes and trail
+    expect(res.frames.some((f) => (f.balls[0].z ?? 0) > 0.05)).toBe(true);
+    expect(res.trails[0].points.some((p) => (p.z ?? 0) > 0.05)).toBe(true);
+    expect(res.jumpedOffTable).toBe(false);
+  });
+
+  it('a level stroke never leaves the cloth, even in jump mode below the jump angle', () => {
+    for (const cueTip of [
+      { tipX: 0, tipY: 0, speed: 4 as const, elevationDeg: 45, enabled: true },
+      { ...jumpTip(4, 8) },
+    ]) {
+      const res = simulateShot({
+        balls: [{ id: 'cue', ballType: 'cue', u: 0.3, v: 0.5 }],
+        aimTargetFelt: { u: 0.8, v: 0.5 },
+        cueTip,
+        tableSizeId: '8ft',
+        tableBrandId: 'brunswick',
+      });
+      expect(res.peakHeightM).toBe(0);
+      expect(res.landingPoints).toHaveLength(0);
+    }
+  });
+
+  it('clears a ball blocking the line and strikes the object ball beyond it', () => {
+    const blocker = 0.3 + 0.25 / spec.bedWidthM;
+    const res = simulateShot({
+      balls: [
+        { id: 'cue', ballType: 'cue', u: 0.3, v: 0.5 },
+        { id: 'blk', ballType: '8', u: blocker, v: 0.5 },
+        { id: 'tgt', ballType: '1', u: 0.3 + 0.75 / spec.bedWidthM, v: 0.5 },
+      ],
+      aimTargetFelt: { u: 0.8, v: 0.5 },
+      cueTip: jumpTip(3.6, 45),
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    expect(res.clearedBallIds).toContain('blk');
+    expect(res.clippedBallIds).not.toContain('blk');
+    expect(res.firstContactBallId).toBe('tgt');
+  });
+
+  it('a jump too close to the blocker clips it on the way up', () => {
+    const res = simulateShot({
+      balls: [
+        { id: 'cue', ballType: 'cue', u: 0.3, v: 0.5 },
+        { id: 'blk', ballType: '8', u: 0.3 + 0.08 / spec.bedWidthM, v: 0.5 },
+      ],
+      aimTargetFelt: { u: 0.8, v: 0.5 },
+      cueTip: jumpTip(3.6, 45),
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    expect(res.firstContactBallId).toBe('blk');
+    expect(res.clippedBallIds).toContain('blk');
+    expect(res.clearedBallIds).not.toContain('blk');
+  });
+
+  it('a big jump into a nearby rail sails off the table: a foul', () => {
+    const res = simulateShot({
+      balls: [{ id: 'cue', ballType: 'cue', u: 0.9, v: 0.5 }],
+      aimTargetFelt: { u: 1, v: 0.5 },
+      cueTip: jumpTip(4.5, 50),
+      tableSizeId: '8ft',
+      tableBrandId: 'brunswick',
+    });
+    expect(res.jumpedOffTable).toBe(true);
+    expect(res.scratched).toBe(true);
+    expect(res.finalBalls).toHaveLength(0);
+    expect(res.soundEvents!.some((e) => e.kind === 'rail-foul')).toBe(true);
+    expect(res.frames[res.frames.length - 1].balls[0].offTable).toBe(true);
+  });
+});
+
+describe('metric aiming, pockets and spin transfer', () => {
+  const spec = TABLE_SIZES['8ft'];
+  const W = spec.bedWidthM;
+  const H = spec.bedHeightM;
+  const R = spec.ballDiameterM / 2;
+
+  it('aiming at the ghost ball pockets cuts from straight-in to 70 degrees', () => {
+    const obj = { u: 0.75, v: 0.3 };
+    const pocket = TABLE_ARTWORK.pockets[2].aimFelt; // top-right
+    const ghost = tablePxToFelt(computeGhostBallGeometry(obj, pocket, '8ft').ghostPx);
+    const lineAngle = Math.atan2((pocket.v - obj.v) * H, (pocket.u - obj.u) * W);
+    for (const cut of [0, 30, 45, 60, 70]) {
+      const a = lineAngle + (cut * Math.PI) / 180;
+      const cue = {
+        u: (ghost.u * W - Math.cos(a) * 0.5) / W,
+        v: (ghost.v * H - Math.sin(a) * 0.5) / H,
+      };
+      const res = simulateShot({
+        balls: [
+          { id: 'cue', ballType: 'cue', ...cue },
+          { id: 'o', ballType: '1', ...obj },
+        ],
+        aimTargetFelt: ghost,
+        cueTip: { tipX: 0, tipY: 0, speed: 3, elevationDeg: 0, enabled: true },
+        tableSizeId: '8ft',
+        tableBrandId: 'brunswick',
+      });
+      expect(`${cut}: ${res.pocketed.find((p) => p.id === 'o')?.pocketId}`).toBe(`${cut}: top-right`);
+    }
+  });
+
+  it('a ball rolling along a long rail runs straight past the side pocket', () => {
+    for (const v of [R / H, 1 - R / H]) {
+      for (const speedFine of [1, 1.3, 2, 3]) {
+        const res = simulateShot({
+          balls: [{ id: 'cue', ballType: 'cue', u: 0.3, v }],
+          aimTargetFelt: { u: 0.9, v },
+          cueTip: { tipX: 0, tipY: 0, speed: 2, speedFine, enabled: true },
+          tableSizeId: '8ft',
+          tableBrandId: 'brunswick',
+        });
+        expect(res.pocketed.filter((p) => p.pocketId.endsWith('middle'))).toHaveLength(0);
+      }
+    }
+  });
+
+  it('drops balls aimed into every pocket and never strands one in a pocket mouth', () => {
+    const pockets = TABLE_ARTWORK.pockets;
+    let dropped = 0;
+    for (const p of pockets) {
+      for (const speedFine of [1, 1.4, 2.5]) {
+        for (const off of [-0.02, 0, 0.02]) {
+          // Start 60 cm out from the pocket's aim point on a line through the table centre
+          const dx = (0.5 - p.aimFelt.u) * W;
+          const dy = (0.5 - p.aimFelt.v) * H;
+          const len = Math.hypot(dx, dy);
+          const start = {
+            u: p.aimFelt.u + ((dx / len) * 0.6 - (dy / len) * off) / W,
+            v: p.aimFelt.v + ((dy / len) * 0.6 + (dx / len) * off) / H,
+          };
+          const res = simulateShot({
+            balls: [{ id: 'cue', ballType: 'cue', ...start }],
+            aimTargetFelt: { u: p.aimFelt.u - (dy / len) * off / W, v: p.aimFelt.v + (dx / len) * off / H },
+            cueTip: { tipX: 0, tipY: 0, speed: 2, speedFine, enabled: true },
+            tableSizeId: '8ft',
+            tableBrandId: 'brunswick',
+          });
+          if (off === 0) {
+            expect(`${p.id} @ ${speedFine}: ${res.pocketed[0]?.pocketId}`).toBe(`${p.id} @ ${speedFine}: ${p.id}`);
+          }
+          if (res.pocketed.length) dropped++;
+          // Whatever happens, nothing rests with its centre past a cushion line
+          for (const b of res.finalBalls) {
+            expect(b.u * W).toBeGreaterThanOrEqual(R - 1e-4);
+            expect(b.u * W).toBeLessThanOrEqual(W - R + 1e-4);
+            expect(b.v * H).toBeGreaterThanOrEqual(R - 1e-4);
+            expect(b.v * H).toBeLessThanOrEqual(H - R + 1e-4);
+          }
+        }
+      }
+    }
+    expect(dropped).toBeGreaterThanOrEqual(pockets.length * 3);
+  });
+
+  it('right english squirts the cue ball a little left of the aim line, even at touch speed', () => {
+    for (const speed of [1, 3] as const) {
+      const res = simulateShot({
+        balls: [{ id: 'cue', ballType: 'cue', u: 0.2, v: 0.5 }],
+        aimTargetFelt: { u: 0.8, v: 0.5 },
+        cueTip: { tipX: 0.6, tipY: 0, speed, elevationDeg: 0, enabled: true },
+        tableSizeId: '8ft',
+        tableBrandId: 'brunswick',
+        maxSeconds: 0.2,
+      });
+      const f = res.frames[res.frames.length - 1].balls[0];
+      // Heading +u: "left" of the shooter is up the screen (smaller v)
+      expect(f.v).toBeLessThan(0.5 - 0.001);
+    }
+  });
+
+  it('outside english cancels cut-induced throw and inside english adds to it', () => {
+    const throwAngle = (tipX: number, cutDeg: number) => {
+      const th = (cutDeg * Math.PI) / 180;
+      const cx = 0.8;
+      const cy = 0.5;
+      const gx = cx + 0.03;
+      const ox = gx + 2 * R * Math.cos(th);
+      const oy = cy + 2 * R * Math.sin(th);
+      const sq = 0.024 * tipX; // aim through the squirt so the contact is the same
+      const res = simulateShot({
+        balls: [
+          { id: 'cue', ballType: 'cue', u: cx / W, v: cy / H },
+          { id: 'o', ballType: '1', u: ox / W, v: oy / H },
+        ],
+        aimTargetFelt: { u: (cx + Math.cos(sq) * 0.03) / W, v: (cy + Math.sin(sq) * 0.03) / H },
+        cueTip: { tipX, tipY: 0, speed: 2, elevationDeg: 0, enabled: true },
+        tableSizeId: '8ft',
+        tableBrandId: 'brunswick',
+        maxSeconds: 0.6,
+      });
+      const o = res.frames[res.frames.length - 1].balls.find((b) => b.id === 'o')!;
+      return (Math.atan2(o.v * H - oy, o.u * W - ox) * 180) / Math.PI - cutDeg;
+    };
+    // Stun half-ball cut: thrown a couple of degrees toward the cue ball's line
+    const none30 = throwAngle(0, 30);
+    expect(none30).toBeLessThan(-1.5);
+    expect(none30).toBeGreaterThan(-4);
+    // Left english here is outside english: it gears the balls and removes the throw
+    expect(throwAngle(-0.35, 30)).toBeGreaterThan(none30 + 1.5);
+    // On a thin-angle (nearly straight) cut, inside english throws the object ball further
+    const none10 = throwAngle(0, 10);
+    expect(throwAngle(0.35, 10)).toBeLessThan(none10 - 0.3);
+  });
+
+  it('keeps balls the physics left frozen to a cushion or each other exactly where they are', () => {
+    const touching: PlacedBall[] = [
+      { id: 'a', ballType: '1', u: R / W, v: 0.4 },
+      { id: 'b', ballType: '2', u: 0.5, v: R / H },
+      { id: 'c', ballType: '3', u: 0.5, v: (R + 2 * R) / H },
+      { id: 'd', ballType: '4', u: 0.3, v: 0.6 },
+      { id: 'e', ballType: '5', u: 0.3 + (2 * R) / W, v: 0.6 },
+    ];
+    const kept = sanitizeAllBalls(touching, '8ft');
+    expect(kept).toEqual(touching);
+  });
+});
+
+describe('built-in drills on the physics engine', () => {
+  const ghostAimFor = (stepBalls: PlacedBall[]) => {
+    const obj = stepBalls.find((b) => b.ballType !== 'cue')!;
+    return { u: obj.u, v: obj.v };
+  };
+
+  it('Stop Shot Ladder: every rung pockets the 1-ball and stops in the green zone without scratching', () => {
+    const drill = BUILT_IN_DRILLS.find((d) => d.id === 'stop-shot-ladder')!;
+    drill.steps.forEach((step) => {
+      const res = simulateShot({
+        balls: step.balls,
+        aimTargetFelt: ghostAimFor(step.balls),
+        cueTip: step.cueTip,
+        tableSizeId: '8ft',
+        tableBrandId: 'brunswick',
+        clothSpeedId: 'medium',
+      });
+      expect(res.scratched, step.label).toBe(false);
+      expect(res.pocketed.map((p) => p.ballType), step.label).toEqual(['1']);
+      const grade = gradeDrillOutcome(res.finalBalls, step, '8ft');
+      expect(grade.passed, `${step.label}: ${grade.title}`).toBe(true);
+    });
+  });
+
+  it('Mighty X: dead stop and straight draw stay on the table; follow-in is graded as made', () => {
+    const drill = BUILT_IN_DRILLS.find((d) => d.id === 'mighty-x')!;
+    drill.steps.forEach((step) => {
+      const res = simulateShot({
+        balls: step.balls,
+        aimTargetFelt: ghostAimFor(step.balls),
+        cueTip: step.cueTip,
+        tableSizeId: '8ft',
+        tableBrandId: 'brunswick',
+      });
+      expect(res.pocketed.some((p) => p.ballType === '1'), step.label).toBe(true);
+      expect(res.scratched, step.label).toBe(Boolean(step.expectCueScratch));
+      const grade = gradeDrillOutcome(res.finalBalls, step, '8ft');
+      expect(grade.passed, `${step.label}: ${grade.title}`).toBe(true);
+    });
+    const followIn = drill.steps.find((s) => s.expectCueScratch)!;
+    expect(followIn.label).toMatch(/Follow In/);
+    const g = gradeDrillOutcome([], followIn, '8ft');
+    expect(g.passed).toBe(true);
+    expect(g.verdict).toBe('perfect');
+    expect(g.title).toBe('Follow-In Made!');
+    // ...while the same empty table on a normal drill is still a scratch
+    expect(gradeDrillOutcome([], drill.steps[0], '8ft').verdict).toBe('scratch');
+  });
+
+  it('no built-in drill shot scratches unless the drill asks for it', () => {
+    for (const drill of BUILT_IN_DRILLS) {
+      for (const step of drill.steps) {
+        if (step.expectCueScratch) continue;
+        const obj = step.balls.find((b) => b.ballType !== 'cue')!;
+        const line = step.guideAnnotations.find(
+          (a) => a.type === 'line' && Math.hypot(a.points[0].u - obj.u, a.points[0].v - obj.v) < 1e-3
+        );
+        const ghost = step.guideAnnotations.find((a) => a.type === 'ghost');
+        const aim =
+          ghost && ghost.type === 'ghost'
+            ? tablePxToFelt(computeGhostBallGeometry(ghost.objectPos, ghost.targetPos, '8ft').ghostPx)
+            : line && line.type === 'line'
+              ? tablePxToFelt(computeGhostBallGeometry(obj, line.points[1], '8ft').ghostPx)
+              : { u: obj.u, v: obj.v };
+        const res = simulateShot({
+          balls: step.balls,
+          aimTargetFelt: aim,
+          cueTip: step.cueTip,
+          tableSizeId: '8ft',
+          tableBrandId: 'brunswick',
+        });
+        expect(res.scratched, `${drill.name} / ${step.label}`).toBe(false);
+      }
+    }
   });
 });

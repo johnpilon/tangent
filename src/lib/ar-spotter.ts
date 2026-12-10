@@ -69,7 +69,12 @@ export const AR_TOLERANCES: Record<ArToleranceId, ArTolerancePreset> = {
   },
 };
 
-export type BallSpotStatus = 'missing' | 'close' | 'locked' | 'occluded';
+/**
+ * missing: nothing there yet; close: a ball (of the right identity) is on its way;
+ * locked: on its spot; wrong-ball: a clearly different ball sits on the spot;
+ * occluded: a hand / cue is covering the spot.
+ */
+export type BallSpotStatus = 'missing' | 'close' | 'locked' | 'wrong-ball' | 'occluded';
 
 export interface ClothColorProfile {
   r: number;
@@ -1908,11 +1913,61 @@ export function squareUpWarpedPhoto(
 
 /** A ball within this distance of an empty target is treated as "on its way" to it */
 export const AR_HOMING_RANGE_M = 0.42;
+/** With a known identity a ball is tracked toward its own spot from anywhere on the table */
+export const AR_IDENTITY_HOMING_RANGE_M = 2.6;
+/** Identity costs at or above this are a different ball, not a glancing look at the same one */
+export const AR_HARD_MISMATCH_COST = 48;
+/** Identity costs below this are close enough to count as the same ball */
+export const AR_SOFT_MATCH_COST = 36;
+/** A clearly wrong ball is only ever linked to a spot when it sits this close to it (mm) */
+const WRONG_BALL_REACH_MM = 220;
+
+/** A detection as the AR check consumes it: position, plus identity when the detector knows it */
+export interface ArDetectionLike {
+  u: number;
+  v: number;
+  ballType?: BallType;
+  confidence?: number;
+  typeCosts?: Partial<Record<BallType, number>>;
+}
+
+/** Colour family of a ball: stripes share their solid's colour (1/9 yellow, 7/15 maroon ...) */
+function ballColourFamily(t: BallType): string {
+  if (t === 'cue' || t === '8') return t;
+  const num = Number(t);
+  if (Number.isFinite(num) && num >= 1 && num <= 15) return `c${((num - 1) % 8) + 1}`;
+  return t; // snooker colours (each red is the same ball as any other red)
+}
 
 /**
- * Finds every ball on the table, then pairs balls with targets (each ball to one target, nearest
- * first). Unlike a search around each ring, a ball anywhere near a target is seen and measured,
- * which is what drives the homing ring while a ball is being rolled into place.
+ * How sure we are that detection `det` is NOT a `targetType` ball (0 = same ball).
+ * Plain {u, v} detections (no identity) are always compatible.
+ */
+export function getIdentityMismatch(det: ArDetectionLike, targetType: BallType): number {
+  if (!det.ballType) return 0;
+  if (det.ballType === targetType) return 0;
+  const familyDiffers = ballColourFamily(det.ballType) !== ballColourFamily(targetType);
+  const tc = det.typeCosts?.[targetType];
+  if (tc !== undefined) {
+    // Cue vs numbered, 8 vs numbered, yellow vs maroon...: a different ball unless the detector
+    // itself rates the target identity a strong match
+    if (familyDiffers) return tc < 20 ? tc : Math.max(tc, 80);
+    return tc;
+  }
+  if (!familyDiffers) return 28; // 7 vs 15: same colour, stripe vs solid can be hard to see
+  return 80;
+}
+
+function isHardMismatch(cost: number): boolean {
+  return cost >= AR_HARD_MISMATCH_COST;
+}
+
+/**
+ * Finds every ball on the table, then pairs balls with targets, identity first:
+ *  1. A ball sitting right on a spot is judged there: the right ball locks, a clearly different
+ *     ball is reported as the wrong ball (and never counts as locked).
+ *  2. Every other target looks for its own ball anywhere on the table (the real 15 homes onto
+ *     the 15's spot from across the table), falling back to the nearest compatible ball.
  */
 export function verifyTargetsByDetection(
   pixels: Uint8ClampedArray,
@@ -1924,32 +1979,85 @@ export function verifyTargetsByDetection(
     toleranceId?: ArToleranceId;
     previousMemory?: ReadonlyMap<string, BallSpotTrackMemory>;
     requiredLockFrames?: number;
-    /** Reuse balls already found on this frame */
-    detections?: ReadonlyArray<{ u: number; v: number }>;
+    /** Reuse balls already found on this frame (full DetectedBall identity is used when given) */
+    detections?: ReadonlyArray<ArDetectionLike>;
   } = {}
-): ArFrameVerificationResult & { detections: ReadonlyArray<{ u: number; v: number }> } {
+): ArFrameVerificationResult & { detections: ReadonlyArray<ArDetectionLike> } {
   const toleranceMm = AR_TOLERANCES[options.toleranceId ?? 'league'].maxErrorMm;
   const needFrames = options.requiredLockFrames ?? 2;
-  const detections = options.detections ?? detectBallsInCameraFrame(pixels, w, h, pose);
+  const detections: ReadonlyArray<ArDetectionLike> =
+    options.detections ?? detectBallsInCameraFrame(pixels, w, h, pose);
   const bedW = pose.bedWidthM;
   const bedH = pose.bedHeightM;
   const diameterMm = pose.ballRadiusM * 2000;
+  const mmBetween = (det: ArDetectionLike, target: PlacedBall) =>
+    Math.hypot((det.u - target.u) * bedW, (det.v - target.v) * bedH) * 1000;
 
-  const pairs: Array<{ t: number; d: number; mm: number }> = [];
-  targetBalls.forEach((target, t) => {
-    detections.forEach((det, d) => {
-      const mm = Math.hypot((det.u - target.u) * bedW, (det.v - target.v) * bedH) * 1000;
-      if (mm <= AR_HOMING_RANGE_M * 1000) pairs.push({ t, d, mm });
-    });
-  });
-  pairs.sort((a, b) => a.mm - b.mm);
   const detOfTarget = new Array<number>(targetBalls.length).fill(-1);
   const mmOfTarget = new Array<number>(targetBalls.length).fill(0);
+  const wrongOfTarget = new Array<boolean>(targetBalls.length).fill(false);
   const usedDet = new Set<number>();
-  for (const pr of pairs) {
+
+  // Stage 1: whatever sits right on a spot is judged on that spot
+  const onSpotMm = toleranceMm * 1.45;
+  const onSpot: Array<{ t: number; d: number; mm: number }> = [];
+  targetBalls.forEach((target, t) => {
+    detections.forEach((det, d) => {
+      const mm = mmBetween(det, target);
+      if (mm <= onSpotMm) onSpot.push({ t, d, mm });
+    });
+  });
+  onSpot.sort((a, b) => a.mm - b.mm);
+  for (const pr of onSpot) {
+    if (detOfTarget[pr.t] >= 0 || usedDet.has(pr.d)) continue;
+    const mismatch = getIdentityMismatch(detections[pr.d], targetBalls[pr.t].ballType);
+    if (isHardMismatch(mismatch)) {
+      // Unless that ball's own spot is also right here (two targets overlapping), it's the
+      // wrong ball on this spot
+      const ownSpotHere = targetBalls.some(
+        (other, ot) =>
+          ot !== pr.t &&
+          detOfTarget[ot] < 0 &&
+          !isHardMismatch(getIdentityMismatch(detections[pr.d], other.ballType)) &&
+          mmBetween(detections[pr.d], other) <= onSpotMm
+      );
+      if (ownSpotHere) continue;
+      wrongOfTarget[pr.t] = true;
+    }
+    detOfTarget[pr.t] = pr.d;
+    mmOfTarget[pr.t] = pr.mm;
+    usedDet.add(pr.d);
+  }
+
+  // Stage 2: full-table homing for the remaining targets
+  const homing: Array<{ t: number; d: number; mm: number; score: number; hard: boolean }> = [];
+  targetBalls.forEach((target, t) => {
+    if (detOfTarget[t] >= 0) return;
+    detections.forEach((det, d) => {
+      if (usedDet.has(d)) return;
+      const mm = mmBetween(det, target);
+      const rangeMm = (det.ballType ? AR_IDENTITY_HOMING_RANGE_M : AR_HOMING_RANGE_M) * 1000;
+      if (mm > rangeMm) return;
+      const mismatch = getIdentityMismatch(det, target.ballType);
+      const hard = isHardMismatch(mismatch);
+      if (hard && mm > WRONG_BALL_REACH_MM) return;
+      let score = mm;
+      if (det.ballType) {
+        if (det.ballType === target.ballType) score -= 350;
+        else if (hard) score += 3000; // only when no compatible ball is anywhere
+        else if (mismatch > 0) score += mismatch < AR_SOFT_MATCH_COST ? 150 : 300;
+      }
+      // A ball of unknown/other identity only drifts toward a spot from nearby
+      if (det.ballType !== target.ballType && mm > AR_HOMING_RANGE_M * 1000) return;
+      homing.push({ t, d, mm, score, hard });
+    });
+  });
+  homing.sort((a, b) => a.score - b.score);
+  for (const pr of homing) {
     if (detOfTarget[pr.t] >= 0 || usedDet.has(pr.d)) continue;
     detOfTarget[pr.t] = pr.d;
     mmOfTarget[pr.t] = pr.mm;
+    wrongOfTarget[pr.t] = pr.hard;
     usedDet.add(pr.d);
   }
 
@@ -1967,7 +2075,6 @@ export function verifyTargetsByDetection(
       ballType: target.ballType,
       targetFelt: { u: target.u, v: target.v },
       projection,
-      colorWarning: null,
     };
     const di = detOfTarget[t];
 
@@ -1978,6 +2085,7 @@ export function verifyTargetsByDetection(
       if (stillLocked) lockedCount++;
       results.push({
         ...base,
+        colorWarning: null,
         status: stillLocked ? 'locked' : 'missing',
         justLocked: false,
         detectedFelt: null,
@@ -2000,18 +2108,12 @@ export function verifyTargetsByDetection(
 
     const det = detections[di];
     const errorMm = mmOfTarget[t];
-    const inRange = errorMm <= (prev.locked ? toleranceMm * 1.2 : toleranceMm);
-    const inRangeFrames = inRange ? prev.inRangeFrames + 1 : 0;
-    const locked = prev.locked ? inRange : inRangeFrames >= needFrames;
-    if (locked) lockedCount++;
     const detPx = projectTable3D(pose, det.u, det.v, pose.ballRadiusM);
     const nudgeDxPx = projection.sphereCenter.x - detPx.x;
     const nudgeDyPx = projection.sphereCenter.y - detPx.y;
     const errorInches = errorMm / 25.4;
-    results.push({
+    const common = {
       ...base,
-      status: locked ? 'locked' : 'close',
-      justLocked: locked && !prev.locked,
       detectedFelt: { u: det.u, v: det.v },
       detectedPx: { x: detPx.x, y: detPx.y },
       errorMm,
@@ -2019,9 +2121,41 @@ export function verifyTargetsByDetection(
       errorBallWidths: errorMm / diameterMm,
       nudgeDxPx,
       nudgeDyPx,
+    };
+
+    if (wrongOfTarget[t]) {
+      const found = det.ballType ? getBallLabel(det.ballType) : '?';
+      results.push({
+        ...common,
+        status: 'wrong-ball',
+        justLocked: false,
+        nudgeText: null,
+        colorWarning: `Found ${found} · place ${getBallLabel(target.ballType)} here`,
+        nextMemory: {
+          locked: false,
+          inRangeFrames: 0,
+          missingFrames: 0,
+          lastDetectedFelt: { u: det.u, v: det.v },
+        },
+      });
+      return;
+    }
+
+    const inRange = errorMm <= (prev.locked ? toleranceMm * 1.2 : toleranceMm);
+    const inRangeFrames = inRange ? prev.inRangeFrames + 1 : 0;
+    const locked = prev.locked ? inRange : inRangeFrames >= needFrames;
+    if (locked) lockedCount++;
+    const arrowText = `${directionArrow(nudgeDxPx, nudgeDyPx)} ${errorInches.toFixed(1)}"`;
+    results.push({
+      ...common,
+      status: locked ? 'locked' : 'close',
+      justLocked: locked && !prev.locked,
+      colorWarning: null,
       nudgeText: locked
         ? 'Locked ✓'
-        : `${directionArrow(nudgeDxPx, nudgeDyPx)} ${errorInches.toFixed(1)}"`,
+        : det.ballType
+          ? `${getBallLabel(target.ballType)} ${arrowText}`
+          : arrowText,
       nextMemory: {
         locked,
         inRangeFrames,

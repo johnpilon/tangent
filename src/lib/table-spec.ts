@@ -2,6 +2,7 @@ import type {
   BallStyleId,
   BallType,
   ClothColorId,
+  ClothSpeedId,
   FeltPoint,
   TableBrandId,
   TablePoint,
@@ -176,6 +177,69 @@ export const CLOTH_COLORS: Record<ClothColorId, ClothColorPreset> = {
   },
 };
 
+export interface ClothSpeedPreset {
+  id: ClothSpeedId;
+  label: string;
+  shortLabel: string;
+  tagline: string;
+  /** Cloth sliding kinetic friction (controls stun/draw bite & swerve curve rate) */
+  muSlide: number;
+  /** Cloth rolling resistance (controls lag distance & coasting speed) */
+  muRoll: number;
+  /** Vertical-axis sidespin decay coefficient */
+  muSpinZ: number;
+  /** Cushion tangential rubber+cloth grip */
+  muCushion: number;
+  /** Multiplier applied to table brand cushionRestitution */
+  railSpeedScale: number;
+  /** Vertical slate-cloth bounce restitution for 3D jump shots */
+  slateJumpCOR: number;
+  /** Max simulation horizon (s) so long fast-cloth rolls always reach true rest */
+  maxSimSeconds: number;
+}
+
+export const CLOTH_SPEEDS: Record<ClothSpeedId, ClothSpeedPreset> = {
+  fast: {
+    id: 'fast',
+    label: 'Fast · Tournament Worsted',
+    shortLabel: 'Fast',
+    tagline: 'Simonis 860HR speed · long glide, crisp stun & lively rails',
+    muSlide: 0.16,
+    muRoll: 0.0095,
+    muSpinZ: 0.022,
+    muCushion: 0.20,
+    railSpeedScale: 1.03,
+    slateJumpCOR: 0.58,
+    maxSimSeconds: 16,
+  },
+  medium: {
+    id: 'medium',
+    label: 'Medium · Club Worsted',
+    shortLabel: 'Medium',
+    tagline: 'Broken-in pool hall cloth · balanced roll & predictable draw',
+    muSlide: 0.20,
+    muRoll: 0.014,
+    muSpinZ: 0.030,
+    muCushion: 0.22,
+    railSpeedScale: 1.0,
+    slateJumpCOR: 0.54,
+    maxSimSeconds: 13,
+  },
+  slow: {
+    id: 'slow',
+    label: 'Slow · Bar Woolen',
+    shortLabel: 'Slow',
+    tagline: 'Heavy napped bar-box felt · early spin grab & shorter roll-out',
+    muSlide: 0.25,
+    muRoll: 0.022,
+    muSpinZ: 0.042,
+    muCushion: 0.25,
+    railSpeedScale: 0.95,
+    slateJumpCOR: 0.48,
+    maxSimSeconds: 10,
+  },
+};
+
 export interface BallStylePreset {
   id: BallStyleId;
   label: string;
@@ -290,25 +354,42 @@ export const TABLE_ARTWORK = {
 
 /**
  * Ball radius in artwork pixels for the selected physical table size.
- * Preserves clear size differentiation (7ft > 8ft > 9ft > 12ft Snooker)
- * while staying crisp and legible on mobile phone screens.
+ * Pool balls are drawn at true scale against the long axis (8 diamonds = bedWidthM), so a ball
+ * drawn touching another ball or a cushion is touching it in the physics too. Snooker keeps a
+ * gentle readability boost (12ft physical is ~10.6px) so the balls stay tappable on phones.
  */
 export function getBallRadiusPx(tableSizeId: TableSizeId): number {
   const spec = TABLE_SIZES[tableSizeId];
   const physicalRadiusPx = (spec.ballDiameterM / 2 / spec.bedWidthM) * TABLE_ARTWORK.felt.width;
-  // Optical readability boost on snooker (12ft physical is 10.6px -> boost to 13.8px so balls are tappable on phones)
-  const boost = spec.isSnooker ? 1.28 : 1.08;
+  const boost = spec.isSnooker ? 1.22 : 1.0;
   return Number((physicalRadiusPx * boost).toFixed(2));
 }
 
+/**
+ * Artwork pixels per physical meter along each axis. The felt artwork (1450 x 690 px) is not
+ * exactly 2:1 like the real bed, so the two axes scale slightly differently.
+ */
+export function getFeltPxPerMeter(tableSizeId: TableSizeId): { sx: number; sy: number } {
+  const spec = TABLE_SIZES[tableSizeId];
+  return {
+    sx: TABLE_ARTWORK.felt.width / spec.bedWidthM,
+    sy: TABLE_ARTWORK.felt.height / spec.bedHeightM,
+  };
+}
+
+/**
+ * Pixel rectangle a ball centre may occupy: exactly one (placement) ball radius inside each
+ * cushion nose, measured in true meters per axis so it matches the physics bed exactly.
+ */
 export function getPlayableBoundsPx(tableSizeId: TableSizeId) {
   const r = getBallRadiusPx(tableSizeId);
-  const margin = 1.5;
+  const { sx, sy } = getFeltPxPerMeter(tableSizeId);
+  const rM = r / sx;
   return {
-    left: TABLE_ARTWORK.felt.left + r + margin,
-    right: TABLE_ARTWORK.felt.right - r - margin,
-    top: TABLE_ARTWORK.felt.top + r + margin,
-    bottom: TABLE_ARTWORK.felt.bottom - r - margin,
+    left: TABLE_ARTWORK.felt.left + rM * sx,
+    right: TABLE_ARTWORK.felt.right - rM * sx,
+    top: TABLE_ARTWORK.felt.top + rM * sy,
+    bottom: TABLE_ARTWORK.felt.bottom - rM * sy,
     ballRadius: r,
     ballDiameter: r * 2,
   };

@@ -116,6 +116,10 @@ export type Annotation =
 
 export type CueSpeed = 1 | 2 | 3 | 4 | 5;
 
+export type ShotCueMode = 'standard' | 'jump' | 'masse';
+
+export type ClothSpeedId = 'fast' | 'medium' | 'slow';
+
 export interface CueTipState {
   /** -1 (left English) to +1 (right English), clamped inside miscue radius */
   tipX: number;
@@ -125,8 +129,10 @@ export interface CueTipState {
   speed: CueSpeed;
   /** Fine continuous speed in [1.0, 5.0] (e.g. 2.6 for Soft+) */
   speedFine?: number;
-  /** Cue butt elevation angle in degrees: 0° = flat, 5° = normal level, 30-80° = swerve / massé */
+  /** Cue butt elevation angle in degrees: 0° = flat, 5° = normal level, 30-80° = jump / swerve / massé */
   elevationDeg?: number;
+  /** Active cue/shot type: standard level/elevated play, phenolic jump shot, or swerve/massé */
+  shotMode?: ShotCueMode;
   enabled: boolean;
 }
 
@@ -170,6 +176,7 @@ export interface SavedDiagram {
   tableSizeId: TableSizeId;
   tableBrandId?: TableBrandId;
   clothColorId: ClothColorId;
+  clothSpeedId?: ClothSpeedId;
   ballStyleId: BallStyleId;
   updatedAt: string;
 }
@@ -184,6 +191,8 @@ export interface DrillStep {
   cueTip: CueTipState;
   goodOutcome: string;
   commonMistake: string;
+  /** True for drills (e.g. Follow-In) where following the cue ball into the pocket is the intended outcome */
+  expectCueScratch?: boolean;
 }
 
 export interface Drill {
@@ -197,21 +206,38 @@ export interface Drill {
   steps: DrillStep[];
 }
 
-export interface DrillProgress {
+export interface DrillStepStat {
   made: number;
   missed: number;
   streak: number;
   bestStreak: number;
 }
 
+export interface DrillProgress {
+  made: number;
+  missed: number;
+  streak: number;
+  bestStreak: number;
+  stepStats?: Record<number, DrillStepStat>;
+}
+
 // ---------- Real Physics Shot Simulation Types ----------
+
+export interface SimTrailPoint extends FeltPoint {
+  /** Ball bottom height above the cloth/slate in meters (0 = on cloth, >0 = airborne jump) */
+  z?: number;
+}
 
 export interface SimBallKeyframe {
   id: string;
   ballType: BallType;
   u: number;
   v: number;
+  /** Ball bottom height above the cloth/slate in meters (0 = resting/rolling on cloth) */
+  z?: number;
   pocketed: boolean;
+  /** True if the ball jumped over the rail off the table (foul) */
+  offTable?: boolean;
   /** Spin visual indicator (rad/s) */
   wz: number;
 }
@@ -224,12 +250,19 @@ export interface SimFrame {
 export interface SimBallTrail {
   ballId: string;
   ballType: BallType;
-  points: FeltPoint[];
+  points: SimTrailPoint[];
 }
 
 export interface SimSoundEvent {
   t: number;
-  kind: 'cue' | 'ball' | 'cushion' | 'pocket';
+  kind: 'cue' | 'jump-cue' | 'ball' | 'cushion' | 'pocket' | 'slate-bounce' | 'rail-foul';
+  intensity: number;
+}
+
+export interface SimLandingEvent {
+  u: number;
+  v: number;
+  t: number;
   intensity: number;
 }
 
@@ -242,4 +275,16 @@ export interface ShotSimulationResult {
   finalBalls: PlacedBall[];
   scratched: boolean;
   firstContactBallId: string | null;
+  /** True when all balls reached physical rest before maxSeconds */
+  settled?: boolean;
+  /** True if a ball jumped over the rail off the playing surface */
+  jumpedOffTable?: boolean;
+  /** IDs of obstructing balls cleanly cleared in flight during a 3D jump shot */
+  clearedBallIds?: string[];
+  /** IDs of balls clipped in 3D while airborne */
+  clippedBallIds?: string[];
+  /** Peak airborne height (meters above cloth) reached by the cue ball */
+  peakHeightM?: number;
+  /** Slate touchdown timestamps & felt coordinates for landing ripple effects */
+  landingPoints?: SimLandingEvent[];
 }

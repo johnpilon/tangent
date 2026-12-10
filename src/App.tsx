@@ -7,7 +7,10 @@ import {
   Download,
   Eye,
   EyeOff,
+  FlipVertical2,
   Grid3X3,
+  Image as ImageIcon,
+  LayoutGrid,
   Maximize,
   Minimize,
   MousePointer2,
@@ -19,6 +22,7 @@ import {
   Target,
   Trash2,
   Undo2,
+  Wand2,
   X,
   Zap,
   ZoomIn,
@@ -29,6 +33,7 @@ import type {
   BallStyleId,
   BallType,
   ClothColorId,
+  ClothSpeedId,
   CueSpeed,
   CueTipState,
   Drill,
@@ -36,6 +41,7 @@ import type {
   FeltPoint,
   PlacedBall,
   SavedDiagram,
+  ShotCueMode,
   ShotFrame,
   ShotSimulationResult,
   StrokeStyle,
@@ -44,15 +50,24 @@ import type {
   ToolMode,
 } from '@/types/tangent';
 import {
+  generateEightBallRack,
+  generateNineBallRack,
   generateRandomLayout,
+  generateSnookerRack,
+  generateTenBallRack,
   scatterBalls,
   resolveBallPlaceFelt,
   sanitizeAllBalls,
 } from '@/lib/ball-placement';
 import { simulateShot } from '@/lib/billiards-physics';
-import { playCueStrike, playSimSoundEvent } from '@/lib/pool-audio';
+import { playCueStrike, playJumpStrike, playSimSoundEvent } from '@/lib/pool-audio';
 import { gradeDrillOutcome, type DrillScanGrade } from '@/lib/table-scanner';
-import { TABLE_SIZES } from '@/lib/table-spec';
+import {
+  CLOTH_SPEEDS,
+  feltToTablePx,
+  getBallRadiusPx,
+  TABLE_SIZES,
+} from '@/lib/table-spec';
 import {
   decodeShareHash,
   encodeShareHash,
@@ -65,7 +80,7 @@ import {
   type UserPrefs,
 } from '@/lib/storage';
 import { exportDiagramToPng } from '@/lib/export-png';
-import { describeCueTip } from '@/lib/geometry';
+import { computeGhostBallFelt, describeCueTip } from '@/lib/geometry';
 import { BACK_PRIORITY, useBackDismiss } from '@/lib/back-stack';
 import {
   SHORT_LANDSCAPE_QUERY,
@@ -78,11 +93,12 @@ import TableCanvas, {
   TABLE_ASSET_SRCS,
   type TableCanvasHandle,
 } from '@/components/TableCanvas';
-import BallRack from '@/components/BallRack';
-import DrawToolbar, {
+import BallRack, { type QuickRackPreset } from '@/components/BallRack';
+import ToolRadialDisc, {
   CURVE_BEND_PRESETS,
+  DRAW_COLOR_SWATCHES,
   type CurveBendPreset,
-} from '@/components/DrawToolbar';
+} from '@/components/ToolRadialDisc';
 import CueSpinPad from '@/components/CueSpinPad';
 import SceneStrip from '@/components/SceneStrip';
 import DrillCoachBar from '@/components/DrillCoachBar';
@@ -108,9 +124,15 @@ function createEmptyFrame(label: string = 'Shot 1'): ShotFrame {
 }
 
 interface WorkspaceSnapshot {
+  title: string;
   frames: ShotFrame[];
   activeFrameIndex: number;
+  activeDrill: Drill | null;
+  drillStepIndex: number;
 }
+
+const CLOTH_SPEED_ORDER: readonly ClothSpeedId[] = ['fast', 'medium', 'slow'];
+const STROKE_STYLE_ORDER: readonly StrokeStyle[] = ['solid', 'dashed', 'dotted'];
 
 export default function App() {
   const [prefs, setPrefs] = useState<UserPrefs>(() => loadPrefs());
@@ -133,12 +155,12 @@ export default function App() {
   );
   const [zoomLevel, setZoomLevel] = useState(1);
 
-  // Sleek mobile-first collapsible HUD + Magic Radial Wheel + Auto-Fade state
+  // Sleek mobile-first collapsible HUD + Twin-Thumb Radial Discs + Auto-Fade state
   const [radialWheelOpen, setRadialWheelOpen] = useState(false);
+  const [toolDiscOpen, setToolDiscOpen] = useState(false);
   const [rackOpen, setRackOpen] = useState<boolean>(() =>
     typeof window !== 'undefined' ? window.innerWidth >= 768 : false
   );
-  const [drawTrayOpen, setDrawTrayOpen] = useState(false);
   const [hudHidden, setHudHidden] = useState(false);
   const [isTableInteracting, setIsTableInteracting] = useState(false);
   const [isRackLifting, setIsRackLifting] = useState(false);
@@ -186,6 +208,7 @@ export default function App() {
   const [scanOverlayUrl, setScanOverlayUrl] = useState<string | null>(null);
   const [scanOverlayOpacity, setScanOverlayOpacity] = useState(0);
   const [scanOverlayAnimated, setScanOverlayAnimated] = useState(false);
+  const [scanSliderExpanded, setScanSliderExpanded] = useState(true);
   const [drillScanGrade, setDrillScanGrade] = useState<DrillScanGrade | null>(null);
 
   const [savedDiagrams, setSavedDiagrams] = useState<SavedDiagram[]>(() => loadSavedDiagrams());
@@ -201,9 +224,24 @@ export default function App() {
   framesRef.current = frames;
   const activeIdxRef = useRef(activeFrameIndex);
   activeIdxRef.current = activeFrameIndex;
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const activeDrillRef = useRef(activeDrill);
+  activeDrillRef.current = activeDrill;
+  const drillStepIndexRef = useRef(drillStepIndex);
+  drillStepIndexRef.current = drillStepIndex;
+
+  const lastDrawToolRef = useRef<ToolMode>('object-line');
+  const userPickedColorRef = useRef(false);
+  const replayTimeRef = useRef(0);
+  const gradedReplayRef = useRef<ShotSimulationResult | null>(null);
+  const scanCollapseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeFrame = frames[activeFrameIndex] ?? frames[0];
-  const isSnooker = TABLE_SIZES[prefs.tableSizeId].isSnooker;
+  // Pool drills use an 8ft scale without permanently overwriting a user's saved 12ft-snooker preference!
+  const effectiveTableSizeId: TableSizeId =
+    activeDrill && prefs.tableSizeId === '12ft-snooker' ? '8ft' : prefs.tableSizeId;
+  const isSnooker = TABLE_SIZES[effectiveTableSizeId].isSnooker;
 
   const notify = useCallback((message: string) => {
     setToastMsg(message);
@@ -230,19 +268,61 @@ export default function App() {
         tableSizeId: shared.tableSizeId || p.tableSizeId,
         tableBrandId: shared.tableBrandId || p.tableBrandId,
         clothColorId: shared.clothColorId || p.clothColorId,
+        clothSpeedId: shared.clothSpeedId || p.clothSpeedId,
         ballStyleId: shared.ballStyleId || p.ballStyleId,
       }));
       notify(`Loaded shared diagram: "${shared.title || 'Shared Shot'}"`);
     }
   }, [notify]);
 
+  useEffect(() => {
+    return () => {
+      if (scanCollapseTimerRef.current) clearTimeout(scanCollapseTimerRef.current);
+    };
+  }, []);
+
   const clearReplay = useCallback(() => {
+    replayTimeRef.current = 0;
     setReplaySim(null);
     setReplayTime(0);
     setIsReplayPlaying(false);
   }, []);
 
-  // Replay animation loop (supports 0.25x, 0.5x, 1x playback cleanly via requestAnimationFrame + Web Audio SFX)
+  const recordDrillAttempt = useCallback(
+    (made: boolean, stepIdx?: number, drillOverride?: Drill | null) => {
+      const targetDrill = drillOverride ?? activeDrillRef.current;
+      if (!targetDrill) return;
+      const idx = stepIdx ?? drillStepIndexRef.current;
+      setDrillProgress((prev) => {
+        const curr = prev[targetDrill.id] ?? { made: 0, missed: 0, streak: 0, bestStreak: 0 };
+        const streak = made ? curr.streak + 1 : 0;
+        const prevStepStats = curr.stepStats ?? {};
+        const currStep = prevStepStats[idx] ?? { made: 0, missed: 0, streak: 0, bestStreak: 0 };
+        const stepStreak = made ? currStep.streak + 1 : 0;
+        const next: DrillProgress = {
+          made: curr.made + (made ? 1 : 0),
+          missed: curr.missed + (made ? 0 : 1),
+          streak,
+          bestStreak: Math.max(curr.bestStreak, streak),
+          stepStats: {
+            ...prevStepStats,
+            [idx]: {
+              made: currStep.made + (made ? 1 : 0),
+              missed: currStep.missed + (made ? 0 : 1),
+              streak: stepStreak,
+              bestStreak: Math.max(currStep.bestStreak, stepStreak),
+            },
+          },
+        };
+        const updated = { ...prev, [targetDrill.id]: next };
+        saveDrillProgress(updated);
+        return updated;
+      });
+    },
+    []
+  );
+
+  // StrictMode-safe replay animation loop (SFX, completion & virtual drill auto-grading run outside React state updaters!)
   useEffect(() => {
     if (!isReplayPlaying || !replaySim) return;
     let rafId = 0;
@@ -252,27 +332,64 @@ export default function App() {
     const tick = (now: number) => {
       const dtSec = Math.min(0.05, (now - lastTs) / 1000) * playbackRate;
       lastTs = now;
-      setReplayTime((prev) => {
-        const next = prev + dtSec;
-        // Fire any physical ball-click, cushion-thud, or pocket-drop sound events in (prev, next]
-        for (let i = 0; i < sfx.length; i++) {
-          const ev = sfx[i];
-          if (ev.t > prev && ev.t <= next && ev.kind !== 'cue') {
-            playSimSoundEvent(ev);
+      const prev = replayTimeRef.current;
+      const next = Math.min(replaySim.duration, prev + dtSec);
+      replayTimeRef.current = next;
+
+      // Fire physical ball-click, cushion-thud, slate-bounce, pocket-drop & rail-foul SFX in (prev, next]
+      for (let i = 0; i < sfx.length; i++) {
+        const ev = sfx[i];
+        if (ev.t > prev && ev.t <= next && ev.kind !== 'cue' && ev.kind !== 'jump-cue') {
+          playSimSoundEvent(ev);
+        }
+      }
+
+      setReplayTime(next);
+
+      if (next >= replaySim.duration) {
+        setIsReplayPlaying(false);
+        // Auto-grade virtual Shot Lab outcome when practicing an active drill
+        const drill = activeDrillRef.current;
+        if (drill && gradedReplayRef.current !== replaySim) {
+          gradedReplayRef.current = replaySim;
+          const idx = drillStepIndexRef.current;
+          const step = drill.steps[idx] ?? drill.steps[0];
+          let grade = gradeDrillOutcome(replaySim.finalBalls, step, effectiveTableSizeId);
+          if (replaySim.jumpedOffTable) {
+            grade = {
+              ...grade,
+              verdict: 'scratch',
+              title: 'Foul · Jumped Off Table',
+              detail: 'Cue ball jumped over the rail — try lowering power or cue elevation slightly.',
+              passed: false,
+            };
+          } else if (
+            step.expectCueScratch &&
+            replaySim.scratched &&
+            grade.objectBallPocketed &&
+            !grade.passed
+          ) {
+            grade = {
+              ...grade,
+              verdict: 'perfect',
+              title: 'Follow-In Complete!',
+              detail: 'Object ball pocketed and cue ball followed cleanly into the pocket.',
+              passed: true,
+            };
           }
+          setDrillScanGrade(grade);
+          recordDrillAttempt(grade.passed, idx, drill);
+          notify(grade.title);
         }
-        if (next >= replaySim.duration) {
-          setIsReplayPlaying(false);
-          return replaySim.duration;
-        }
-        return next;
-      });
+        return;
+      }
+
       rafId = requestAnimationFrame(tick);
     };
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isReplayPlaying, playbackRate, replaySim]);
+  }, [effectiveTableSizeId, isReplayPlaying, notify, playbackRate, recordDrillAttempt, replaySim]);
 
   // Live physics trajectory preview while aiming in Shoot mode!
   const liveSimPreview = useMemo(() => {
@@ -283,8 +400,9 @@ export default function App() {
       balls: activeFrame.balls,
       aimTargetFelt,
       cueTip: activeFrame.cueTip,
-      tableSizeId: prefs.tableSizeId,
+      tableSizeId: effectiveTableSizeId,
       tableBrandId: prefs.tableBrandId,
+      clothSpeedId: prefs.clothSpeedId,
       maxSeconds: 5.5,
       recordFrames: false,
     });
@@ -292,38 +410,112 @@ export default function App() {
     activeFrame.balls,
     activeFrame.cueTip,
     aimTargetFelt,
+    effectiveTableSizeId,
+    prefs.clothSpeedId,
     prefs.tableBrandId,
-    prefs.tableSizeId,
     replaySim,
     toolMode,
   ]);
 
-  // Pick a smart default aim point whenever entering Shoot mode
-  const initSmartAim = useCallback((balls: readonly PlacedBall[]) => {
-    const cue = balls.find((b) => b.ballType === 'cue');
-    if (!cue) return;
-    // Nearest object ball (table is 2:1, so u counts double)
-    let firstObj: PlacedBall | null = null;
-    let nearest = Infinity;
-    for (const b of balls) {
+  // Detect whether another ball sits between the cue ball and aimTargetFelt (triggers smart "⚡ Jump Over?" prompt)
+  const hasObstacleAhead = useMemo(() => {
+    if (toolMode !== 'shoot' || replaySim || !aimTargetFelt) return false;
+    const cue = activeFrame.balls.find((b) => b.ballType === 'cue');
+    if (!cue) return false;
+    const cPx = feltToTablePx({ u: cue.u, v: cue.v });
+    const tPx = feltToTablePx(aimTargetFelt);
+    const dx = tPx.x - cPx.x;
+    const dy = tPx.y - cPx.y;
+    const aimDist = Math.hypot(dx, dy);
+    const R = getBallRadiusPx(effectiveTableSizeId);
+    if (aimDist < R * 3.5) return false;
+    const ux = dx / aimDist;
+    const uy = dy / aimDist;
+
+    // Identify if the player is aiming directly at a target ball near aimTargetFelt
+    let targetBallId: string | null = null;
+    let targetProj = aimDist;
+    let closestTargetDist = R * 2.2;
+    for (const b of activeFrame.balls) {
       if (b.ballType === 'cue') continue;
-      const d = Math.hypot((b.u - cue.u) * 2, b.v - cue.v);
-      if (d < nearest) {
-        nearest = d;
-        firstObj = b;
+      const bPx = feltToTablePx({ u: b.u, v: b.v });
+      const d = Math.hypot(bPx.x - tPx.x, bPx.y - tPx.y);
+      if (d < closestTargetDist) {
+        closestTargetDist = d;
+        targetBallId = b.id;
+        targetProj = (bPx.x - cPx.x) * ux + (bPx.y - cPx.y) * uy;
       }
     }
-    if (firstObj) {
-      setAimTargetFelt({ u: firstObj.u, v: firstObj.v });
-    } else {
-      setAimTargetFelt({ u: Math.min(0.85, cue.u + 0.3), v: cue.v });
+
+    const stopDist = targetProj - R * 1.8;
+    for (const b of activeFrame.balls) {
+      if (b.ballType === 'cue' || b.id === targetBallId) continue;
+      const bPx = feltToTablePx({ u: b.u, v: b.v });
+      const rx = bPx.x - cPx.x;
+      const ry = bPx.y - cPx.y;
+      const proj = rx * ux + ry * uy;
+      if (proj <= R * 1.8 || proj >= stopDist) continue;
+      const perp = Math.abs(rx * -uy + ry * ux);
+      if (perp <= R * 1.85) {
+        return true;
+      }
     }
-  }, []);
+    return false;
+  }, [activeFrame.balls, aimTargetFelt, effectiveTableSizeId, replaySim, toolMode]);
+
+  // Pick a smart default aim point whenever entering Shoot mode (uses metric Ghost Ball when a ghost guide/markup exists!)
+  const initSmartAim = useCallback(
+    (
+      balls: readonly PlacedBall[],
+      guideHints?: readonly Annotation[],
+      sizeOverride?: TableSizeId
+    ) => {
+      const cue = balls.find((b) => b.ballType === 'cue');
+      if (!cue) return;
+      const size = sizeOverride ?? effectiveTableSizeId;
+      const frameAnns = framesRef.current[activeIdxRef.current]?.annotations ?? [];
+      const activeStepGuides =
+        guideHints ??
+        (activeDrillRef.current
+          ? activeDrillRef.current.steps[drillStepIndexRef.current]?.guideAnnotations ?? []
+          : []);
+      const ghostHint = [...frameAnns, ...activeStepGuides].find(
+        (a): a is Extract<Annotation, { type: 'ghost' }> => a.type === 'ghost'
+      );
+      if (ghostHint) {
+        setAimTargetFelt(computeGhostBallFelt(ghostHint.objectPos, ghostHint.targetPos, size));
+        return;
+      }
+
+      // Nearest object ball (table is 2:1, so u counts double)
+      let firstObj: PlacedBall | null = null;
+      let nearest = Infinity;
+      for (const b of balls) {
+        if (b.ballType === 'cue') continue;
+        const d = Math.hypot((b.u - cue.u) * 2, b.v - cue.v);
+        if (d < nearest) {
+          nearest = d;
+          firstObj = b;
+        }
+      }
+      if (firstObj) {
+        setAimTargetFelt({ u: firstObj.u, v: firstObj.v });
+      } else {
+        const fallbackU =
+          cue.u > 0.65 ? Math.max(0.15, cue.u - 0.3) : Math.min(0.85, cue.u + 0.3);
+        setAimTargetFelt({ u: fallbackU, v: cue.v });
+      }
+    },
+    [effectiveTableSizeId]
+  );
 
   const snapshotNow = useCallback((): WorkspaceSnapshot => {
     return {
+      title: titleRef.current,
       frames: structuredClone(framesRef.current),
       activeFrameIndex: activeIdxRef.current,
+      activeDrill: activeDrillRef.current,
+      drillStepIndex: drillStepIndexRef.current,
     };
   }, []);
 
@@ -338,8 +530,12 @@ export default function App() {
       if (prev.length === 0) return prev;
       const last = prev[prev.length - 1];
       setRedoStack((r) => [...r.slice(-(MAX_HISTORY - 1)), snapshotNow()]);
+      setTitle(last.title);
       setFrames(last.frames);
       setActiveFrameIndex(Math.min(last.activeFrameIndex, last.frames.length - 1));
+      setActiveDrill(last.activeDrill);
+      setDrillStepIndex(last.drillStepIndex);
+      setDrillScanGrade(null);
       setSelectedAnnotationId(null);
       return prev.slice(0, -1);
     });
@@ -351,8 +547,12 @@ export default function App() {
       if (prev.length === 0) return prev;
       const next = prev[prev.length - 1];
       setUndoStack((u) => [...u.slice(-(MAX_HISTORY - 1)), snapshotNow()]);
+      setTitle(next.title);
       setFrames(next.frames);
       setActiveFrameIndex(Math.min(next.activeFrameIndex, next.frames.length - 1));
+      setActiveDrill(next.activeDrill);
+      setDrillStepIndex(next.drillStepIndex);
+      setDrillScanGrade(null);
       setSelectedAnnotationId(null);
       return prev.slice(0, -1);
     });
@@ -414,7 +614,7 @@ export default function App() {
           if (reds >= 15) return f;
         }
         const existing = isMultiRed ? undefined : f.balls.find((b) => b.ballType === ballType);
-        const resolved = resolveBallPlaceFelt(targetFelt, f.balls, prefs.tableSizeId, existing?.id);
+        const resolved = resolveBallPlaceFelt(targetFelt, f.balls, effectiveTableSizeId, existing?.id);
         if (!resolved) return f;
         if (existing) {
           return {
@@ -438,7 +638,7 @@ export default function App() {
         };
       });
     },
-    [clearReplay, prefs.tableSizeId, pushUndo, updateActiveFrame]
+    [clearReplay, effectiveTableSizeId, pushUndo, updateActiveFrame]
   );
 
   const handleBallRemove = useCallback(
@@ -532,21 +732,33 @@ export default function App() {
 
   // ---------- Tool Selection & Shot Lab Actions ----------
 
+  const handleChangeDrawColor = useCallback((color: string) => {
+    userPickedColorRef.current = true;
+    setDrawColor(color);
+  }, []);
+
   const handleSelectTool = useCallback(
     (mode: ToolMode, defaultColor?: string, defaultStyle?: StrokeStyle) => {
       clearReplay();
       setToolMode(mode);
-      if (defaultColor) setDrawColor(defaultColor);
+      if (mode !== 'move' && mode !== 'shoot') {
+        lastDrawToolRef.current = mode;
+      }
+      // Preserve the user's chosen swatch when switching between compatible drawing tools
+      if (defaultColor && !userPickedColorRef.current) {
+        setDrawColor(defaultColor);
+      }
       if (defaultStyle) setDrawStrokeStyle(defaultStyle);
-      if (mode !== 'move') setSelectedAnnotationId(null);
+      if (mode !== 'move' && mode !== 'curve') setSelectedAnnotationId(null);
 
       if (mode === 'shoot') {
         const currBalls = framesRef.current[activeIdxRef.current]?.balls ?? [];
         const hasCue = currBalls.some((b) => b.ballType === 'cue');
         if (!hasCue) {
-          // Auto-place cue ball on head spot so Shoot mode is instantly usable
-          const placed = resolveBallPlaceFelt({ u: 0.25, v: 0.5 }, currBalls, prefs.tableSizeId);
+          // Auto-place cue ball on head spot so Shoot mode is instantly usable (undoable!)
+          const placed = resolveBallPlaceFelt({ u: 0.25, v: 0.5 }, currBalls, effectiveTableSizeId);
           if (placed) {
+            pushUndo();
             const cueBall: PlacedBall = {
               id: `cue-${Date.now()}`,
               ballType: 'cue',
@@ -562,7 +774,56 @@ export default function App() {
         initSmartAim(currBalls);
       }
     },
-    [clearReplay, initSmartAim, prefs.tableSizeId, updateActiveFrame]
+    [clearReplay, effectiveTableSizeId, initSmartAim, pushUndo, updateActiveFrame]
+  );
+
+  const handlePlaceCueBall = useCallback(() => {
+    clearReplay();
+    pushUndo();
+    const currBalls = framesRef.current[activeIdxRef.current]?.balls ?? [];
+    const spot = resolveBallPlaceFelt({ u: 0.25, v: 0.5 }, currBalls, effectiveTableSizeId);
+    if (!spot) return;
+    const nextBalls: PlacedBall[] = [
+      ...currBalls.filter((b) => b.ballType !== 'cue'),
+      { id: `cue-${Date.now()}`, ballType: 'cue', u: spot.u, v: spot.v },
+    ];
+    updateActiveFrame((f) => ({ ...f, balls: nextBalls }));
+    initSmartAim(nextBalls);
+    notify('Cue ball placed in kitchen (Ball in Hand)');
+  }, [clearReplay, effectiveTableSizeId, initSmartAim, notify, pushUndo, updateActiveFrame]);
+
+  const handleChangeShotMode = useCallback(
+    (mode: ShotCueMode) => {
+      updateActiveFrame((f) => {
+        const ct = f.cueTip;
+        if (mode === 'standard') {
+          return { ...f, cueTip: { ...ct, shotMode: 'standard', elevationDeg: 5, enabled: true } };
+        }
+        if (mode === 'jump') {
+          return {
+            ...f,
+            cueTip: {
+              ...ct,
+              shotMode: 'jump',
+              elevationDeg: 45,
+              tipY: Math.max(-0.32, ct.tipY),
+              enabled: true,
+            },
+          };
+        }
+        return {
+          ...f,
+          cueTip: {
+            ...ct,
+            shotMode: 'masse',
+            elevationDeg: 58,
+            tipX: Math.abs(ct.tipX) < 0.2 ? 0.45 : ct.tipX,
+            enabled: true,
+          },
+        };
+      });
+    },
+    [updateActiveFrame]
   );
 
   const handleShoot = useCallback(() => {
@@ -571,32 +832,76 @@ export default function App() {
       balls: activeFrame.balls,
       aimTargetFelt,
       cueTip: activeFrame.cueTip,
-      tableSizeId: prefs.tableSizeId,
+      tableSizeId: effectiveTableSizeId,
       tableBrandId: prefs.tableBrandId,
-      maxSeconds: 10,
+      clothSpeedId: prefs.clothSpeedId,
+      maxSeconds: CLOTH_SPEEDS[prefs.clothSpeedId].maxSimSeconds,
       recordFrames: true,
     });
     setSpinPadOpen(false);
-    playCueStrike(Math.min(1, activeFrame.cueTip.speed / 4.5));
+    const speedFine = activeFrame.cueTip.speedFine ?? activeFrame.cueTip.speed;
+    const strikeIntensity = Math.min(1, speedFine / 4.5);
+    if (activeFrame.cueTip.shotMode === 'jump') {
+      playJumpStrike(strikeIntensity);
+    } else {
+      playCueStrike(strikeIntensity);
+    }
+    gradedReplayRef.current = null;
+    replayTimeRef.current = 0;
     setReplaySim(sim);
     setReplayTime(0);
     setIsReplayPlaying(true);
-  }, [activeFrame.balls, activeFrame.cueTip, aimTargetFelt, prefs.tableBrandId, prefs.tableSizeId]);
+  }, [
+    activeFrame.balls,
+    activeFrame.cueTip,
+    aimTargetFelt,
+    effectiveTableSizeId,
+    prefs.clothSpeedId,
+    prefs.tableBrandId,
+  ]);
 
   const handleKeepSimResult = useCallback(() => {
     if (!replaySim) return;
     pushUndo();
-    const settled = sanitizeAllBalls(replaySim.finalBalls, prefs.tableSizeId);
+    let settled = sanitizeAllBalls(replaySim.finalBalls, effectiveTableSizeId);
+    const wasScratch = replaySim.scratched;
+    if (wasScratch) {
+      const spot = resolveBallPlaceFelt({ u: 0.25, v: 0.5 }, settled, effectiveTableSizeId);
+      if (spot) {
+        settled = [
+          ...settled.filter((b) => b.ballType !== 'cue'),
+          { id: `cue-${Date.now()}`, ballType: 'cue', u: spot.u, v: spot.v },
+        ];
+      }
+    }
     updateActiveFrame((f) => ({ ...f, balls: settled }));
     clearReplay();
     initSmartAim(settled);
-    notify('Applied final ball positions');
-  }, [clearReplay, initSmartAim, notify, prefs.tableSizeId, pushUndo, replaySim, updateActiveFrame]);
+    notify(wasScratch ? 'Scratch · Ball in Hand placed in kitchen' : 'Applied final ball positions');
+  }, [
+    clearReplay,
+    effectiveTableSizeId,
+    initSmartAim,
+    notify,
+    pushUndo,
+    replaySim,
+    updateActiveFrame,
+  ]);
 
   const handleSaveSimAsNextFrame = useCallback(() => {
     if (!replaySim) return;
     pushUndo();
-    const settled = sanitizeAllBalls(replaySim.finalBalls, prefs.tableSizeId);
+    let settled = sanitizeAllBalls(replaySim.finalBalls, effectiveTableSizeId);
+    const wasScratch = replaySim.scratched;
+    if (wasScratch) {
+      const spot = resolveBallPlaceFelt({ u: 0.25, v: 0.5 }, settled, effectiveTableSizeId);
+      if (spot) {
+        settled = [
+          ...settled.filter((b) => b.ballType !== 'cue'),
+          { id: `cue-${Date.now()}`, ballType: 'cue', u: spot.u, v: spot.v },
+        ];
+      }
+    }
     setActiveDrill(null);
     setFrames((prev) => {
       const nextFrame: ShotFrame = {
@@ -612,8 +917,12 @@ export default function App() {
     });
     clearReplay();
     initSmartAim(settled);
-    notify('Saved settled layout as next shot frame');
-  }, [clearReplay, initSmartAim, notify, prefs.tableSizeId, pushUndo, replaySim]);
+    notify(
+      wasScratch
+        ? 'Scratch · Ball in Hand placed in kitchen'
+        : 'Saved settled layout as next shot frame'
+    );
+  }, [clearReplay, effectiveTableSizeId, initSmartAim, notify, pushUndo, replaySim]);
 
   // ---------- Annotations & Frames ----------
 
@@ -785,6 +1094,7 @@ export default function App() {
     clearReplay();
     pushUndo();
     setActiveDrill(null);
+    setDrillScanGrade(null);
     setTitle('Untitled Shot');
     updateActiveFrame((f) => ({
       ...f,
@@ -804,6 +1114,7 @@ export default function App() {
         setPrefs((p) => ({ ...p, tableSizeId: forceSizeId }));
       }
       setActiveDrill(null);
+      setDrillScanGrade(null);
       setTitle(rackTitle);
       const sanitized = sanitizeAllBalls(balls, targetSize);
       setFrames([{ ...createEmptyFrame('Shot 1'), balls: sanitized }]);
@@ -819,21 +1130,44 @@ export default function App() {
    * With an empty (or one-ball) table it deals a fresh spread of the cue ball and seven others.
    */
   const handleRandomLayout = useCallback(() => {
-    const size = prefs.tableSizeId;
+    const size = effectiveTableSizeId;
     const current = activeFrame.balls.map((b) => b.ballType);
     const layout =
       current.length >= 2 ? scatterBalls(size, current) : generateRandomLayout(size, 8);
     handleApplyRack('Random Spread', layout, size);
-  }, [activeFrame.balls, handleApplyRack, prefs.tableSizeId]);
+  }, [activeFrame.balls, effectiveTableSizeId, handleApplyRack]);
+
+  const handleQuickRack = useCallback(
+    (preset: QuickRackPreset) => {
+      if (preset === 'snooker') {
+        handleApplyRack('Full Snooker Setup', generateSnookerRack(), '12ft-snooker');
+        notify('Racked 12ft Snooker table');
+        return;
+      }
+      const poolSize: TableSizeId =
+        prefs.tableSizeId === '12ft-snooker' ? '8ft' : prefs.tableSizeId;
+      const forceSize = prefs.tableSizeId === '12ft-snooker' ? ('8ft' as TableSizeId) : undefined;
+      if (preset === '8-ball') {
+        handleApplyRack('8-Ball Rack', generateEightBallRack(poolSize), forceSize);
+        notify('Racked 8-Ball triangle');
+      } else if (preset === '9-ball') {
+        handleApplyRack('9-Ball Rack', generateNineBallRack(poolSize), forceSize);
+        notify('Racked 9-Ball diamond');
+      } else {
+        handleApplyRack('10-Ball Rack', generateTenBallRack(poolSize), forceSize);
+        notify('Racked 10-Ball triangle');
+      }
+    },
+    [handleApplyRack, notify, prefs.tableSizeId]
+  );
 
   const loadDrillStep = useCallback(
     (drill: Drill, stepIdx: number) => {
       clearReplay();
       const step = drill.steps[stepIdx] ?? drill.steps[0];
-      const sizeForDrill = prefs.tableSizeId === '12ft-snooker' ? '8ft' : prefs.tableSizeId;
-      if (prefs.tableSizeId === '12ft-snooker') {
-        setPrefs((p) => ({ ...p, tableSizeId: '8ft' }));
-      }
+      // Do NOT overwrite user's saved 12ft-snooker preference; effectiveTableSizeId handles 8ft drill rendering
+      const sizeForDrill: TableSizeId =
+        prefs.tableSizeId === '12ft-snooker' ? '8ft' : prefs.tableSizeId;
       const sanitized = sanitizeAllBalls(structuredClone(step.balls), sizeForDrill);
       setActiveDrill(drill);
       setDrillStepIndex(stepIdx);
@@ -850,7 +1184,7 @@ export default function App() {
       ]);
       setActiveFrameIndex(0);
       setSelectedAnnotationId(null);
-      initSmartAim(sanitized);
+      initSmartAim(sanitized, step.guideAnnotations, sizeForDrill);
     },
     [clearReplay, initSmartAim, prefs.tableSizeId]
   );
@@ -870,77 +1204,106 @@ export default function App() {
     pushUndo();
     setActiveDrill(null);
     setDrillScanGrade(null);
-    setScanOverlayUrl(null);
-    setTitle('Untitled Shot');
-    setFrames([createEmptyFrame('Shot 1')]);
-    setActiveFrameIndex(0);
-  }, [clearReplay, pushUndo]);
-
-  const recordDrillAttempt = useCallback(
-    (made: boolean) => {
-      if (!activeDrill) return;
-      setDrillProgress((prev) => {
-        const curr = prev[activeDrill.id] ?? { made: 0, missed: 0, streak: 0, bestStreak: 0 };
-        const streak = made ? curr.streak + 1 : 0;
-        const next: DrillProgress = {
-          made: curr.made + (made ? 1 : 0),
-          missed: curr.missed + (made ? 0 : 1),
-          streak,
-          bestStreak: Math.max(curr.bestStreak, streak),
-        };
-        const updated = { ...prev, [activeDrill.id]: next };
-        saveDrillProgress(updated);
-        return updated;
-      });
-    },
-    [activeDrill]
-  );
+    // Keep current balls & user annotations intact on the table (sanitizing if returning to 12ft snooker)
+    if (prefs.tableSizeId === '12ft-snooker') {
+      setFrames((prev) =>
+        prev.map((f) => ({ ...f, balls: sanitizeAllBalls(f.balls, '12ft-snooker') }))
+      );
+    }
+    notify('Ended drill · balls kept on table');
+  }, [clearReplay, notify, prefs.tableSizeId, pushUndo]);
 
   // Import scanned real table photo: populate balls + sync cloth color + run smooth Real -> Virtual crossfade!
   const handleScannerImport = useCallback(
-    ({ balls, warpedPhotoUrl, isDrillAfterShot, detectedClothColor }: ScanImportPayload) => {
+    (
+      {
+        balls,
+        warpedPhotoUrl,
+        isDrillAfterShot,
+        detectedClothColor,
+        openInShootMode,
+      }: ScanImportPayload,
+      drillOverride?: Drill | null
+    ) => {
       clearReplay();
       pushUndo();
-      const sanitized = sanitizeAllBalls(balls, prefs.tableSizeId);
+      const targetDrill = drillOverride ?? activeDrillRef.current;
+      const targetStepIdx =
+        drillOverride && (!activeDrillRef.current || activeDrillRef.current.id !== drillOverride.id)
+          ? 0
+          : drillStepIndexRef.current;
+      const sizeForImport: TableSizeId =
+        targetDrill && isDrillAfterShot && prefs.tableSizeId === '12ft-snooker'
+          ? '8ft'
+          : effectiveTableSizeId;
+
+      let sanitized = sanitizeAllBalls(balls, sizeForImport);
 
       // Sync virtual cloth & cushion bumper color to match the real photo seamlessly!
       if (detectedClothColor) {
         setPrefs((p) => ({ ...p, clothColorId: detectedClothColor }));
       }
 
-      // Start with the real flattened table photo at 100%, then smoothly dissolve to virtual cloth!
+      // Start with the real flattened table photo at 100%, then smoothly dissolve to virtual cloth,
+      // and auto-collapse the crossfade slider 2.4s after the crossfade finishes!
       setScanOverlayUrl(warpedPhotoUrl);
       setScanOverlayAnimated(false);
       setScanOverlayOpacity(1);
+      setScanSliderExpanded(true);
+      if (scanCollapseTimerRef.current) clearTimeout(scanCollapseTimerRef.current);
       requestAnimationFrame(() => {
         setTimeout(() => {
           setScanOverlayAnimated(true);
           setScanOverlayOpacity(0);
         }, 180);
       });
+      scanCollapseTimerRef.current = setTimeout(() => {
+        setScanSliderExpanded(false);
+      }, 180 + 1450 + 2400);
 
-      if (isDrillAfterShot && activeDrill) {
-        const step = activeDrill.steps[drillStepIndex] ?? activeDrill.steps[0];
-        const grade = gradeDrillOutcome(sanitized, step, prefs.tableSizeId);
+      if (isDrillAfterShot && targetDrill) {
+        if (!activeDrillRef.current || activeDrillRef.current.id !== targetDrill.id) {
+          setActiveDrill(targetDrill);
+          setDrillStepIndex(targetStepIdx);
+        }
+        const step = targetDrill.steps[targetStepIdx] ?? targetDrill.steps[0];
+        const grade = gradeDrillOutcome(sanitized, step, sizeForImport);
         setDrillScanGrade(grade);
-        recordDrillAttempt(grade.passed);
+        recordDrillAttempt(grade.passed, targetStepIdx, targetDrill);
         updateActiveFrame((f) => ({ ...f, balls: sanitized }));
         notify(`${grade.title}${grade.distanceInches !== null ? ` (${grade.distanceInches}")` : ''}`);
       } else {
         setActiveDrill(null);
         setDrillScanGrade(null);
         setTitle('Scanned Table');
+        if (openInShootMode && !sanitized.some((b) => b.ballType === 'cue')) {
+          const spot = resolveBallPlaceFelt({ u: 0.25, v: 0.5 }, sanitized, sizeForImport);
+          if (spot) {
+            sanitized = [
+              ...sanitized,
+              { id: `cue-${Date.now()}`, ballType: 'cue', u: spot.u, v: spot.v },
+            ];
+          }
+        }
         setFrames([{ ...createEmptyFrame('Shot 1'), balls: sanitized }]);
         setActiveFrameIndex(0);
         setSelectedAnnotationId(null);
-        setToolMode('move');
-        notify(`Imported ${sanitized.length} balls from table photo`);
+        if (openInShootMode) {
+          setToolMode('shoot');
+          setToolDiscOpen(false);
+          setRackOpen(false);
+          initSmartAim(sanitized);
+          notify(`Table mapped: ${sanitized.length} balls · Aim & tap SHOOT`);
+        } else {
+          setToolMode('move');
+          notify(`Imported ${sanitized.length} balls from table photo`);
+        }
       }
     },
     [
-      activeDrill,
       clearReplay,
-      drillStepIndex,
+      effectiveTableSizeId,
+      initSmartAim,
       notify,
       prefs.tableSizeId,
       pushUndo,
@@ -949,13 +1312,13 @@ export default function App() {
     ]
   );
 
-  // Import live 3D AR snapshot (replace table, append next shot frame, or grade active drill!)
+  // Import live 3D AR snapshot (replace table, append next shot frame, map-to-shoot, or grade active drill!)
   const handleArSnapshotImport = useCallback(
     ({ balls: rawBalls, warpedPhotoUrl, detectedClothColor, mode, drill }: ArSnapshotImport) => {
       if (mode === 'append-frame') {
         clearReplay();
         pushUndo();
-        const sanitized = sanitizeAllBalls(rawBalls, prefs.tableSizeId);
+        const sanitized = sanitizeAllBalls(rawBalls, effectiveTableSizeId);
         if (detectedClothColor) {
           setPrefs((p) => ({ ...p, clothColorId: detectedClothColor }));
         }
@@ -977,41 +1340,26 @@ export default function App() {
       }
 
       if (mode === 'simulate') {
-        // Map & Shoot: mirror the real table, then drop straight into the physics Shot Lab
-        let simBalls = sanitizeAllBalls(rawBalls, prefs.tableSizeId);
-        if (!simBalls.some((b) => b.ballType === 'cue')) {
-          const placed = resolveBallPlaceFelt({ u: 0.25, v: 0.5 }, simBalls, prefs.tableSizeId);
-          if (placed) {
-            simBalls = [
-              ...simBalls,
-              { id: `cue-${Date.now()}`, ballType: 'cue', u: placed.u, v: placed.v },
-            ];
-          }
-        }
-        handleScannerImport({
-          balls: simBalls,
-          warpedPhotoUrl,
-          detectedClothColor,
-          isDrillAfterShot: false,
-        });
-        setToolMode('shoot');
-        setDrawTrayOpen(false);
-        initSmartAim(simBalls);
-        notify(`Table mapped: ${simBalls.length} balls. Aim, then SHOOT`);
-        return;
-      }
-
-      if (mode === 'grade-drill' && drill) {
-        if (!activeDrill || activeDrill.id !== drill.id) {
-          setActiveDrill(drill);
-          setDrillStepIndex(0);
-        }
         handleScannerImport({
           balls: rawBalls,
           warpedPhotoUrl,
           detectedClothColor,
-          isDrillAfterShot: true,
+          isDrillAfterShot: false,
+          openInShootMode: true,
         });
+        return;
+      }
+
+      if (mode === 'grade-drill' && drill) {
+        handleScannerImport(
+          {
+            balls: rawBalls,
+            warpedPhotoUrl,
+            detectedClothColor,
+            isDrillAfterShot: true,
+          },
+          drill
+        );
         return;
       }
 
@@ -1022,7 +1370,7 @@ export default function App() {
         isDrillAfterShot: false,
       });
     },
-    [activeDrill, clearReplay, handleScannerImport, initSmartAim, notify, prefs.tableSizeId, pushUndo]
+    [clearReplay, effectiveTableSizeId, handleScannerImport, notify, pushUndo]
   );
 
   const handleLaunchAr = useCallback((intent: ArEntryIntent) => {
@@ -1035,9 +1383,10 @@ export default function App() {
         id: `saved-${Date.now()}`,
         name,
         frames: structuredClone(framesRef.current),
-        tableSizeId: prefs.tableSizeId,
+        tableSizeId: effectiveTableSizeId,
         tableBrandId: prefs.tableBrandId,
         clothColorId: prefs.clothColorId,
+        clothSpeedId: prefs.clothSpeedId,
         ballStyleId: prefs.ballStyleId,
         updatedAt: new Date().toISOString(),
       };
@@ -1047,7 +1396,15 @@ export default function App() {
       setTitle(name);
       notify(`Saved "${name}"`);
     },
-    [notify, prefs.ballStyleId, prefs.clothColorId, prefs.tableBrandId, prefs.tableSizeId, savedDiagrams]
+    [
+      effectiveTableSizeId,
+      notify,
+      prefs.ballStyleId,
+      prefs.clothColorId,
+      prefs.clothSpeedId,
+      prefs.tableBrandId,
+      savedDiagrams,
+    ]
   );
 
   const handleLoadDiagram = useCallback(
@@ -1063,6 +1420,7 @@ export default function App() {
         tableSizeId: item.tableSizeId,
         tableBrandId: item.tableBrandId ?? p.tableBrandId,
         clothColorId: item.clothColorId,
+        clothSpeedId: item.clothSpeedId ?? p.clothSpeedId,
         ballStyleId: item.ballStyleId,
       }));
       setSelectedAnnotationId(null);
@@ -1114,9 +1472,10 @@ export default function App() {
       const hash = encodeShareHash({
         title,
         frames: framesRef.current,
-        tableSizeId: prefs.tableSizeId,
+        tableSizeId: effectiveTableSizeId,
         tableBrandId: prefs.tableBrandId,
         clothColorId: prefs.clothColorId,
+        clothSpeedId: prefs.clothSpeedId,
         ballStyleId: prefs.ballStyleId,
       });
       const url = `${window.location.origin}${window.location.pathname}${hash}`;
@@ -1126,7 +1485,15 @@ export default function App() {
     } catch {
       notify('URL updated — copy from address bar');
     }
-  }, [notify, prefs.ballStyleId, prefs.clothColorId, prefs.tableBrandId, prefs.tableSizeId, title]);
+  }, [
+    effectiveTableSizeId,
+    notify,
+    prefs.ballStyleId,
+    prefs.clothColorId,
+    prefs.clothSpeedId,
+    prefs.tableBrandId,
+    title,
+  ]);
 
   const handleChangeTableSize = useCallback(
     (size: TableSizeId) => {
@@ -1144,6 +1511,20 @@ export default function App() {
   const handleChangeClothColor = useCallback((clothColorId: ClothColorId) => {
     setPrefs((p) => ({ ...p, clothColorId }));
   }, []);
+
+  const handleChangeClothSpeed = useCallback(
+    (clothSpeedId: ClothSpeedId) => {
+      setPrefs((p) => ({ ...p, clothSpeedId }));
+      notify(`Cloth speed: ${CLOTH_SPEEDS[clothSpeedId].label}`);
+    },
+    [notify]
+  );
+
+  const handleCycleClothSpeed = useCallback(() => {
+    const idx = CLOTH_SPEED_ORDER.indexOf(prefs.clothSpeedId);
+    const next = CLOTH_SPEED_ORDER[(idx + 1) % CLOTH_SPEED_ORDER.length];
+    handleChangeClothSpeed(next);
+  }, [handleChangeClothSpeed, prefs.clothSpeedId]);
 
   const handleChangeBallStyle = useCallback((ballStyleId: BallStyleId) => {
     setPrefs((p) => ({ ...p, ballStyleId }));
@@ -1170,12 +1551,12 @@ export default function App() {
   const fullscreen = useFullscreen();
   const installPrompt = useInstallPrompt();
 
-  // Bottom dock: drop labels one at a time rather than let the wheel button slide off the screen
+  // Bottom dock: drop labels one at a time rather than let the wheel buttons slide off the screen
   const dockRowRef = useRef<HTMLDivElement>(null);
   const dockSqueeze = useFitLevel(
     dockRowRef,
-    2,
-    `${toolMode}|${isDrawToolActive || drawTrayOpen}|${shotInline}|${hudHidden}|${String(activeFrame.balls.length).length}`
+    3,
+    `${toolMode}|${isDrawToolActive}|${shotInline}|${hudHidden}|${String(activeFrame.balls.length).length}`
   );
 
   // Android Back: step out of whatever is open instead of leaving the app.
@@ -1184,13 +1565,14 @@ export default function App() {
     toolMode !== 'move',
     () => {
       handleSelectTool('move');
-      setDrawTrayOpen(false);
+      setToolDiscOpen(false);
     },
     BACK_PRIORITY.mode
   );
   useBackDismiss(hudHidden, () => setHudHidden(false), BACK_PRIORITY.mode);
   useBackDismiss(drawerOpen, () => setDrawerOpen(false));
   useBackDismiss(radialWheelOpen, () => setRadialWheelOpen(false));
+  useBackDismiss(toolDiscOpen, () => setToolDiscOpen(false));
   useBackDismiss(spinPadOpen, () => setSpinPadOpen(false));
   useBackDismiss(pendingTextPoint !== null, () => setPendingTextPoint(null));
 
@@ -1200,6 +1582,8 @@ export default function App() {
       cueTip={activeFrame.cueTip}
       ballStyleId={prefs.ballStyleId}
       hasCueBall={activeFrame.balls.some((b) => b.ballType === 'cue')}
+      clothSpeedId={prefs.clothSpeedId}
+      hasObstacleAhead={hasObstacleAhead}
       simulation={replaySim}
       currentTime={replayTime}
       isPlaying={isReplayPlaying}
@@ -1210,15 +1594,23 @@ export default function App() {
           cueTip: { ...f.cueTip, speed, speedFine, enabled: true },
         }))
       }
+      onCycleClothSpeed={handleCycleClothSpeed}
+      onChangeShotMode={handleChangeShotMode}
+      onPlaceCueBall={handlePlaceCueBall}
+      onProjectToAr={() => handleLaunchAr('spot')}
       onOpenSpinPad={() => setSpinPadOpen((v) => !v)}
       onShoot={handleShoot}
       onTogglePlay={() => {
         if (!replaySim) return;
-        if (replayTime >= replaySim.duration - 0.01) setReplayTime(0);
+        if (replayTimeRef.current >= replaySim.duration - 0.01) {
+          replayTimeRef.current = 0;
+          setReplayTime(0);
+        }
         setIsReplayPlaying((v) => !v);
       }}
       onScrub={(t) => {
         setIsReplayPlaying(false);
+        replayTimeRef.current = t;
         setReplayTime(t);
       }}
       onCyclePlaybackRate={() => setPlaybackRate((r) => (r === 1 ? 0.5 : r === 0.5 ? 0.25 : 1))}
@@ -1241,9 +1633,9 @@ export default function App() {
         className={`absolute inset-0 z-0 transition-[padding] duration-200 ${
           hudHidden
             ? 'p-1'
-            : `${activeDrill ? 'pt-[96px] sm:pt-[108px]' : 'pt-[48px] md:pt-[52px]'} ${
+            : `${activeDrill ? 'pt-[84px]' : 'pt-[52px]'} ${
                 shotStacked
-                  ? 'pb-[158px] md:pb-[170px]'
+                  ? 'pb-[166px] md:pb-[176px]'
                   : activeDrill
                     ? 'pb-[64px] md:pb-[70px]'
                     : 'pb-[62px] md:pb-[74px]'
@@ -1256,7 +1648,7 @@ export default function App() {
           annotations={activeFrame.annotations}
           guideAnnotations={currentDrillStep?.guideAnnotations ?? []}
           showGuide={showDrillGuide}
-          tableSizeId={prefs.tableSizeId}
+          tableSizeId={effectiveTableSizeId}
           tableBrandId={prefs.tableBrandId}
           clothColorId={prefs.clothColorId}
           ballStyleId={prefs.ballStyleId}
@@ -1297,19 +1689,47 @@ export default function App() {
           onInteractingChange={setIsTableInteracting}
         />
 
-        {/* Subtle Empty-Table Hint */}
+        {/* Interactive Empty-Table Onboarding Starter Chips */}
         {activeFrame.balls.length === 0 &&
           activeFrame.annotations.length === 0 &&
           !activeDrill &&
           toolMode !== 'shoot' &&
           !hudHidden && (
-            <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-max max-w-[82%] flex flex-col items-center gap-2.5">
-            <div className="px-4 py-2 rounded-full bg-zinc-950/72 border border-white/10 backdrop-blur-md text-center shadow-xl">
-              <span className="text-xs sm:text-sm font-medium text-zinc-200">
-                Tap <strong className="text-emerald-300">Balls</strong> to rack — or open the{' '}
-                <strong className="text-emerald-300">✦ Wheel</strong> for AR, Scan &amp; Drills
-              </span>
-            </div>
+            <div className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-max max-w-[90%] flex flex-col items-center gap-2.5">
+              <div className="px-4 py-2 rounded-2xl bg-zinc-950/78 border border-white/12 backdrop-blur-md text-center shadow-xl">
+                <div className="text-xs sm:text-sm font-semibold text-zinc-100">
+                  Start on the table
+                </div>
+                <div className="mt-2 flex items-center justify-center gap-1.5 flex-wrap pointer-events-auto">
+                  <button
+                    type="button"
+                    data-testid="onboard-8ball"
+                    onClick={() => handleQuickRack('8-ball')}
+                    className="h-8 px-3 rounded-full bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-zinc-950 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all"
+                  >
+                    <LayoutGrid className="w-3.5 h-3.5" />
+                    <span>8-Ball Rack</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="onboard-drill"
+                    onClick={() => openDrawer('drills')}
+                    className="h-8 px-3 rounded-full bg-sky-500/20 hover:bg-sky-500/32 active:scale-95 border border-sky-400/45 text-sky-100 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all"
+                  >
+                    <Target className="w-3.5 h-3.5 text-sky-300" />
+                    <span>Try a Drill</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="onboard-map"
+                    onClick={() => handleLaunchAr('simulate')}
+                    className="h-8 px-3 rounded-full bg-fuchsia-500/20 hover:bg-fuchsia-500/32 active:scale-95 border border-fuchsia-400/45 text-fuchsia-100 text-xs font-bold flex items-center gap-1.5 shadow-md transition-all"
+                  >
+                    <Wand2 className="w-3.5 h-3.5 text-fuchsia-300" />
+                    <span>Map Table</span>
+                  </button>
+                </div>
+              </div>
               {installPrompt.canInstall && (
                 <button
                   type="button"
@@ -1527,6 +1947,7 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   setRadialWheelOpen(false);
+                  setToolDiscOpen(false);
                   setHudHidden(true);
                 }}
                 title="Focus Mode (Hide all controls)"
@@ -1548,40 +1969,39 @@ export default function App() {
               </button>
             </div>
           </div>
-
-          {/* Floating Active Drill Coaching HUD (drops right beneath the top bar) */}
-          {activeDrill && (
-            <div className="pointer-events-auto mt-1">
-              <DrillCoachBar
-                drill={activeDrill}
-                stepIndex={drillStepIndex}
-                showGuide={showDrillGuide}
-                progress={currentDrillProg}
-                scanGrade={drillScanGrade}
-                onSelectStep={(idx) => {
-                  setDrillScanGrade(null);
-                  setScanOverlayUrl(null);
-                  loadDrillStep(activeDrill, idx);
-                }}
-                onToggleGuide={() => setShowDrillGuide((v) => !v)}
-                onRecordMade={() => recordDrillAttempt(true)}
-                onRecordMissed={() => recordDrillAttempt(false)}
-                onResetStepBalls={() => {
-                  setDrillScanGrade(null);
-                  setScanOverlayUrl(null);
-                  loadDrillStep(activeDrill, drillStepIndex);
-                }}
-                onArSpotSetup={() => handleLaunchAr('drill')}
-                onScanAfterShot={() => {
-                  setScannerDrillMode(true);
-                  setScannerOpen(true);
-                }}
-                onDismissGrade={() => setDrillScanGrade(null)}
-                onExitDrill={handleExitDrill}
-              />
-            </div>
-          )}
         </header>
+      )}
+
+      {/* Collapsible Tap-Away Drill Coaching Pill & Popover (mounted outside header stacking context!) */}
+      {activeDrill && !hudHidden && (
+        <DrillCoachBar
+          drill={activeDrill}
+          stepIndex={drillStepIndex}
+          showGuide={showDrillGuide}
+          progress={currentDrillProg}
+          scanGrade={drillScanGrade}
+          faded={hudAutoFaded}
+          onSelectStep={(idx) => {
+            setDrillScanGrade(null);
+            setScanOverlayUrl(null);
+            loadDrillStep(activeDrill, idx);
+          }}
+          onToggleGuide={() => setShowDrillGuide((v) => !v)}
+          onRecordMade={() => recordDrillAttempt(true, drillStepIndex)}
+          onRecordMissed={() => recordDrillAttempt(false, drillStepIndex)}
+          onResetStepBalls={() => {
+            setDrillScanGrade(null);
+            setScanOverlayUrl(null);
+            loadDrillStep(activeDrill, drillStepIndex);
+          }}
+          onArSpotSetup={() => handleLaunchAr('drill')}
+          onScanAfterShot={() => {
+            setScannerDrillMode(true);
+            setScannerOpen(true);
+          }}
+          onDismissGrade={() => setDrillScanGrade(null)}
+          onExitDrill={handleExitDrill}
+        />
       )}
 
       {/* Focus / Cinema Mode Restore Pill */}
@@ -1632,34 +2052,67 @@ export default function App() {
         </div>
       )}
 
-      {/* Real ↔ Virtual Photo Crossfade Peek Pill (floats cleanly when scanned photo backdrop active) */}
+      {/* Real ↔ Virtual Photo Crossfade Peek Pill (auto-collapses into tiny Photo chip 2.4s after fade!) */}
       {scanOverlayUrl && !hudHidden && (
-        <div className="fixed top-12 left-2.5 sm:left-4 z-30 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-950/88 border border-sky-400/40 backdrop-blur-xl shadow-lg">
-          <span className="text-[11px] font-semibold text-sky-200 whitespace-nowrap">
-            Real ↔ Virtual
-          </span>
-          <input
-            type="range"
-            aria-label="Blend scanned real photo with virtual table"
-            min={0}
-            max={1}
-            step={0.02}
-            value={scanOverlayOpacity}
-            onChange={(e) => {
-              setScanOverlayAnimated(false);
-              setScanOverlayOpacity(parseFloat(e.target.value));
-            }}
-            className="w-20 sm:w-24 accent-sky-400 cursor-pointer"
-          />
-          <button
-            type="button"
-            onClick={() => setScanOverlayUrl(null)}
-            aria-label="Hide scanned photo backdrop"
-            className="w-5 h-5 rounded-md hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center"
+        scanSliderExpanded ? (
+          <div className="fixed top-12 left-2.5 sm:left-4 z-30 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-950/88 border border-sky-400/40 backdrop-blur-xl shadow-lg">
+            <span className="text-[11px] font-semibold text-sky-200 whitespace-nowrap">
+              Real ↔ Virtual
+            </span>
+            <input
+              type="range"
+              aria-label="Blend scanned real photo with virtual table"
+              min={0}
+              max={1}
+              step={0.02}
+              value={scanOverlayOpacity}
+              onPointerDown={() => {
+                if (scanCollapseTimerRef.current) clearTimeout(scanCollapseTimerRef.current);
+              }}
+              onChange={(e) => {
+                if (scanCollapseTimerRef.current) clearTimeout(scanCollapseTimerRef.current);
+                setScanOverlayAnimated(false);
+                setScanOverlayOpacity(parseFloat(e.target.value));
+              }}
+              className="w-20 sm:w-24 accent-sky-400 cursor-pointer"
+            />
+            <button
+              type="button"
+              onClick={() => setScanSliderExpanded(false)}
+              title="Collapse photo slider"
+              aria-label="Collapse photo slider"
+              className="w-5 h-5 rounded-md hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        ) : (
+          <div
+            className={`fixed top-12 left-2.5 sm:left-4 z-30 flex items-center gap-1 p-1 rounded-full bg-zinc-950/85 border border-sky-400/35 backdrop-blur-xl shadow-lg transition-opacity duration-150 ${
+              hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
+            }`}
           >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
+            <button
+              type="button"
+              data-testid="photo-crossfade-chip"
+              onClick={() => setScanSliderExpanded(true)}
+              title="Show Real ↔ Virtual photo crossfade slider"
+              className="h-6 px-2 rounded-full hover:bg-sky-500/20 text-[11px] font-semibold text-sky-200 flex items-center gap-1"
+            >
+              <ImageIcon className="w-3 h-3 text-sky-300" />
+              <span>Photo</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setScanOverlayUrl(null)}
+              title="Remove scanned photo backdrop"
+              aria-label="Hide scanned photo backdrop"
+              className="w-5 h-5 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )
       )}
 
       {/* Active Cue-Spin Indicator Pill */}
@@ -1682,16 +2135,17 @@ export default function App() {
                 cx={activeFrame.cueTip.tipX * 11}
                 cy={-activeFrame.cueTip.tipY * 11}
                 r="2.8"
-                fill="#dc2626"
+                fill={activeFrame.cueTip.shotMode === 'jump' ? '#7c3aed' : '#dc2626'}
               />
             </svg>
             <span className="text-[11px] font-medium text-zinc-200">
-              {describeCueTip(activeFrame.cueTip.tipX, activeFrame.cueTip.tipY)} · {activeFrame.cueTip.speed}/5
+              {describeCueTip(activeFrame.cueTip.tipX, activeFrame.cueTip.tipY)} ·{' '}
+              {activeFrame.cueTip.speed}/5
             </span>
           </button>
         )}
 
-      {/* Interactive Cue-Ball Spin & Speed Popover */}
+      {/* Interactive Cue-Ball Spin, Shot Mode & Speed Popover (Bottom-Left Thumb Zone!) */}
       {spinPadOpen && (
         <div
           data-testid="spin-pad-backdrop"
@@ -1701,13 +2155,15 @@ export default function App() {
       )}
       {spinPadOpen && (
         <div
-          className={`fixed right-2.5 sm:right-4 z-40 ${
-            shortLandscape ? 'top-[max(0.4rem,env(safe-area-inset-top))]' : 'top-12'
+          className={`fixed left-2.5 sm:left-4 z-40 ${
+            shortLandscape ? 'bottom-[56px]' : 'bottom-[66px]'
           }`}
         >
           <CueSpinPad
             wide={shortLandscape}
             cueTip={activeFrame.cueTip}
+            clothSpeedId={prefs.clothSpeedId}
+            onChangeClothSpeed={handleChangeClothSpeed}
             onChange={(nextCueTip: CueTipState) => {
               updateActiveFrame((f) => ({ ...f, cueTip: nextCueTip }));
             }}
@@ -1758,43 +2214,91 @@ export default function App() {
         </div>
       )}
 
-      {/* FLOATING BOTTOM THUMB DOCK + COLLAPSIBLE TRAYS + MAGIC RADIAL COMMAND WHEEL */}
+      {/* FLOATING BOTTOM TWIN-THUMB DOCK + CONTEXTUAL FLOATING PILLS */}
       {!hudHidden && (
         <div className="fixed bottom-0 inset-x-0 z-30 pointer-events-none pb-[max(0.45rem,env(safe-area-inset-bottom))] flex flex-col items-center gap-1.5">
-          {/* Contextual Pop-Over Tray 1: Draw Tools Ribbon (only when Draw tray open!) */}
-          {drawTrayOpen && !isDraggingTableBall && toolMode !== 'shoot' && (
+          {/* Compact Floating Markup Selection Pill (works in Move AND Draw modes!) */}
+          {selectedAnnotation && !isDraggingTableBall && toolMode !== 'shoot' && (
             <div
-              className={`w-full pointer-events-auto transition-opacity duration-150 ${
+              data-testid="selected-markup-pill"
+              onPointerDown={(e) => e.stopPropagation()}
+              className={`pointer-events-auto flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-950/92 border border-sky-400/45 backdrop-blur-xl shadow-2xl transition-opacity duration-150 ${
                 hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
               }`}
             >
-              <DrawToolbar
-                toolMode={toolMode}
-                drawColor={drawColor}
-                drawStrokeStyle={drawStrokeStyle}
-                drawArrowEnd={drawArrowEnd}
-                curveBendPreset={curveBendPreset}
-                snapEnabled={prefs.snapEnabled}
-                annotationCount={activeFrame.annotations.length}
-                selectedAnnotationId={selectedAnnotationId}
-                selectedIsCurve={selectedIsCurve}
-                onChangeCurveBendPreset={handleChangeCurveBendPreset}
-                onFlipSelectedCurve={handleFlipSelectedCurve}
-                onSelectTool={(mode, color, style) => {
-                  handleSelectTool(mode, color, style);
-                  if (mode === 'move' || mode === 'shoot') {
-                    setDrawTrayOpen(false);
-                  }
+              {selectedIsCurve && (
+                <button
+                  type="button"
+                  data-testid="curve-flip-arc"
+                  onClick={handleFlipSelectedCurve}
+                  className="h-7 px-2.5 rounded-full bg-sky-500/20 hover:bg-sky-500/35 border border-sky-400/40 text-sky-200 text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
+                >
+                  <FlipVertical2 className="w-3.5 h-3.5" />
+                  <span>Flip Arc</span>
+                </button>
+              )}
+
+              {/* Cycle Color Dot on Selected Markup */}
+              <button
+                type="button"
+                title="Cycle selected markup color"
+                aria-label="Cycle selected markup color"
+                onClick={() => {
+                  const idx = DRAW_COLOR_SWATCHES.findIndex(
+                    (c) => c.hex === selectedAnnotation.color
+                  );
+                  const nextHex =
+                    DRAW_COLOR_SWATCHES[(idx + 1) % DRAW_COLOR_SWATCHES.length].hex;
+                  handleUpdateAnnotation(
+                    selectedAnnotation.id,
+                    (ann) => ({ ...ann, color: nextHex }),
+                    true
+                  );
                 }}
-                onChangeColor={setDrawColor}
-                onChangeStrokeStyle={setDrawStrokeStyle}
-                onToggleArrowEnd={() => setDrawArrowEnd((v) => !v)}
-                onToggleSnap={() => setPrefs((p) => ({ ...p, snapEnabled: !p.snapEnabled }))}
-                onDeleteSelected={() => {
-                  if (selectedAnnotationId) handleDeleteAnnotation(selectedAnnotationId);
-                }}
-                onClearAnnotations={handleClearAnnotations}
+                className="w-6 h-6 rounded-full border-2 border-white/80 hover:scale-110 transition-transform flex-shrink-0"
+                style={{ backgroundColor: selectedAnnotation.color }}
               />
+
+              {/* Cycle Stroke Style if markup supports strokeStyle */}
+              {'strokeStyle' in selectedAnnotation && (
+                <button
+                  type="button"
+                  title="Cycle selected stroke style"
+                  onClick={() => {
+                    const idx = STROKE_STYLE_ORDER.indexOf(selectedAnnotation.strokeStyle);
+                    const nextStyle =
+                      STROKE_STYLE_ORDER[(idx + 1) % STROKE_STYLE_ORDER.length];
+                    handleUpdateAnnotation(
+                      selectedAnnotation.id,
+                      (ann) =>
+                        'strokeStyle' in ann ? { ...ann, strokeStyle: nextStyle } : ann,
+                      true
+                    );
+                  }}
+                  className="h-7 px-2 rounded-full bg-white/10 hover:bg-white/20 text-zinc-200 text-[11px] font-semibold capitalize whitespace-nowrap"
+                >
+                  {selectedAnnotation.strokeStyle}
+                </button>
+              )}
+
+              <button
+                type="button"
+                data-testid="selected-markup-delete"
+                onClick={() => handleDeleteAnnotation(selectedAnnotation.id)}
+                className="h-7 px-2.5 rounded-full bg-rose-500/22 hover:bg-rose-500/35 border border-rose-400/45 text-rose-200 text-xs font-semibold flex items-center gap-1 whitespace-nowrap"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>Delete Markup</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSelectedAnnotationId(null)}
+                aria-label="Deselect markup"
+                className="w-6 h-6 rounded-full hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             </div>
           )}
 
@@ -1824,11 +2328,12 @@ export default function App() {
                 onDropFromRack={handleDropFromRack}
                 onRackLiftChange={setIsRackLifting}
                 onRandomize={handleRandomLayout}
+                onQuickRack={handleQuickRack}
               />
             </div>
           )}
 
-          {/* Slim Floating Thumb Dock (Balls · Move / Shoot / Draw · Magic Radial Command Wheel) */}
+          {/* Twin-Thumb Dock: [ToolRadialDisc] · [Balls | Move | Shoot | Draw] · [RadialNavWheel] */}
           <div
             ref={dockRowRef}
             data-testid="thumb-dock"
@@ -1838,68 +2343,109 @@ export default function App() {
                 : 'max-w-xl px-2 sm:px-4'
             }`}
           >
-            {/* Left: Collapsible Ball Rack Pill */}
+            {/* Left Thumb: Radial Tool Disc (zero felt obstruction!) */}
             {!shotInline && (
-            <button
-              type="button"
-              data-testid="toggle-rack-button"
-              onClick={() => {
-                if (toolMode === 'shoot') {
-                  handleSelectTool('move');
-                  setRackOpen(true);
-                  setDrawTrayOpen(false);
-                  return;
-                }
-                setRackOpen((v) => {
-                  const next = !v;
-                  if (next && window.innerWidth < 768) setDrawTrayOpen(false);
-                  return next;
-                });
-              }}
-              className={`pointer-events-auto flex-shrink-0 h-11 px-2.5 sm:px-3 rounded-2xl border backdrop-blur-xl shadow-xl flex items-center gap-1.5 transition-all duration-150 ${
-                hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
-              } ${
-                rackOpen && toolMode !== 'shoot'
-                  ? 'bg-emerald-500/22 border-emerald-400/55 text-emerald-200'
-                  : 'bg-zinc-950/82 border-white/12 text-zinc-200 hover:bg-zinc-900/90'
-              }`}
-            >
-              <span className="flex items-center -space-x-1.5">
-                <span className="w-3.5 h-3.5 rounded-full bg-[#faf7ef] border border-zinc-400/60 shadow-sm inline-block" />
-                <span className="w-3.5 h-3.5 rounded-full bg-zinc-900 border border-white/40 text-[7.5px] font-extrabold text-white flex items-center justify-center">
-                  8
-                </span>
-              </span>
-              {dockSqueeze < 1 && <span className="text-[11px] sm:text-xs font-bold">Balls</span>}
-              {activeFrame.balls.length > 0 && (
-                <span className="px-1.5 py-0.5 rounded-full bg-white/10 text-[10px] font-bold tabular-nums text-zinc-200">
-                  {activeFrame.balls.length}
-                </span>
-              )}
-            </button>
+              <div className="pointer-events-auto flex-shrink-0">
+                <ToolRadialDisc
+                  open={toolDiscOpen}
+                  onOpenChange={(next) => {
+                    setToolDiscOpen(next);
+                    if (next) {
+                      setRadialWheelOpen(false);
+                      if (window.innerWidth < 768) setRackOpen(false);
+                    }
+                  }}
+                  hidden={hudAutoFaded}
+                  compact={shortLandscape}
+                  toolMode={toolMode}
+                  drawColor={drawColor}
+                  drawStrokeStyle={drawStrokeStyle}
+                  drawArrowEnd={drawArrowEnd}
+                  curveBendPreset={curveBendPreset}
+                  snapEnabled={prefs.snapEnabled}
+                  annotationCount={activeFrame.annotations.length}
+                  onSelectTool={(mode, color, style) => {
+                    handleSelectTool(mode, color, style);
+                    if (window.innerWidth < 768 && mode !== 'move') {
+                      setRackOpen(false);
+                    }
+                  }}
+                  onChangeColor={handleChangeDrawColor}
+                  onChangeStrokeStyle={setDrawStrokeStyle}
+                  onToggleArrowEnd={() => setDrawArrowEnd((v) => !v)}
+                  onChangeCurveBendPreset={handleChangeCurveBendPreset}
+                  onToggleSnap={() => setPrefs((p) => ({ ...p, snapEnabled: !p.snapEnabled }))}
+                  onClearAnnotations={handleClearAnnotations}
+                />
+              </div>
             )}
 
-            {/* Center: Ultra-Clean 3-Mode Segmented Glass Pill (Move · Shoot · Draw) */}
+            {/* Center: Compact 4-Item Segmented Glass Pill (Balls | Move · Shoot · Draw) */}
             <div
               className={`pointer-events-auto flex-shrink-0 h-11 p-1 rounded-2xl bg-zinc-950/82 border border-white/12 backdrop-blur-xl shadow-xl flex items-center gap-0.5 transition-opacity duration-150 ${
                 hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
               }`}
             >
+              {!shotInline && (
+                <>
+                  <button
+                    type="button"
+                    data-testid="toggle-rack-button"
+                    onClick={() => {
+                      setToolDiscOpen(false);
+                      if (toolMode === 'shoot') {
+                        handleSelectTool('move');
+                        setRackOpen(true);
+                        return;
+                      }
+                      setRackOpen((v) => !v);
+                    }}
+                    className={`h-9 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
+                      rackOpen && toolMode !== 'shoot'
+                        ? 'bg-emerald-500/22 text-emerald-200 ring-1 ring-emerald-400/45'
+                        : 'text-zinc-300 hover:text-white hover:bg-white/10'
+                    }`}
+                  >
+                    <span className="flex items-center -space-x-1.5 flex-shrink-0">
+                      <span className="w-3 h-3 rounded-full bg-[#faf7ef] border border-zinc-400/60 shadow-sm inline-block" />
+                      <span className="w-3 h-3 rounded-full bg-zinc-900 border border-white/40 text-[7px] font-extrabold text-white flex items-center justify-center">
+                        8
+                      </span>
+                    </span>
+                    {dockSqueeze < 1 && <span>Balls</span>}
+                    {activeFrame.balls.length > 0 && (
+                      <span className="px-1 py-0.5 rounded-full bg-white/10 text-[9.5px] font-bold tabular-nums text-zinc-200">
+                        {activeFrame.balls.length}
+                      </span>
+                    )}
+                  </button>
+                  <div className="w-px h-5 bg-white/10 mx-0.5 flex-shrink-0" />
+                </>
+              )}
+
               <button
                 type="button"
                 data-testid="dock-mode-move"
                 onClick={() => {
                   handleSelectTool('move');
-                  setDrawTrayOpen(false);
+                  setToolDiscOpen(false);
                 }}
-                className={`h-9 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
+                className={`h-9 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
                   toolMode === 'move'
                     ? 'bg-emerald-500 text-zinc-950 shadow-sm'
                     : 'text-zinc-300 hover:text-white hover:bg-white/10'
                 }`}
               >
                 <MousePointer2 className="w-3.5 h-3.5 flex-shrink-0" />
-                <span className={shotInline || (dockSqueeze >= 2 && toolMode !== 'move') ? 'hidden' : ''}>Move</span>
+                <span
+                  className={
+                    shotInline || dockSqueeze >= 3 || (dockSqueeze >= 2 && toolMode !== 'move')
+                      ? 'hidden'
+                      : ''
+                  }
+                >
+                  Move
+                </span>
               </button>
 
               <button
@@ -1907,17 +2453,25 @@ export default function App() {
                 data-testid="dock-mode-shoot"
                 onClick={() => {
                   handleSelectTool('shoot');
-                  setDrawTrayOpen(false);
+                  setToolDiscOpen(false);
                   setRackOpen(false);
                 }}
-                className={`h-9 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
+                className={`h-9 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
                   toolMode === 'shoot'
                     ? 'bg-amber-400 text-zinc-950 shadow-sm'
                     : 'text-zinc-300 hover:text-amber-200 hover:bg-white/10'
                 }`}
               >
                 <Zap className="w-3.5 h-3.5 flex-shrink-0" />
-                <span className={shotInline || (dockSqueeze >= 2 && toolMode !== 'shoot') ? 'hidden' : ''}>Shoot</span>
+                <span
+                  className={
+                    shotInline || dockSqueeze >= 3 || (dockSqueeze >= 2 && toolMode !== 'shoot')
+                      ? 'hidden'
+                      : ''
+                  }
+                >
+                  Shoot
+                </span>
               </button>
 
               <button
@@ -1925,25 +2479,38 @@ export default function App() {
                 data-testid="dock-mode-draw"
                 onClick={() => {
                   if (!isDrawToolActive) {
-                    handleSelectTool('object-line', '#fbbf24', 'solid');
-                    setDrawTrayOpen(true);
+                    const lastTool = lastDrawToolRef.current;
+                    handleSelectTool(lastTool);
                     if (window.innerWidth < 768) setRackOpen(false);
                   } else {
-                    setDrawTrayOpen((v) => {
+                    setToolDiscOpen((v) => {
                       const next = !v;
-                      if (next && window.innerWidth < 768) setRackOpen(false);
+                      if (next) {
+                        setRadialWheelOpen(false);
+                        if (window.innerWidth < 768) setRackOpen(false);
+                      }
                       return next;
                     });
                   }
                 }}
-                className={`h-9 px-2.5 sm:px-3 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
-                  isDrawToolActive || drawTrayOpen
+                className={`h-9 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
+                  isDrawToolActive || toolDiscOpen
                     ? 'bg-sky-500 text-zinc-950 shadow-sm'
                     : 'text-zinc-300 hover:text-sky-200 hover:bg-white/10'
                 }`}
               >
                 <Pencil className="w-3.5 h-3.5 flex-shrink-0" />
-                <span className={shotInline || (dockSqueeze >= 2 && !(isDrawToolActive || drawTrayOpen)) ? 'hidden' : ''}>Draw</span>
+                <span
+                  className={
+                    shotInline ||
+                    dockSqueeze >= 3 ||
+                    (dockSqueeze >= 2 && !(isDrawToolActive || toolDiscOpen))
+                      ? 'hidden'
+                      : ''
+                  }
+                >
+                  Draw
+                </span>
               </button>
             </div>
 
@@ -1958,12 +2525,16 @@ export default function App() {
               </div>
             )}
 
-            {/* Right: Tangent Magic Radial Command Wheel Hub Orb */}
+            {/* Right Thumb: Tangent Magic Radial Command Wheel Hub Orb */}
             <div className="pointer-events-auto flex-shrink-0">
               <RadialNavWheel
                 open={radialWheelOpen}
-                onOpenChange={setRadialWheelOpen}
+                onOpenChange={(next) => {
+                  setRadialWheelOpen(next);
+                  if (next) setToolDiscOpen(false);
+                }}
                 hidden={hudAutoFaded}
+                compact={shortLandscape}
                 activeDrill={Boolean(activeDrill)}
                 spinEnabled={activeFrame.cueTip.enabled || spinPadOpen}
                 showDiamondGrid={prefs.showDiamondGrid}
@@ -1978,6 +2549,7 @@ export default function App() {
                 onToggleSpin={() => setSpinPadOpen((v) => !v)}
                 onOpenTableStyle={() => openDrawer('table')}
                 onOpenSaveShare={() => openDrawer('saved')}
+                onAddShotFrame={handleAddNextFrame}
                 onToggleGrid={() =>
                   setPrefs((p) => ({ ...p, showDiamondGrid: !p.showDiamondGrid }))
                 }
@@ -2001,6 +2573,7 @@ export default function App() {
         tableSizeId={prefs.tableSizeId}
         tableBrandId={prefs.tableBrandId}
         clothColorId={prefs.clothColorId}
+        clothSpeedId={prefs.clothSpeedId}
         ballStyleId={prefs.ballStyleId}
         showDiamondGrid={prefs.showDiamondGrid}
         savedDiagrams={savedDiagrams}
@@ -2018,6 +2591,7 @@ export default function App() {
         onChangeTableSize={handleChangeTableSize}
         onChangeTableBrand={handleChangeTableBrand}
         onChangeClothColor={handleChangeClothColor}
+        onChangeClothSpeed={handleChangeClothSpeed}
         onChangeBallStyle={handleChangeBallStyle}
         onToggleDiamondGrid={() =>
           setPrefs((p) => ({ ...p, showDiamondGrid: !p.showDiamondGrid }))
@@ -2027,7 +2601,7 @@ export default function App() {
       {/* Camera Photo -> Virtual Table Scanner Modal */}
       <TableScannerModal
         open={scannerOpen}
-        tableSizeId={prefs.tableSizeId}
+        tableSizeId={effectiveTableSizeId}
         ballStyleId={prefs.ballStyleId}
         activeDrillName={activeDrill?.name ?? null}
         activeDrillStep={currentDrillStep}
@@ -2045,13 +2619,14 @@ export default function App() {
             ? [...currentDrillStep.guideAnnotations, ...activeFrame.annotations]
             : activeFrame.annotations
         }
-        tableSizeId={prefs.tableSizeId}
+        tableSizeId={effectiveTableSizeId}
         clothColorId={prefs.clothColorId}
         activeDrill={activeDrill}
+        activeDrillStepIndex={drillStepIndex}
         onImportSnapshot={handleArSnapshotImport}
         onSelectDrillFromAr={handleSelectDrill}
         onSyncVirtualBalls={(nextBalls) => {
-          const sanitized = sanitizeAllBalls(nextBalls, prefs.tableSizeId);
+          const sanitized = sanitizeAllBalls(nextBalls, effectiveTableSizeId);
           updateActiveFrame((f) => ({ ...f, balls: sanitized }));
         }}
       />
