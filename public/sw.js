@@ -7,7 +7,7 @@
  *   cached copy is always the right one. Cache first.
  * - Everything else on this origin: network first with a cached fallback.
  */
-const CACHE = 'tangent-offline-v8';
+const CACHE = 'tangent-offline-v9';
 const PAGE_TIMEOUT_MS = 4000;
 
 async function precacheShell() {
@@ -38,8 +38,8 @@ async function precacheShell() {
   );
   // Table artwork the scripts load later sits next to them, under hashed names.
   const late = new Set();
-  const besideRe = /new URL\("([^"]+\.(?:png|jpe?g|webp|svg|woff2?))",\s*import\.meta\.url\)/g;
-  const assetRe = /assets\/[A-Za-z0-9_.\-]+\.(?:png|jpe?g|webp|svg|js|css|woff2?)/g;
+  const besideRe = /new URL\("([^"]+\.(?:png|jpe?g|webp|svg|woff2?|mp3))",\s*import\.meta\.url\)/g;
+  const assetRe = /assets\/[A-Za-z0-9_.\-]+\.(?:png|jpe?g|webp|svg|js|css|woff2?|mp3)/g;
   for (const { url, text } of scripts) {
     const dir = url.slice(0, url.lastIndexOf('/') + 1);
     let hit;

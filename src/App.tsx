@@ -62,7 +62,7 @@ import {
   sanitizeAllBalls,
 } from '@/lib/ball-placement';
 import { simulateShot } from '@/lib/billiards-physics';
-import { playCueStrike, playJumpStrike, playSimSoundEvent } from '@/lib/pool-audio';
+import { playCueStrike, playJumpStrike, playSimSoundEvent, preloadPoolAudio } from '@/lib/pool-audio';
 import { gradeDrillOutcome, type DrillScanGrade } from '@/lib/table-scanner';
 import {
   CLOTH_SPEEDS,
@@ -828,6 +828,7 @@ export default function App() {
       if (mode !== 'move' && mode !== 'curve') setSelectedAnnotationId(null);
 
       if (mode === 'shoot') {
+        preloadPoolAudio();
         const currBalls = framesRef.current[activeIdxRef.current]?.balls ?? [];
         const hasCue = currBalls.some((b) => b.ballType === 'cue');
         if (!hasCue) {
@@ -1227,6 +1228,7 @@ export default function App() {
       setActiveFrameIndex(0);
       setSelectedAnnotationId(null);
       // Default straight into Shoot mode so the cue is in hand ready to aim & shoot!
+      preloadPoolAudio();
       setToolMode('shoot');
       setToolDiscOpen(false);
       setRackOpen(false);
