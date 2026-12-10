@@ -7,7 +7,7 @@
  *   cached copy is always the right one. Cache first.
  * - Everything else on this origin: network first with a cached fallback.
  */
-const CACHE = 'tangent-offline-v5';
+const CACHE = 'tangent-offline-v6';
 const PAGE_TIMEOUT_MS = 4000;
 
 async function precacheShell() {
@@ -16,7 +16,7 @@ async function precacheShell() {
   if (!res.ok) return;
   await cache.put('./', res.clone());
   const html = await res.text();
-  const urls = new Set(['./manifest.webmanifest', './icon.svg']);
+  const urls = new Set(['./manifest.webmanifest', './icon-192.png']);
   const re = /(?:src|href)="([^"]+)"/g;
   let m;
   while ((m = re.exec(html))) {

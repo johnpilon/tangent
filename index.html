@@ -15,12 +15,44 @@
       name="description"
       content="Tangent — Mobile-first pool & billiards shot diagrammer, play-by-play studio, and drill coach."
     />
-    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
-    <link rel="apple-touch-icon" href="./icon-192.png" />
+    <link rel="icon" type="image/png" href="./favicon.png" />
+    <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
     <link rel="manifest" href="./manifest.webmanifest" />
-    <title>Tangent — Pool Shot Lab</title>
+    <title>Tangent</title>
+    <style>
+      /* Opening splash: painted by the page itself, so it is on screen before any script loads */
+      html { background: #0e0d0b; }
+      #splash {
+        position: fixed;
+        inset: 0;
+        z-index: 9999;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        /* The dark green of the app icon's ground; the logo itself has a clear background */
+        background: #01130e;
+        transition: opacity 0.3s ease, visibility 0s linear 0.3s;
+        /* If the app never tells it to leave, it leaves by itself */
+        animation: splash-leave 0.3s ease 6s forwards;
+      }
+      #splash.is-leaving { opacity: 0; visibility: hidden; }
+      #splash img {
+        width: min(84vw, 62vh, 430px);
+        height: auto;
+        aspect-ratio: 1;
+        animation: splash-in 0.42s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+      }
+      @keyframes splash-in { from { opacity: 0; transform: scale(0.94); } }
+      @keyframes splash-leave { to { opacity: 0; visibility: hidden; } }
+      @media (prefers-reduced-motion: reduce) {
+        #splash img { animation: none; }
+      }
+    </style>
   </head>
   <body>
+    <div id="splash" aria-hidden="true">
+      <img src="./splash.webp" alt="" width="840" height="840" decoding="sync" fetchpriority="high" />
+    </div>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

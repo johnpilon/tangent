@@ -1,4 +1,4 @@
-# Tangent — Pool Shot Lab
+# Tangent
 
 **Live App (PWA):** [https://johnpilon.github.io/tangent/](https://johnpilon.github.io/tangent/)
 

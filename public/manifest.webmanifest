@@ -1,17 +1,16 @@
 {
-  "name": "Tangent — Pool Shot Lab",
+  "name": "Tangent",
   "short_name": "Tangent",
   "description": "Mobile-first pool & billiards shot diagrammer, play-by-play studio, and drill coach.",
   "start_url": "./",
   "display": "standalone",
   "display_override": ["fullscreen", "standalone"],
   "orientation": "any",
-  "background_color": "#0e0d0b",
+  "background_color": "#01130e",
   "theme_color": "#0e0d0b",
   "icons": [
     { "src": "./icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
     { "src": "./icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
-    { "src": "./icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" },
-    { "src": "./icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any" }
+    { "src": "./icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
   ]
 }
