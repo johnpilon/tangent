@@ -237,6 +237,26 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const ballDragRef = useRef<BallDragState | null>(null);
   const drawGestureRef = useRef<DrawGestureState | null>(null);
   const aimDraggingRef = useRef<number | null>(null);
+  /** What the cue stick looks like right now, for telling a grab of the stick from a touch on the cloth */
+  const cueGrabInfoRef = useRef<{
+    cPx: TablePoint;
+    tPx: TablePoint;
+    tip: TablePoint;
+    stickLen: number;
+    ballRadiusPx: number;
+  } | null>(null);
+  /**
+   * Set while the finger is steering the stick by its butt: the stick pivots on the cue ball
+   * and follows the finger, so the shot points the opposite way from the finger.
+   */
+  const aimSteerRef = useRef<{
+    pointerId: number;
+    /** Stick angle minus finger angle at the moment of the grab, so nothing jumps */
+    angleOffset: number;
+    aimLen: number;
+    startClient: { x: number; y: number };
+    moved: boolean;
+  } | null>(null);
   const curveHandleDragRef = useRef<{ id: string; pointerId: number } | null>(null);
   const eraserDraggingRef = useRef<number | null>(null);
   const erasedIdsThisStrokeRef = useRef<Set<string>>(new Set());
@@ -660,6 +680,44 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         } catch {
           // ignore
         }
+        // Touching the stick itself grabs it; anywhere else on the cloth means "aim here"
+        aimSteerRef.current = null;
+        const grab = cueGrabInfoRef.current;
+        const stage = tableRef.current?.getBoundingClientRect();
+        if (grab && stage && stage.width > 0) {
+          const cssPerTablePx =
+            (isPortrait ? stage.height : stage.width) / TABLE_ARTWORK.width;
+          const reach = 26 / Math.max(0.05, cssPerTablePx); // a thumb's width either side
+          const aimDx = grab.tPx.x - grab.cPx.x;
+          const aimDy = grab.tPx.y - grab.cPx.y;
+          const aimLen = Math.hypot(aimDx, aimDy);
+          const ux = aimDx / aimLen;
+          const uy = aimDy / aimLen;
+          // How far behind the cue ball the touch is (along the stick), and how far off its line
+          const relX = rawPx.x - grab.cPx.x;
+          const relY = rawPx.y - grab.cPx.y;
+          const behind = -(relX * ux + relY * uy);
+          const offLine = Math.abs(relX * -uy + relY * ux);
+          const buttEnd = Math.hypot(grab.tip.x - grab.cPx.x, grab.tip.y - grab.cPx.y) + grab.stickLen;
+          const onStick =
+            offLine <= reach && behind >= grab.ballRadiusPx * 1.6 && behind <= buttEnd + reach;
+          // A ball lying under the stick is still a ball to aim at
+          const onABall = ballsRef.current.some((b) => {
+            if (b.ballType === 'cue') return false;
+            const p = feltToTablePx({ u: b.u, v: b.v });
+            return Math.hypot(p.x - rawPx.x, p.y - rawPx.y) <= grab.ballRadiusPx * 1.7;
+          });
+          if (onStick && !onABall) {
+            aimSteerRef.current = {
+              pointerId: e.pointerId,
+              angleOffset: Math.atan2(uy, ux) - Math.atan2(-relY, -relX),
+              aimLen,
+              startClient: { x: e.clientX, y: e.clientY },
+              moved: false,
+            };
+            return;
+          }
+        }
         onAimChange(tablePxToFelt(rawPx));
         return;
       }
@@ -736,6 +794,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     },
     [
       clientToTablePx,
+      isPortrait,
       onAimChange,
       onDeleteAnnotation,
       onInteractingChange,
@@ -773,6 +832,37 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       if (aimDraggingRef.current === e.pointerId) {
         const rawPx = clientToTablePx(e.clientX, e.clientY);
+        const steer = aimSteerRef.current;
+        const grab = cueGrabInfoRef.current;
+        if (steer && steer.pointerId === e.pointerId && grab) {
+          if (
+            !steer.moved &&
+            Math.hypot(e.clientX - steer.startClient.x, e.clientY - steer.startClient.y) < 6
+          ) {
+            return; // not a drag yet
+          }
+          steer.moved = true;
+          const relX = rawPx.x - grab.cPx.x;
+          const relY = rawPx.y - grab.cPx.y;
+          // Right on top of the cue ball there is no direction to read
+          if (Math.hypot(relX, relY) < grab.ballRadiusPx * 1.2) return;
+          const angle = Math.atan2(-relY, -relX) + steer.angleOffset;
+          const dirX = Math.cos(angle);
+          const dirY = Math.sin(angle);
+          // Keep the aim point at its distance, but never past the cushions
+          const lo = feltToTablePx({ u: 0, v: 0 });
+          const hi = feltToTablePx({ u: 1, v: 1 });
+          let len = steer.aimLen;
+          if (dirX > 1e-6) len = Math.min(len, (hi.x - grab.cPx.x) / dirX);
+          else if (dirX < -1e-6) len = Math.min(len, (lo.x - grab.cPx.x) / dirX);
+          if (dirY > 1e-6) len = Math.min(len, (hi.y - grab.cPx.y) / dirY);
+          else if (dirY < -1e-6) len = Math.min(len, (lo.y - grab.cPx.y) / dirY);
+          len = Math.max(grab.ballRadiusPx, len);
+          onAimChange(
+            tablePxToFelt({ x: grab.cPx.x + dirX * len, y: grab.cPx.y + dirY * len })
+          );
+          return;
+        }
         onAimChange(tablePxToFelt(rawPx));
         return;
       }
@@ -867,6 +957,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       if (aimDraggingRef.current === e.pointerId) {
         aimDraggingRef.current = null;
+        // The stick is a handle: touching it without dragging leaves the aim alone
+        aimSteerRef.current = null;
         onInteractingChange?.(false);
         try {
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -1074,6 +1166,15 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     replaySimulation,
     toolMode,
   ]);
+  cueGrabInfoRef.current = cueStickGeom
+    ? {
+        cPx: cueStickGeom.cPx,
+        tPx: cueStickGeom.tPx,
+        tip: cueStickGeom.tip,
+        stickLen: cueStickGeom.stickLen,
+        ballRadiusPx,
+      }
+    : null;
 
   return (
     <div
