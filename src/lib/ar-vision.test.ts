@@ -1198,4 +1198,72 @@ describe('AR vision: pictures whose balls are not regulation size', () => {
     expect(typeNear(found, greenSet[2], spec.ballDiameterM * 1.4)).toBe('6');
     expect(typeNear(found, greenSet[3], spec.ballDiameterM * 1.4)).toBe('14');
   });
+
+  it('finds cue ball, TV pink/tan, stripes, and dark green 6-ball under warm 2700K pool lights on teal cloth', () => {
+    // Models a real Valley bar box with teal-green cloth under warm tungsten overhead lamps
+    // (blue channel suppressed ~35%, so white reads warm cream and TV pink shifts warm!)
+    const tealCloth: Rgb = [42, 138, 134];
+    const warmLight = (rgb: Rgb): Rgb => [
+      Math.min(255, Math.round(rgb[0] * 1.0)),
+      Math.min(255, Math.round(rgb[1] * 0.91)),
+      Math.min(255, Math.round(rgb[2] * 0.66)),
+    ];
+    const warmWhite = warmLight([245, 245, 245]);
+    const set: SceneBall[] = [
+      { u: 0.52, v: 0.74, rgb: warmWhite }, // warm cream cue ball
+      { u: 0.31, v: 0.16, rgb: warmLight([235, 118, 152]), capRgb: warmWhite }, // 12 TV pink stripe
+      { u: 0.44, v: 0.36, rgb: warmLight([236, 116, 26]), capRgb: warmWhite }, // 13 orange stripe
+      { u: 0.53, v: 0.4, rgb: [20, 22, 22], numberDir: [0, 0, 1] }, // 8-ball
+      { u: 0.74, v: 0.5, rgb: warmLight([176, 128, 72]) }, // 7 TV tan
+      { u: 0.38, v: 0.76, rgb: warmLight([204, 42, 46]) }, // 3 red solid
+      { u: 0.26, v: 0.76, rgb: warmLight([240, 200, 32]), capRgb: warmWhite }, // 9 yellow stripe
+      { u: 0.72, v: 0.68, rgb: [14, 58, 54], numberDir: [0, 0, 1] }, // 6 dark green on teal cloth
+    ];
+    const pixels = renderTableScene(pose, W, H, set, { cloth: tealCloth });
+    const found = detectBallsInCameraFrame(pixels, W, H, pose);
+    expect(found.length).toBe(set.length);
+    expect(typeNear(found, set[0], spec.ballDiameterM * 1.4)).toBe('cue');
+    expect(typeNear(found, set[3], spec.ballDiameterM * 1.4)).toBe('8');
+    expect(typeNear(found, set[5], spec.ballDiameterM * 1.4)).toBe('3');
+    expect(typeNear(found, set[6], spec.ballDiameterM * 1.4)).toBe('9');
+    expect(typeNear(found, set[7], spec.ballDiameterM * 1.4)).toBe('6');
+  });
+
+  it('stays accurate across common lighting conditions: warm 2700K (with/without cue), cool 6500K fluorescent, and dim bar light', () => {
+    const baseBalls: Array<SceneBall & { expected: string }> = [
+      { expected: 'cue', u: 0.2, v: 0.55, rgb: [244, 242, 238] },
+      { expected: '1', u: 0.34, v: 0.25, rgb: [240, 200, 30] },
+      { expected: '2', u: 0.48, v: 0.72, rgb: [34, 72, 196] },
+      { expected: '3', u: 0.62, v: 0.3, rgb: [208, 38, 42] },
+      { expected: '6', u: 0.74, v: 0.68, rgb: [18, 134, 78], numberDir: [0, 0, 1] },
+      { expected: '8', u: 0.52, v: 0.46, rgb: [22, 22, 24], numberDir: [0, 0, 1] },
+      { expected: '9', u: 0.84, v: 0.36, rgb: [240, 200, 30], capRgb: [244, 242, 238] },
+    ];
+    const conditions: Array<{ name: string; gain: [number, number, number]; dropCue?: boolean }> = [
+      { name: 'warm-2700K', gain: [1.0, 0.9, 0.68] },
+      { name: 'warm-2700K-no-cue', gain: [1.0, 0.9, 0.68], dropCue: true },
+      { name: 'cool-6500K-fluorescent', gain: [0.76, 0.94, 1.0] },
+      { name: 'dim-bar-light', gain: [0.58, 0.54, 0.44] },
+    ];
+    for (const cond of conditions) {
+      const tint = (rgb: Rgb): Rgb => [
+        Math.min(255, Math.round(rgb[0] * cond.gain[0])),
+        Math.min(255, Math.round(rgb[1] * cond.gain[1])),
+        Math.min(255, Math.round(rgb[2] * cond.gain[2])),
+      ];
+      const active = (cond.dropCue ? baseBalls.slice(1) : baseBalls).map((b) => ({
+        ...b,
+        rgb: tint(b.rgb),
+        capRgb: b.capRgb ? tint(b.capRgb) : undefined,
+      }));
+      const pixels = renderTableScene(pose, W, H, active, { cloth: tint([28, 118, 162]) });
+      const found = detectBallsInCameraFrame(pixels, W, H, pose);
+      expect(found.length, cond.name).toBe(active.length);
+      for (const b of active) {
+        expect(typeNear(found, b, spec.ballDiameterM * 1.4), `${cond.name} -> ${b.expected}`).toBe(
+          b.expected
+        );
+      }
+    }
+  });
 });

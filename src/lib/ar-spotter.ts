@@ -22,6 +22,7 @@ import {
   computeHomography,
   detectBallsFromWarpedPixels,
   detectClothColorPreset,
+  estimateWarmWhiteBalance,
   inspectBallDisc,
   isBallPixelVsCloth,
   WARP_HEIGHT,
@@ -1330,18 +1331,20 @@ export function detectBallsInCameraFrame(
   /** Brightest channel (0-255) below which a pixel is plain black in this light */
   const blackLevel = 255 * Math.max(0.09, globalCloth.v * 0.17);
 
-  // 2. Foreground mask in camera pixels, limited to the playing surface and skipping pockets
-  const rgbThresh = 54 - sensitivity * 24;
+  // 2. Foreground mask in camera pixels, limited to the playing surface and skipping pockets.
+  // Scale rgbThresh down proportionally in dim bars so dark blue/green/purple balls stay visible!
+  const lumScale = Math.max(0.55, Math.min(1, globalCloth.v / 0.52));
+  const rgbThresh = (54 - sensitivity * 24) * lumScale;
   const hueThresh = 28 - sensitivity * 10;
   const marginU = (R * 0.45) / bedW;
   const marginV = (R * 0.45) / bedH;
   const pocketsUv: Array<[number, number, number]> = [
-    [0, 0, R * 2.1],
-    [0.5, 0, R * 1.9],
-    [1, 0, R * 2.1],
-    [0, 1, R * 2.1],
-    [0.5, 1, R * 1.9],
-    [1, 1, R * 2.1],
+    [0, 0, R * 2.3],
+    [0.5, 0, R * 2.4],
+    [1, 0, R * 2.3],
+    [0, 1, R * 2.3],
+    [0.5, 1, R * 2.4],
+    [1, 1, R * 2.3],
   ];
   const h0 = Hm[0], h1 = Hm[1], h2 = Hm[2];
   const h3 = Hm[3], h4 = Hm[4], h5 = Hm[5];
@@ -1502,6 +1505,7 @@ export function detectBallsInCameraFrame(
     px: number;
     py: number;
     rPx: number;
+    discR: number;
     /** Share of the disc that is black (pocket, hard shadow, 8-ball) and that is plainly ball */
     black: number;
     ballish: number;
@@ -1552,6 +1556,7 @@ export function detectBallsInCameraFrame(
       px: cx,
       py: cy,
       rPx: Math.max(2, Math.sqrt(expArea / Math.PI)),
+      discR: radius,
       black: nAll > 0 ? nBlack / nAll : 0,
       ballish: nAll > 0 ? nBall / nAll : 0,
     });
@@ -1613,8 +1618,98 @@ export function detectBallsInCameraFrame(
       if (!exp || exp.r < 1.6) continue;
       const expR = exp.r;
       const expArea = Math.PI * expR * expR;
-      if (area < expArea * 0.3) continue; // chalk, lint, glare speck
       if (area > expArea * 22) continue; // arm, cue, bridge
+
+      // Small bright glossy highlight / number dot sitting on a dark same-hue ball (e.g. a dark
+      // green 6-ball on teal-green cloth whose body shares the cloth's hue and was masked as shadow!).
+      if (area < expArea * 0.3) {
+        if (area >= Math.max(5, expArea * 0.04) && litCount >= Math.max(4, area * 0.5)) {
+          const tu = Math.min(tilesU - 1, Math.max(0, Math.floor(exp.u * tilesU)));
+          const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(exp.v * tilesV)));
+          const localCloth = tileCloth[tv * tilesU + tu] ?? globalCloth;
+          const darkCut = 255 * localCloth.v * 0.6;
+          const litClothCut = 255 * localCloth.v * 0.78;
+          // Stay well clear of rails & pockets so rail shadows and pocket lips never match
+          const nearEdge =
+            exp.u * bedW < R * 2.2 ||
+            (1 - exp.u) * bedW < R * 2.2 ||
+            exp.v * bedH < R * 2.2 ||
+            (1 - exp.v) * bedH < R * 2.2;
+          // Require the seed itself to contain bright glossy/white pixels (v >= 0.7, low sat)
+          let hasGloss = false;
+          for (let k = 0; k < tail; k++) {
+            const cur = queue[k];
+            const px = (cur % rw) + x0;
+            const py = ((cur - (cur % rw)) / rw) + y0;
+            const i4 = (py * w + px) * 4;
+            const mx = Math.max(pixels[i4], pixels[i4 + 1], pixels[i4 + 2]);
+            const mn = Math.min(pixels[i4], pixels[i4 + 1], pixels[i4 + 2]);
+            if (mx >= 175 && (mx - mn) / Math.max(1, mx) <= 0.36) {
+              hasGloss = true;
+              break;
+            }
+          }
+          if (!nearEdge && hasGloss && localCloth.v > 0.25) {
+            // Overhead lamp highlight sits slightly above the sphere center (~+0.28 * expR down)
+            let bestCx = centX;
+            let bestCy = centY + expR * 0.28;
+            let bestScore = 0;
+            const stepOff = Math.max(1, expR * 0.28);
+            const rIn = expR * 0.88;
+            const rRing0 = expR * 1.35;
+            const rRing1 = expR * 1.8;
+            const rOuterInt = Math.ceil(rRing1);
+            for (const oy of [0, stepOff, stepOff * 1.8]) {
+              for (const ox of [-stepOff * 0.7, 0, stepOff * 0.7]) {
+                const tx = centX + ox;
+                const ty = centY + oy;
+                let inAll = 0, inDark = 0, outAll = 0, outCloth = 0;
+                for (let dy = -rOuterInt; dy <= rOuterInt; dy += 2) {
+                  const yy = Math.round(ty + dy);
+                  if (yy < 0 || yy >= h) continue;
+                  for (let dx = -rOuterInt; dx <= rOuterInt; dx += 2) {
+                    const d2 = dx * dx + dy * dy;
+                    if (d2 > rRing1 * rRing1) continue;
+                    const xx = Math.round(tx + dx);
+                    if (xx < 0 || xx >= w) continue;
+                    const idx4 = (yy * w + xx) * 4;
+                    const mx = Math.max(pixels[idx4], pixels[idx4 + 1], pixels[idx4 + 2]);
+                    if (d2 <= rIn * rIn) {
+                      inAll++;
+                      if (mx < darkCut) inDark++;
+                    } else if (d2 >= rRing0 * rRing0) {
+                      outAll++;
+                      if (mx >= litClothCut) outCloth++;
+                    }
+                  }
+                }
+                if (inAll >= 8 && outAll >= 12) {
+                  const darkFrac = inDark / inAll;
+                  const ringFrac = outCloth / outAll;
+                  if (darkFrac >= 0.52 && ringFrac >= 0.68) {
+                    const sc = darkFrac + ringFrac;
+                    if (sc > bestScore) {
+                      bestScore = sc;
+                      bestCx = tx;
+                      bestCy = ty;
+                    }
+                  }
+                }
+              }
+            }
+            if (bestScore > 0) {
+              // Avoid duplicating a ball whose body was already found nearby
+              const nearExisting = found.some(
+                (f) => Math.hypot(f.px - bestCx, f.py - bestCy) < expR * 2.1
+              );
+              if (!nearExisting) {
+                pushCandidate(bestCx, bestCy, expR, expArea * 0.78, expArea);
+              }
+            }
+          }
+        }
+        continue;
+      }
 
       // Reject thin elongated rods (pool cue sticks, bridges, baulk lines, watermarks) at ANY
       // orientation via 2D PCA eigenvalues — even tilted diagonally where bbox looks square!
@@ -1735,12 +1830,14 @@ export function detectBallsInCameraFrame(
         if (litCount <= expArea * 1.9 && lw <= expR * 3 && lh <= expR * 3 && litAspect < 1.9) {
           const cx = (litSumX / litCount) * 0.55 + (lx0 + lx1) * 0.5 * 0.45 + x0;
           // The lamp lights the top of a ball, so the top edge is real even when the bottom is
-          // lost in black: hang the centre one radius below it.
+          // lost in black: hang the centre one radius below it, using the measured lit radius
+          // when the balls are slightly larger than the selected table size (e.g. 7ft on 8ft setting).
+          const litR = Math.max(expR, Math.min(expR * 1.2, Math.max(lw, lh) * 0.5));
           const cy =
             lh >= expR * 1.7
               ? (litSumY / litCount) * 0.55 + (ly0 + ly1) * 0.5 * 0.45 + y0
-              : ly0 + expR + y0;
-          pushCandidate(cx, cy, expR, Math.min(litCount, expArea), expArea);
+              : ly0 + litR + y0;
+          pushCandidate(cx, cy, litR, Math.min(litCount, expArea), expArea);
         } else {
           peel(1, 0.6, Math.min(16, Math.ceil(litCount / (expArea * 0.65))));
         }
@@ -1802,9 +1899,12 @@ export function detectBallsInCameraFrame(
     Math.min(f.uRaw * bedW, (1 - f.uRaw) * bedW, f.vRaw * bedH, (1 - f.vRaw) * bedH);
   const realBalls = found.filter((f) => {
     const mostlyNotBall = f.ballish < 0.45;
-    // A pocket mouth, or the dark gap under a cushion: a good part black, the rest cloth and rail.
-    // (A ball hanging in the jaws fills its own disc, so little of it is black.)
-    if (f.black >= 0.3 && f.ballish < 0.6 && (pocketNearM(f) < 0 || edgeDistM(f) < R * 0.3)) {
+    const isDarkPocketShadow =
+      (f.black >= 0.3 || (f.cand.tone !== undefined && f.cand.tone.vMed < globalCloth.v * 0.48)) &&
+      f.ballish < 0.6;
+    // A pocket mouth, or the dark gap under a cushion: a good part black/dark, the rest cloth and rail.
+    // (A ball hanging in the jaws fills its own disc, so little of it is dark.)
+    if (isDarkPocketShadow && (pocketNearM(f) < 0 || edgeDistM(f) < R * 0.3)) {
       return false;
     }
     const neighbour = found.some(
@@ -1835,10 +1935,41 @@ export function detectBallsInCameraFrame(
     }
   }
 
+  // Warm pool-hall auto white-balance: if the scene has a warm tungsten/LED illuminant cast
+  // (detected from a warm-cream cue ball), re-inspect every kept ball disc with gentle Von Kries
+  // gains so cue ball, stripe caps, TV pink, red, and yellow all read in true neutral colours!
+  const wbGains = estimateWarmWhiteBalance(kept.map((f) => f.cand));
+  const finalCands: RawCandidate[] = [];
   const uvOf = new Map<RawCandidate, { u: number; v: number }>();
-  for (const f of kept) uvOf.set(f.cand, { u: f.u, v: f.v });
+  for (const f of kept) {
+    let cand = f.cand;
+    if (wbGains) {
+      const tu = Math.min(tilesU - 1, Math.max(0, Math.floor(f.u * tilesU)));
+      const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(f.v * tilesV)));
+      const clothHere = tileCloth[tv * tilesU + tu];
+      // Do not shift dark green/cyan/blue balls that already reflect teal/blue cloth into another hue
+      const [mr, mg, mb] = f.cand.meanRgb;
+      const warmOrNeutral = mr >= mg * 0.72 || mr >= mb * 0.72;
+      const re = inspectBallDisc(
+        pixels,
+        w,
+        h,
+        f.px,
+        f.py,
+        f.discR,
+        f.cand.area,
+        Math.PI * f.rPx * f.rPx,
+        clothHere?.h,
+        clothHere?.v,
+        warmOrNeutral ? wbGains : undefined
+      );
+      if (re) cand = re;
+    }
+    finalCands.push(cand);
+    uvOf.set(cand, { u: f.u, v: f.v });
+  }
   return classifyBallCandidates(
-    kept.map((f) => f.cand),
+    finalCands,
     Boolean(spec.isSnooker),
     (c) => uvOf.get(c) ?? { u: 0.5, v: 0.5 },
     globalCloth.v

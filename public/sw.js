@@ -7,7 +7,7 @@
  *   cached copy is always the right one. Cache first.
  * - Everything else on this origin: network first with a cached fallback.
  */
-const CACHE = 'tangent-offline-v9';
+const CACHE = 'tangent-offline-v10';
 const PAGE_TIMEOUT_MS = 4000;
 
 async function precacheShell() {

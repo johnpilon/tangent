@@ -1065,14 +1065,6 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     void applyCameraSetting(streamRef.current?.getVideoTracks()[0], 'exposure', value);
   }, []);
 
-  const cycleZoom = () => {
-    const range = camCaps.zoom ?? DIGITAL_ZOOM_RANGE;
-    const base = Math.max(1, range.min);
-    const presets = [base, 1.5, 2, 3].filter((z, i, arr) => z <= range.max && arr.indexOf(z) === i);
-    const cur = camSettings.zoom;
-    handleZoomChange(presets.find((z) => z > cur + 0.05) ?? presets[0]);
-  };
-
   const handleTorchToggle = useCallback(() => {
     setCamSettings((prev) => {
       const next = !prev.torch;
@@ -3012,15 +3004,16 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
             </div>
           </div>
 
-          {/* Camera chips, always in view: lighting (automatic by default) and zoom */}
+          {/* Camera chips, always in view: tapping EITHER Lighting OR Zoom opens the unified camera controls */}
           {engine === 'camera' && !frozen && (
             <div className="relative z-10 mt-2 ml-3 self-start flex items-center gap-1.5">
               <button
                 type="button"
                 data-testid="ar-camera-settings"
                 onClick={() => setCamPanelOpen((v) => !v)}
-                aria-label="Lighting and zoom"
-                className={`h-9 pl-2.5 pr-3 rounded-2xl border flex items-center gap-1.5 text-xs font-bold backdrop-blur-xl ${
+                aria-expanded={camPanelOpen}
+                aria-label="Lighting and zoom controls"
+                className={`h-9 pl-2.5 pr-3 rounded-2xl border flex items-center gap-1.5 text-xs font-bold backdrop-blur-xl transition-colors ${
                   camPanelOpen
                     ? 'bg-amber-400 text-zinc-950 border-amber-200'
                     : 'bg-zinc-950/80 text-zinc-100 border-white/15'
@@ -3031,11 +3024,17 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
               </button>
               <button
                 type="button"
-                onClick={cycleZoom}
-                aria-label="Zoom"
-                className="h-9 pl-2.5 pr-3 rounded-2xl bg-zinc-950/80 border border-white/15 text-zinc-100 flex items-center gap-1.5 text-xs font-bold tabular-nums backdrop-blur-xl"
+                data-testid="ar-camera-zoom-chip"
+                onClick={() => setCamPanelOpen((v) => !v)}
+                aria-expanded={camPanelOpen}
+                aria-label="Zoom and camera controls"
+                className={`h-9 pl-2.5 pr-3 rounded-2xl border flex items-center gap-1.5 text-xs font-bold tabular-nums backdrop-blur-xl transition-colors ${
+                  camPanelOpen
+                    ? 'bg-sky-400 text-zinc-950 border-sky-200'
+                    : 'bg-zinc-950/80 text-zinc-100 border-white/15'
+                }`}
               >
-                <ZoomIn className="w-4 h-4 text-sky-300" />
+                <ZoomIn className={`w-4 h-4 ${camPanelOpen ? '' : 'text-sky-300'}`} />
                 <span>{camSettings.zoom.toFixed(1)}×</span>
               </button>
               {camCaps.torch && (
@@ -3058,9 +3057,21 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
           {engine === 'camera' && camPanelOpen && !frozen && (
             <div
               data-testid="ar-camera-panel"
-              className="relative z-10 mt-2 ml-3 self-start w-[min(19rem,calc(100%-1.5rem))] p-3 rounded-2xl bg-zinc-950/92 border border-white/15 backdrop-blur-xl shadow-2xl space-y-3"
+              onPointerDown={(e) => e.stopPropagation()}
+              className="relative z-10 mt-2 ml-3 self-start w-[min(20.5rem,calc(100%-1.5rem))] p-3 rounded-2xl bg-zinc-950/92 border border-white/15 backdrop-blur-xl shadow-2xl space-y-3"
             >
-              <div className="flex items-center gap-2.5 text-zinc-200">
+              <div className="flex items-center justify-between gap-2 text-[11px] font-bold uppercase tracking-wider text-zinc-400">
+                <span>Camera Light &amp; Zoom</span>
+                <button
+                  type="button"
+                  onClick={() => setCamPanelOpen(false)}
+                  aria-label="Close camera controls"
+                  className="w-6 h-6 -mr-1 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex items-center gap-2 text-zinc-200">
                 <Sun className="w-4 h-4 flex-shrink-0 text-amber-300" />
                 <button
                   type="button"
@@ -3101,21 +3112,44 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                   />
                 )}
               </div>
-              <div className="flex items-center gap-2.5 text-zinc-200">
-                <ZoomIn className="w-4 h-4 flex-shrink-0 text-sky-300" />
-                <input
-                  type="range"
-                  aria-label="Zoom"
-                  min={Math.max(1, (camCaps.zoom ?? DIGITAL_ZOOM_RANGE).min)}
-                  max={Math.min(8, (camCaps.zoom ?? DIGITAL_ZOOM_RANGE).max)}
-                  step={(camCaps.zoom ?? DIGITAL_ZOOM_RANGE).step}
-                  value={camSettings.zoom}
-                  onChange={(e) => handleZoomChange(Number(e.target.value))}
-                  className="flex-1 min-w-0 accent-sky-400"
-                />
-                <span className="w-9 text-right text-[11px] font-bold tabular-nums">
-                  {camSettings.zoom.toFixed(1)}×
-                </span>
+              <div className="space-y-2">
+                <div className="flex items-center gap-2 text-zinc-200">
+                  <ZoomIn className="w-4 h-4 flex-shrink-0 text-sky-300" />
+                  <input
+                    type="range"
+                    aria-label="Zoom"
+                    min={Math.max(1, (camCaps.zoom ?? DIGITAL_ZOOM_RANGE).min)}
+                    max={Math.min(8, (camCaps.zoom ?? DIGITAL_ZOOM_RANGE).max)}
+                    step={(camCaps.zoom ?? DIGITAL_ZOOM_RANGE).step}
+                    value={camSettings.zoom}
+                    onChange={(e) => handleZoomChange(Number(e.target.value))}
+                    className="flex-1 min-w-0 accent-sky-400"
+                  />
+                  <span className="w-9 text-right text-[11px] font-bold tabular-nums">
+                    {camSettings.zoom.toFixed(1)}×
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 pl-6">
+                  {[1, 1.5, 2, 3]
+                    .filter((z) => z <= (camCaps.zoom ?? DIGITAL_ZOOM_RANGE).max)
+                    .map((preset) => {
+                      const active = Math.abs(camSettings.zoom - preset) < 0.08;
+                      return (
+                        <button
+                          key={preset}
+                          type="button"
+                          onClick={() => handleZoomChange(preset)}
+                          className={`flex-1 h-7 rounded-lg text-[11px] font-bold tabular-nums border transition-colors ${
+                            active
+                              ? 'bg-sky-400 text-zinc-950 border-sky-200'
+                              : 'bg-white/8 text-zinc-200 border-white/12 hover:bg-white/15'
+                          }`}
+                        >
+                          {preset}×
+                        </button>
+                      );
+                    })}
+                </div>
               </div>
             </div>
           )}

@@ -1412,19 +1412,24 @@ export function clothSampleFromRgbLists(rs: number[], gs: number[], bs: number[]
 
 /** Colour statistics of the disc where a ball is believed to sit (any image space). */
 export function inspectBallDisc(
-pixels: Uint8ClampedArray,
-w: number,
-h: number,
-cx: number,
-cy: number,
-radius: number,
-area: number,
-expectedArea: number,
-/** Hue of the cloth here, so cloth showing at the very edge of the ball is not read as ball colour */
-clothHue?: number,
-/** Brightness of the cloth here (0-1), so cloth caught inside the disc is not read as a dark band */
-clothV?: number
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number,
+  cx: number,
+  cy: number,
+  radius: number,
+  area: number,
+  expectedArea: number,
+  /** Hue of the cloth here, so cloth showing at the very edge of the ball is not read as ball colour */
+  clothHue?: number,
+  /** Brightness of the cloth here (0-1), so cloth caught inside the disc is not read as a dark band */
+  clothV?: number,
+  /** Optional Von Kries RGB white-balance gains [gR, gG, gB] to cancel warm/cool room lighting */
+  wbGains?: readonly [number, number, number]
 ): RawCandidate | null {
+  const gR = wbGains ? wbGains[0] : 1;
+  const gG = wbGains ? wbGains[1] : 1;
+  const gB = wbGains ? wbGains[2] : 1;
   const rScan = Math.max(3, Math.floor(radius * 0.84));
   let sumR = 0, sumG = 0, sumB = 0, total = 0;
   let whiteCount = 0;
@@ -1443,9 +1448,9 @@ clothV?: number
       const px = Math.round(cx + dx);
       if (px < 0 || px >= w) continue;
       const pIdx = (py * w + px) * 4;
-      const r = pixels[pIdx];
-      const g = pixels[pIdx + 1];
-      const b = pixels[pIdx + 2];
+      const r = Math.min(255, pixels[pIdx] * gR);
+      const g = Math.min(255, pixels[pIdx + 1] * gG);
+      const b = Math.min(255, pixels[pIdx + 2] * gB);
       sumR += r;
       sumG += g;
       sumB += b;
@@ -1474,9 +1479,10 @@ clothV?: number
 
   if (total < 12) return null;
 
-  // Extra ring out to the silhouette, only for the stripe test: a stripe's white caps are widest
-  // right at the edge of the ball, outside the conservative disc used for the colour itself.
-  const rWide = Math.max(rScan + 1, Math.round(radius * 0.95));
+  // Extra ring out to the true silhouette, only for the stripe test: a stripe's white caps sit
+  // right at the outer rim of the ball (and on a 7ft table scanned under the 8ft setting, the
+  // ball extends ~13% past the nominal 8ft radius!). Only non-cloth pixels enter this ring.
+  const rWide = Math.max(rScan + 1, Math.round(radius * 1.14));
   const ring: number[] = [];
   for (let dy = -rWide; dy <= rWide; dy++) {
     const py = Math.round(cy + dy);
@@ -1487,8 +1493,12 @@ clothV?: number
       const px = Math.round(cx + dx);
       if (px < 0 || px >= w) continue;
       const pIdx = (py * w + px) * 4;
-      const [ph, ps, pv] = rgbToHsv(pixels[pIdx], pixels[pIdx + 1], pixels[pIdx + 2]);
-      if (clothHue !== undefined && ps > 0.22 && hueDiff(ph, clothHue) < 24) continue;
+      const [ph, ps, pv] = rgbToHsv(
+        Math.min(255, pixels[pIdx] * gR),
+        Math.min(255, pixels[pIdx + 1] * gG),
+        Math.min(255, pixels[pIdx + 2] * gB)
+      );
+      if (clothHue !== undefined && ps > 0.2 && hueDiff(ph, clothHue) < 28) continue;
       ring.push(ph, ps, pv, dx, dy);
     }
   }
@@ -1674,9 +1684,12 @@ function summariseBallColour(
       cnt++;
     }
   }
-  // Strongly coloured part of the rim
+  // Strongly coloured part of the ball's own rim (stay strictly inside 0.95 * rWide_nominal so
+  // slightly wider stripe-cap samples can never pull surrounding cloth into cue exclusion!)
+  const rimMaxR = rWide * (0.95 / 1.14);
   let rcs = 0, rsn = 0, rSumS = 0, rSumV = 0, rCnt = 0, rLit = 0;
   for (let i = 0; i + 4 < ring.length; i += 5) {
+    if (Math.hypot(ring[i + 3], ring[i + 4]) > rimMaxR) continue;
     if (ring[i + 2] < vHi * 0.45) continue;
     rLit++;
     if (ring[i + 1] < Math.max(0.42, sHi + 0.18)) continue;
@@ -1777,9 +1790,10 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
   const tinted = white !== null && white.s > 0.2;
   // Under warm light "white" is itself tinted, so a pale pixel of another hue is ball colour.
   const colourMin = tinted ? 0.15 : sMax;
-  // On a strongly saturated ball, a cloth-tinted white stripe cap still stands out as much paler
-  // and brighter than the ball's own coloured band (e.g. blue/green stripe on green cloth).
-  const relPaleCapMax = tone.sTop >= 0.52 ? Math.min(0.36, Math.max(sMax, tone.sTop * 0.44)) : sMax;
+  // On a clearly coloured ball, a warm- or cloth-tinted white stripe cap still stands out as much
+  // paler and brighter than the ball's own coloured band (e.g. orange/pink/green stripe caps).
+  const relPaleCapMax =
+    tone.sTop >= 0.44 ? Math.min(0.34, Math.max(sMax, tone.sTop * 0.54)) : sMax;
   const secWhite = new Float32Array(STRIPE_SECTORS);
   const secAll = new Float32Array(STRIPE_SECTORS);
   let whiteCount = 0;
@@ -1789,13 +1803,12 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
   for (let i = 0; i < s.length; i++) {
     let isWhite = v[i] >= 0.6 && s[i] <= sMax;
     if (isWhite && tinted && s[i] >= 0.15 && hueDiff(h[i], white!.hue) > 20) isWhite = false;
-    // Catch slightly cloth-tinted outer-rim stripe caps on richly coloured balls
+    // Catch pale outer-rim stripe caps on richly coloured balls (even when tinted warm/cloth-hue!)
     if (
       !isWhite &&
-      rad[i] >= 0.58 &&
-      v[i] >= 0.62 &&
-      s[i] <= relPaleCapMax &&
-      hueDiff(h[i], tone.hue) > 18
+      rad[i] >= 0.56 &&
+      v[i] >= 0.66 &&
+      s[i] <= relPaleCapMax
     ) {
       isWhite = true;
     }
@@ -1889,20 +1902,115 @@ const POOL_TONE_PROTOS: ReadonlyArray<{
     stripe: '12',
     looks: [
       { h: 276, s: 0.72, v: 0.55 },
-      { h: 336, s: 0.56, v: 1.0 }, // TV magenta-pink (distinct from red h≈2!)
+      { h: 342, s: 0.48, v: 0.96 }, // TV magenta-pink (distinct from red h≈2!)
     ],
   },
   { solid: '5', stripe: '13', looks: [{ h: 19, s: 0.88, v: 0.98 }] },
-  { solid: '6', stripe: '14', looks: [{ h: 148, s: 0.8, v: 0.55 }] },
+  {
+    solid: '6',
+    stripe: '14',
+    looks: [
+      { h: 148, s: 0.8, v: 0.55 },
+      { h: 176, s: 0.76, v: 0.45 }, // deep emerald green under teal/blue-green cloth reflection
+    ],
+  },
   {
     solid: '7',
     stripe: '15',
     looks: [
       { h: 356, s: 0.8, v: 0.47 }, // dark maroon / burgundy
-      { h: 32, s: 0.66, v: 0.8 }, // TV tan / brown
+      { h: 30, s: 0.68, v: 0.72 }, // TV tan / brown
     ],
   },
 ];
+
+/**
+ * Estimate Von Kries white-balance gains [gR, gG, gB] to cancel warm tungsten/LED (2700-3500K)
+ * OR cool fluorescent (5500-7500K) pool-hall lighting casts.
+ * 1. First looks for a bright uniform near-white cue ball (warm cream or cool pale blue-white).
+ * 2. If no cue ball is present (e.g. only object balls on the table), checks whether >= 3 balls
+ *    share bright warm-cream white spots (number circles / stripe caps) in the raw image.
+ * Returns null if the scene is already neutrally balanced.
+ */
+export function estimateWarmWhiteBalance(
+  cands: readonly RawCandidate[]
+): [number, number, number] | null {
+  let bestWarm: RawCandidate | null = null;
+  let bestWarmScore = Infinity;
+  let bestCool: RawCandidate | null = null;
+  let bestCoolScore = Infinity;
+
+  for (const c of cands) {
+    const t = c.tone;
+    if (!t) continue;
+    const [r, g, b] = c.meanRgb;
+    if (t.vMed < 0.62 || t.sMed > 0.46 || t.sHi > 0.54 || t.darkTopFrac >= 0.08) continue;
+
+    // Warm tungsten/LED cast on cue ball (B/R >= 0.48 separates warm ivory from yellow 1/9!)
+    if (r >= 120 && b >= 60 && b / r >= 0.48 && r > b * 1.14 && t.hue >= 20 && t.hue <= 68) {
+      const score = t.sHi + t.sMed - 0.3 * t.vMed;
+      if (score < bestWarmScore) {
+        bestWarmScore = score;
+        bestWarm = c;
+      }
+    }
+    // Cool fluorescent/daylight cast on cue ball
+    if (b >= 120 && r >= 65 && r / b >= 0.54 && b > r * 1.14 && g >= r && t.hue >= 185 && t.hue <= 245) {
+      const score = t.sHi + t.sMed - 0.3 * t.vMed;
+      if (score < bestCoolScore) {
+        bestCoolScore = score;
+        bestCool = c;
+      }
+    }
+  }
+
+  if (bestWarm) {
+    const [r, g, b] = bestWarm.meanRgb;
+    const gG = Math.max(0.95, Math.min(1.25, r / Math.max(1, g)));
+    const gB = Math.max(1.0, Math.min(1.56, r / Math.max(1, b)));
+    if (gB > 1.06 || gG > 1.05) return [1, gG, gB];
+  }
+  if (bestCool) {
+    const [r, g, b] = bestCool.meanRgb;
+    const gR = Math.max(1.0, Math.min(1.42, b / Math.max(1, r)));
+    const gG = Math.max(0.95, Math.min(1.22, b / Math.max(1, g)));
+    if (gR > 1.06 || gG > 1.05) return [gR, gG, 1];
+  }
+
+  // Fallback when no cue ball is on the table: check if multiple coloured balls show warm-tinted
+  // white caps / number circles (pixels with v >= 0.85, 0.16 <= s <= 0.42, hue 24..62)
+  if (cands.length >= 3) {
+    const capS: number[] = [];
+    const capH: number[] = [];
+    let ballsWithWarmCap = 0;
+    for (const c of cands) {
+      const t = c.tone;
+      if (!t || t.vHi < 0.72) continue;
+      let found = 0;
+      for (let i = 0; i < t.px.s.length; i++) {
+        if (t.px.v[i] >= 0.85 && t.px.s[i] >= 0.18 && t.px.s[i] <= 0.42 && t.px.h[i] >= 24 && t.px.h[i] <= 62) {
+          capS.push(t.px.s[i]);
+          capH.push(t.px.h[i]);
+          found++;
+        }
+      }
+      if (found >= 4) ballsWithWarmCap++;
+    }
+    if (ballsWithWarmCap >= 3 && capS.length >= 16) {
+      const medS = median(capS);
+      const medH = median(capH);
+      // Reconstruct approximate [1, g, b] of that warm white and invert to Von Kries gains
+      const hFrac = Math.max(0, Math.min(1, medH / 60));
+      const bApprox = 1 - medS;
+      const gApprox = bApprox + medS * hFrac;
+      const gG = Math.max(1.0, Math.min(1.2, 1 / Math.max(0.5, gApprox)));
+      const gB = Math.max(1.0, Math.min(1.45, 1 / Math.max(0.5, bApprox)));
+      if (gB > 1.12) return [1, gG, gB];
+    }
+  }
+
+  return null;
+}
 
 /** Minimum-cost one-to-one assignment (rows <= cols). Returns the column chosen for each row. */
 function assignMinCost(cost: number[][]): number[] {
@@ -2007,24 +2115,34 @@ function namePoolBallsByTone(
     conf[eight] = eightByBody ? 0.8 : 0.92;
   }
 
-  // Cue ball: the least colourful ball (white, or cream under warm light)
-  const cueExcluded = (t: BallTone) =>
-    t.sHi >= 0.64 ||
-    t.sMed >= 0.55 ||
-    t.rimColourFrac >= 0.12 ||
-    // A pale tan or pink band (a TV-set 15 or 12 seen cap-on) is still clearly coloured
-    t.colourFrac >= 0.14 ||
-    // A white ball is bright all over its top. Dark up there means a dark band (a stripe seen
-    // cap-on) or a dark body with its white number circle towards the camera.
-    t.darkTopFrac >= 0.08;
+  // Cue ball: the least colourful bright ball (white, cream under warm light, or a spotted Pro-Cup
+  // measles cue ball whose small red dots leave the rim uncoloured and overall colourFrac low).
+  const isProCupCue = (c: RawCandidate, t: BallTone) =>
+    t.vMed >= 0.72 &&
+    t.sMed <= 0.24 &&
+    t.sHi <= 0.42 &&
+    c.whiteRatio >= 0.45 &&
+    t.rimColourFrac < 0.08 &&
+    t.colourFrac < 0.2 &&
+    t.darkTopFrac < 0.08;
+  const cueExcluded = (c: RawCandidate, t: BallTone) =>
+    !isProCupCue(c, t) &&
+    (t.sHi >= 0.64 ||
+      t.sMed >= 0.55 ||
+      t.rimColourFrac >= 0.12 ||
+      // A pale tan or pink band (a TV-set 15 or 12 seen cap-on) is still clearly coloured
+      t.colourFrac >= 0.14 ||
+      // A white ball is bright all over its top. Dark up there means a dark band (a stripe seen
+      // cap-on) or a dark body with its white number circle towards the camera.
+      t.darkTopFrac >= 0.08);
   let cue = -1;
   let cueScore = Infinity;
   for (let i = 0; i < n; i++) {
     if (i === eight) continue;
     const t = tones[i];
-    if (cueExcluded(t)) continue;
+    if (cueExcluded(cands[i], t)) continue;
     // Least colourful wins; between two near-white balls the brighter one is the cue
-    const score = t.sHi - 0.25 * t.vMed + t.rimColourFrac + 1.5 * t.darkTopFrac;
+    const score = t.sMed * 0.7 + t.sHi * 0.5 - 0.25 * t.vMed + t.rimColourFrac + 1.5 * t.darkTopFrac;
     if (cue < 0 || score < cueScore) {
       cue = i;
       cueScore = score;
@@ -2190,7 +2308,7 @@ function namePoolBallsByTone(
       t.rimColourFrac * 160 +
       t.colourFrac * 170 +
       t.darkTopFrac * 320 +
-      (cueExcluded(t) ? 30 : 0);
+      (cueExcluded(cands[i], t) ? 30 : 0);
     // 8: far darker than the cloth, and not a coloured body
     const vDark = blackBodied(t) ? Math.min(t.vMed, t.vBody) : t.vMed;
     const darkness = clothV !== undefined ? vDark / Math.max(0.08, clothV) : vDark / 0.45;
@@ -2431,8 +2549,10 @@ export function detectBallsFromWarpedPixels(
     { x: w, y: h, r: expectedR * 2.1 },
   ];
 
-  // Lower threshold = more sensitive
-  const rgbThresh = 54 - sensitivity * 24; // 54 (strict) -> 30 (sensitive)
+  // Lower threshold = more sensitive; scale gently in dim rooms so dark balls stay detectable
+  const medianClothV = tileCloth.map((t) => t.v).sort((a, b) => a - b)[tileCloth.length >> 1] ?? 0.5;
+  const lumScale = Math.max(0.55, Math.min(1, medianClothV / 0.52));
+  const rgbThresh = (54 - sensitivity * 24) * lumScale; // 54 (strict) -> 30 (sensitive)
   const hueThresh = 28 - sensitivity * 10;
 
   const fg = new Uint8Array(w * h);
@@ -2487,8 +2607,12 @@ export function detectBallsFromWarpedPixels(
   const candidates: RawCandidate[] = [];
   const queue = new Int32Array(w * h);
 
-  const inspectCircle = (cx: number, cy: number, radius: number, area: number) =>
-    inspectBallDisc(pixels, w, h, cx, cy, radius, area, expectedArea);
+  const inspectCircle = (cx: number, cy: number, radius: number, area: number) => {
+    const tx = Math.min(tilesX - 1, Math.max(0, Math.floor((cx / w) * tilesX)));
+    const ty = Math.min(tilesY - 1, Math.max(0, Math.floor((cy / h) * tilesY)));
+    const clothHere = tileCloth[ty * tilesX + tx];
+    return inspectBallDisc(pixels, w, h, cx, cy, radius, area, expectedArea, clothHere?.h, clothHere?.v);
+  };
 
   for (let y = borderPad; y < h - borderPad; y++) {
     for (let x = borderPad; x < w - borderPad; x++) {
@@ -2623,10 +2747,22 @@ export function detectBallsFromWarpedPixels(
     }
   }
 
-  // 5. Classify detected balls cleanly (unique assignment in Pool; multi-red in Snooker)
+  // 5. Warm pool-hall auto white-balance + classify detected balls cleanly
+  const wbGains = estimateWarmWhiteBalance(kept);
+  const finalKept = wbGains
+    ? kept.map((c) => {
+        const [mr, mg, mb] = c.meanRgb;
+        if (mr < mg * 0.72 && mr < mb * 0.72) return c;
+        const tx = Math.min(tilesX - 1, Math.max(0, Math.floor((c.cx / w) * tilesX)));
+        const ty = Math.min(tilesY - 1, Math.max(0, Math.floor((c.cy / h) * tilesY)));
+        const clothHere = tileCloth[ty * tilesX + tx];
+        const estR = Math.max(minR, Math.min(maxR, Math.sqrt(c.area / Math.PI)));
+        return inspectBallDisc(pixels, w, h, c.cx, c.cy, estR, c.area, expectedArea, clothHere?.h, clothHere?.v, wbGains) ?? c;
+      })
+    : kept;
   const clothVs = tileCloth.map((t) => t.v).sort((x, y) => x - y);
   return classifyBallCandidates(
-    kept,
+    finalKept,
     Boolean(spec.isSnooker),
     (c) => ({ u: c.cx / w, v: c.cy / h }),
     clothVs[clothVs.length >> 1]
