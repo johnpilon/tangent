@@ -163,6 +163,12 @@ const COMPACT_OFFSETS: ReadonlyArray<{ x: number; y: number }> = [
 
 const STROKE_STYLE_ORDER: readonly StrokeStyle[] = ['solid', 'dashed', 'dotted'];
 
+// Every satellite (the tools and Move) is one circular orb, like the right-thumb wheel's: an
+// icon chip over a short label. The chip is kept small enough that the longest label
+// ("Cue Path") stays inside the circle.
+const ORB_SIZE = { normal: 'w-[48px] h-[48px]', compact: 'w-[44px] h-[44px]' } as const;
+const ORB_CHIP = { normal: 'w-[22px] h-[22px]', compact: 'w-[18px] h-[18px]' } as const;
+
 interface ToolRadialDiscProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -673,7 +679,7 @@ export default function ToolRadialDisc({
           </div>
         )}
 
-        {/* Move Return Hub Action (right above trigger orb when open) */}
+        {/* Move Return Orb (right above trigger orb when open) */}
         <button
           type="button"
           data-testid="tool-move"
@@ -689,21 +695,31 @@ export default function ToolRadialDisc({
             pointerEvents: open ? 'auto' : 'none',
             transition: `transform 210ms cubic-bezier(0.22, 1.35, 0.36, 1), opacity 150ms ease`,
           }}
-          className={`absolute bottom-0 left-0 ${
-            compact ? 'h-9 px-2.5' : 'h-10 px-3'
-          } rounded-2xl border backdrop-blur-xl shadow-[0_10px_28px_rgba(0,0,0,0.65)] flex items-center gap-1.5 ${
+          className={`absolute bottom-0 left-0 ${ORB_SIZE[compact ? 'compact' : 'normal']} rounded-full border backdrop-blur-xl shadow-[0_10px_28px_rgba(0,0,0,0.65)] flex flex-col items-center justify-center gap-0.5 ${
             toolMode === 'move'
-              ? 'bg-emerald-500 text-zinc-950 border-emerald-200 font-extrabold'
+              ? 'bg-emerald-500 text-zinc-950 border-emerald-200'
               : hoveredId === 'move'
-                ? 'bg-zinc-800 border-white text-emerald-200 ring-2 ring-emerald-400/50'
-                : 'bg-zinc-900/94 border-emerald-400/55 text-emerald-200'
+                ? 'bg-zinc-800 border-white ring-2 ring-emerald-400/50'
+                : 'bg-zinc-900/94 border-emerald-400/55'
           }`}
         >
-          <Hand className="w-3.5 h-3.5 flex-shrink-0" />
-          <span className="text-[10.5px] font-bold leading-none">Move</span>
+          <div
+            className={`${ORB_CHIP[compact ? 'compact' : 'normal']} rounded-full flex items-center justify-center ${
+              toolMode === 'move' ? 'bg-black/15 text-current' : 'bg-emerald-500/20 text-emerald-300'
+            }`}
+          >
+            <Hand className="w-3.5 h-3.5" />
+          </div>
+          <span
+            className={`text-[8.5px] font-bold leading-none tracking-tight ${
+              toolMode === 'move' ? 'text-current' : 'text-zinc-100'
+            }`}
+          >
+            Move
+          </span>
         </button>
 
-        {/* 9 Quarter-Fan Drawing Tool Satellite Orbs */}
+        {/* 9 Quarter-Fan Circular Drawing Tool Satellite Orbs */}
         {RADIAL_TOOLS.map((tool, idx) => {
           const Icon = tool.icon;
           const off = offsets[idx];
@@ -730,9 +746,7 @@ export default function ToolRadialDisc({
                   open ? idx * 18 : 0
                 }ms, opacity 150ms ease ${open ? idx * 14 : 0}ms`,
               }}
-              className={`absolute bottom-0 left-0 ${
-                compact ? 'w-[42px] h-[42px]' : 'w-[48px] h-[48px]'
-              } rounded-2xl border backdrop-blur-xl shadow-[0_10px_28px_rgba(0,0,0,0.68)] flex flex-col items-center justify-center gap-0.5 ${
+              className={`absolute bottom-0 left-0 ${ORB_SIZE[compact ? 'compact' : 'normal']} rounded-full border backdrop-blur-xl shadow-[0_10px_28px_rgba(0,0,0,0.68)] flex flex-col items-center justify-center gap-0.5 ${
                 isActive
                   ? tool.id === 'eraser'
                     ? 'bg-rose-500 text-white border-rose-200 ring-2 ring-rose-400/50'
@@ -743,9 +757,7 @@ export default function ToolRadialDisc({
               }`}
             >
               <div
-                className={`${
-                  compact ? 'w-5 h-5' : 'w-6 h-6'
-                } rounded-lg flex items-center justify-center ${
+                className={`${ORB_CHIP[compact ? 'compact' : 'normal']} rounded-full flex items-center justify-center ${
                   isActive ? 'bg-black/15 text-current' : `${tool.accentBg} ${tool.accentText}`
                 }`}
               >

@@ -178,9 +178,10 @@ export default function RadialNavWheel({
     },
   ];
 
-  // True circular crescent arc centered on the bottom-right hub orb:
+  // True circular arc centered on the bottom-right hub orb:
   // all 5 circular satellites share one exact radius and uniform angular spacing,
   // clearing both the right bezel (85° max) and the bottom dock (19° min).
+  // Nothing is drawn behind them: the orbs alone make the arc.
   const arcRadius = compact ? 176 : 212;
   const orbSize = compact ? 46 : 52;
   const arcCenterOffset = (radius: number, deg: number) => {
@@ -206,7 +207,7 @@ export default function RadialNavWheel({
   );
 
   // 4 clean AR submenu circular satellites along the exact same crescent arc
-  const arOrbSize = compact ? 54 : 62;
+  const arOrbSize = compact ? 56 : 62;
   const arRadius = compact ? 174 : 208;
   const arAngles = [84, 62, 40, 18] as const;
   const arSubItems: Array<{
@@ -542,75 +543,6 @@ export default function RadialNavWheel({
           </div>
         )}
 
-        {/* Sleek Crescent Orbital Track connecting the fanned satellite orbs */}
-        {open && (() => {
-          const r = arSubmenuOpen ? arRadius : arcRadius;
-          const startDeg = arSubmenuOpen ? arAngles[arAngles.length - 1] : itemAngles[itemAngles.length - 1];
-          const endDeg = arSubmenuOpen ? arAngles[0] : itemAngles[0];
-          const svgBox = r + 48;
-          const cx = svgBox - 22;
-          const cy = svgBox - 22;
-          const a0 = (startDeg * Math.PI) / 180;
-          const a1 = (endDeg * Math.PI) / 180;
-          const x0 = cx - r * Math.cos(a0);
-          const y0 = cy - r * Math.sin(a0);
-          const x1 = cx - r * Math.cos(a1);
-          const y1 = cy - r * Math.sin(a1);
-          const bandWidth = arSubmenuOpen ? (compact ? 62 : 70) : compact ? 54 : 60;
-          const rOuter = r + bandWidth / 2;
-          const rInner = r - bandWidth / 2;
-          const ox0 = cx - rOuter * Math.cos(a0);
-          const oy0 = cy - rOuter * Math.sin(a0);
-          const ox1 = cx - rOuter * Math.cos(a1);
-          const oy1 = cy - rOuter * Math.sin(a1);
-          const ix0 = cx - rInner * Math.cos(a0);
-          const iy0 = cy - rInner * Math.sin(a0);
-          const ix1 = cx - rInner * Math.cos(a1);
-          const iy1 = cy - rInner * Math.sin(a1);
-          return (
-            <svg
-              aria-hidden="true"
-              width={svgBox}
-              height={svgBox}
-              viewBox={`0 0 ${svgBox} ${svgBox}`}
-              className="pointer-events-none absolute bottom-0 right-0 overflow-visible"
-            >
-              {/* Soft translucent dark-glass crescent backing band */}
-              <path
-                d={`M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${r} ${r} 0 0 1 ${x1.toFixed(1)} ${y1.toFixed(1)}`}
-                fill="none"
-                stroke="rgba(9, 13, 12, 0.56)"
-                strokeWidth={bandWidth}
-                strokeLinecap="round"
-              />
-              {/* Delicate outer & inner crescent rim highlights */}
-              <path
-                d={`M ${ox0.toFixed(1)} ${oy0.toFixed(1)} A ${rOuter} ${rOuter} 0 0 1 ${ox1.toFixed(1)} ${oy1.toFixed(1)}`}
-                fill="none"
-                stroke="rgba(230, 220, 192, 0.16)"
-                strokeWidth={1}
-                strokeLinecap="round"
-              />
-              <path
-                d={`M ${ix0.toFixed(1)} ${iy0.toFixed(1)} A ${rInner} ${rInner} 0 0 1 ${ix1.toFixed(1)} ${iy1.toFixed(1)}`}
-                fill="none"
-                stroke="rgba(52, 211, 153, 0.18)"
-                strokeWidth={1}
-                strokeLinecap="round"
-              />
-              {/* Fine dotted orbital guide linking the orb centers */}
-              <path
-                d={`M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${r} ${r} 0 0 1 ${x1.toFixed(1)} ${y1.toFixed(1)}`}
-                fill="none"
-                stroke="rgba(230, 220, 192, 0.28)"
-                strokeWidth={1.4}
-                strokeDasharray="3 6"
-                strokeLinecap="round"
-              />
-            </svg>
-          );
-        })()}
-
         {/* AR sub-menu (Map & Shoot · Place Balls · Capture · AR Drill) */}
         {open && arSubmenuOpen && (
           <>
@@ -642,13 +574,14 @@ export default function RadialNavWheel({
                     transition: `transform 220ms cubic-bezier(0.22, 1.35, 0.36, 1) ${idx * 30}ms`,
                   }}
                   className={`absolute bottom-0 right-0 ${
-                    compact ? 'w-[54px] h-[54px]' : 'w-[62px] h-[62px]'
+                    compact ? 'w-[56px] h-[56px]' : 'w-[62px] h-[62px]'
                   } rounded-full border bg-zinc-900/95 backdrop-blur-xl shadow-[0_12px_32px_rgba(0,0,0,0.7)] flex flex-col items-center justify-center gap-0.5 hover:scale-105 active:scale-95 ${item.ringClass}`}
                 >
-                  <div className={`${compact ? 'w-6 h-6' : 'w-7 h-7'} rounded-full flex items-center justify-center ${item.iconBg}`}>
+                  {/* Chip and label are sized so the longest label ("Map & Shoot") stays inside the circle. */}
+                  <div className={`${compact ? 'w-5 h-5' : 'w-7 h-7'} rounded-full flex items-center justify-center ${item.iconBg}`}>
                     <Icon className="w-3.5 h-3.5" />
                   </div>
-                  <span className="text-[8.5px] font-bold text-white leading-none">
+                  <span className="text-[8.5px] font-bold text-white leading-none tracking-tight">
                     {item.label}
                   </span>
                 </button>
