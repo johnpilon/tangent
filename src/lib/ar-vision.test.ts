@@ -1266,4 +1266,41 @@ describe('AR vision: pictures whose balls are not regulation size', () => {
       }
     }
   });
+
+  it('separates warm-lit stripes (9, 12 TV pink, 15 TV tan) from solids (1, 4, 7) and rejects pocket/cast shadows at high sensitivity', () => {
+    const tealCloth: Rgb = [32, 134, 128];
+    const warm = (rgb: Rgb): Rgb => [
+      Math.min(255, Math.round(rgb[0] * 1.0)),
+      Math.min(255, Math.round(rgb[1] * 0.9)),
+      Math.min(255, Math.round(rgb[2] * 0.65)),
+    ];
+    const cream = warm([245, 244, 240]);
+    const set: Array<SceneBall & { expected: string }> = [
+      { expected: 'cue', u: 0.52, v: 0.74, rgb: cream },
+      { expected: '1', u: 0.16, v: 0.34, rgb: warm([242, 198, 28]), numberDir: [0, 0.65, 0.76] },
+      { expected: '9', u: 0.25, v: 0.76, rgb: warm([242, 198, 28]), capRgb: cream, axis: [0.35, 0.75, 0.55] },
+      { expected: '4', u: 0.64, v: 0.22, rgb: warm([242, 126, 152]), numberDir: [0, 0.65, 0.76] },
+      { expected: '12', u: 0.31, v: 0.16, rgb: warm([242, 126, 152]), capRgb: cream, axis: [0.5, 0.7, 0.5] },
+      { expected: '7', u: 0.84, v: 0.28, rgb: warm([178, 124, 68]), numberDir: [0, 0.65, 0.76] },
+      { expected: '15', u: 0.74, v: 0.52, rgb: warm([178, 124, 68]), capRgb: cream, axis: [0.4, 0.75, 0.5] },
+      { expected: '8', u: 0.53, v: 0.4, rgb: [18, 20, 22], numberDir: [0, 0.65, 0.76] },
+      { expected: '6', u: 0.72, v: 0.72, rgb: [16, 68, 56], numberDir: [0, 0.65, 0.76] },
+    ];
+    const pixels = renderTableScene(pose, W, H, set, {
+      cloth: tealCloth,
+      pockets: true,
+      pocketR: 0.085,
+      hardLight: true,
+    });
+    for (const sensitivity of [0.5, 0.85]) {
+      const found = detectBallsInCameraFrame(pixels, W, H, pose, sensitivity);
+      expect(found.length, `sens=${sensitivity}`).toBe(set.length);
+      for (const b of set) {
+        expect(
+          typeNear(found, b, spec.ballDiameterM * 0.9),
+          `sens=${sensitivity} -> ${b.expected}`
+        ).toBe(b.expected);
+      }
+    }
+  });
 });

@@ -1373,10 +1373,21 @@ export function detectBallsInCameraFrame(
       const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(v * tilesV)));
       const cloth = tileCloth[tv * tilesU + tu];
       const i = (y * w + x) * 4;
-      if (isBallPixelVsCloth(pixels[i], pixels[i + 1], pixels[i + 2], cloth, rgbThresh, hueThresh)) {
-        // 2 = plain black: a ball's unlit underside, the hard shadow it throws, the 8-ball
-        fg[(y - y0) * rw + (x - x0)] =
-          Math.max(pixels[i], pixels[i + 1], pixels[i + 2]) < blackLevel ? 2 : 1;
+      const pr = pixels[i];
+      const pg = pixels[i + 1];
+      const pb = pixels[i + 2];
+      if (isBallPixelVsCloth(pr, pg, pb, cloth, rgbThresh, hueThresh)) {
+        // 2 = plain black or deep cloth-tinted shadow: a ball's unlit underside, the cast
+        // shadow it throws onto the felt, pocket/rail shadows, and the 8-ball.
+        // Without the cloth-tinted shadow check, a dark shadow on bright teal/green felt
+        // (e.g. RGB [12, 46, 44]) exceeds blackLevel (~22) and masquerades as a "lit ball"!
+        const maxC = Math.max(pr, pg, pb);
+        let isDarkShadow = maxC < blackLevel;
+        if (!isDarkShadow && maxC < cloth.v * 255 * 0.39) {
+          const [ph, ps] = rgbToHsv(pr, pg, pb);
+          if (ps < 0.22 || hueDiff(ph, cloth.h) < 18) isDarkShadow = true;
+        }
+        fg[(y - y0) * rw + (x - x0)] = isDarkShadow ? 2 : 1;
       }
     }
   }
@@ -1551,9 +1562,16 @@ export function detectBallsInCameraFrame(
         const pr = pixels[i];
         const pg = pixels[i + 1];
         const pb = pixels[i + 2];
+        const cRef = clothHere ?? globalCloth;
         nAll++;
-        if (Math.max(pr, pg, pb) < blackLevel) nBlack++;
-        else if (isBallPixelVsCloth(pr, pg, pb, clothHere ?? globalCloth, rgbThresh, hueThresh)) nBall++;
+        const maxC = Math.max(pr, pg, pb);
+        let isDarkPx = maxC < blackLevel;
+        if (!isDarkPx && maxC < cRef.v * 255 * 0.39) {
+          const [ph, ps] = rgbToHsv(pr, pg, pb);
+          if (ps < 0.22 || hueDiff(ph, cRef.h) < 18) isDarkPx = true;
+        }
+        if (isDarkPx) nBlack++;
+        else if (isBallPixelVsCloth(pr, pg, pb, cRef, rgbThresh, hueThresh)) nBall++;
       }
     }
     found.push({
@@ -1656,6 +1674,8 @@ export function detectBallsInCameraFrame(
           const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(exp.v * tilesV)));
           const localCloth = tileCloth[tv * tilesU + tu] ?? globalCloth;
           const darkCut = 255 * localCloth.v * 0.6;
+          const bodyDarkCut = 255 * localCloth.v * 0.74;
+          const deepDarkCut = 255 * localCloth.v * 0.56;
           const litClothCut = 255 * localCloth.v * 0.78;
           // Stay well clear of rails & pockets so rail shadows and pocket lips never match
           const nearEdge =
@@ -1678,20 +1698,21 @@ export function detectBallsInCameraFrame(
             }
           }
           if (!nearEdge && hasGloss && localCloth.v > 0.25) {
-            // Overhead lamp highlight sits slightly above the sphere center (~+0.28 * expR down)
+            // Overhead lamp highlight sits near the upper dome of the sphere (~0.35..0.60*expR above center).
+            // Cap oy so we always lock onto the real sphere body and never drift down onto its cast shadow.
             let bestCx = centX;
-            let bestCy = centY + expR * 0.28;
+            let bestCy = centY + expR * 0.42;
             let bestScore = 0;
             const stepOff = Math.max(1, expR * 0.28);
             const rIn = expR * 0.88;
             const rRing0 = expR * 1.35;
             const rRing1 = expR * 1.8;
             const rOuterInt = Math.ceil(rRing1);
-            for (const oy of [0, stepOff, stepOff * 1.8]) {
+            for (const oy of [stepOff * 0.6, stepOff * 1.3, stepOff * 1.95]) {
               for (const ox of [-stepOff * 0.7, 0, stepOff * 0.7]) {
                 const tx = centX + ox;
                 const ty = centY + oy;
-                let inAll = 0, inDark = 0, outAll = 0, outCloth = 0;
+                let inAll = 0, inDark = 0, inBodyDark = 0, inDeepDark = 0, outAll = 0, outCloth = 0;
                 for (let dy = -rOuterInt; dy <= rOuterInt; dy += 2) {
                   const yy = Math.round(ty + dy);
                   if (yy < 0 || yy >= h) continue;
@@ -1705,6 +1726,8 @@ export function detectBallsInCameraFrame(
                     if (d2 <= rIn * rIn) {
                       inAll++;
                       if (mx < darkCut) inDark++;
+                      if (mx < bodyDarkCut) inBodyDark++;
+                      if (mx < deepDarkCut) inDeepDark++;
                     } else if (d2 >= rRing0 * rRing0) {
                       outAll++;
                       if (mx >= litClothCut) outCloth++;
@@ -1713,9 +1736,14 @@ export function detectBallsInCameraFrame(
                 }
                 if (inAll >= 8 && outAll >= 12) {
                   const darkFrac = inDark / inAll;
+                  const bodyDarkFrac = inBodyDark / inAll;
+                  const deepDarkFrac = inDeepDark / inAll;
                   const ringFrac = outCloth / outAll;
-                  if (darkFrac >= 0.52 && ringFrac >= 0.68) {
-                    const sc = darkFrac + ringFrac;
+                  if (
+                    (darkFrac >= 0.52 || (bodyDarkFrac >= 0.56 && deepDarkFrac >= 0.22)) &&
+                    ringFrac >= 0.68
+                  ) {
+                    const sc = bodyDarkFrac + deepDarkFrac * 0.8 + ringFrac;
                     if (sc > bestScore) {
                       bestScore = sc;
                       bestCx = tx;
@@ -1875,9 +1903,80 @@ export function detectBallsInCameraFrame(
       }
 
       if (area <= expArea * 1.9 && bw <= expR * 3 && bh <= expR * 3 && aspect < 1.9) {
-        const cx = centX * 0.55 + ((bx0 + bx1) * 0.5 + x0) * 0.45;
-        const cy = centY * 0.55 + ((by0 + by1) * 0.5 + y0) * 0.45;
-        let estR = Math.max(expR * 0.65, Math.min(expR * 1.4, Math.sqrt(area / Math.PI)));
+        let cx = centX * 0.55 + ((bx0 + bx1) * 0.5 + x0) * 0.45;
+        let cy = centY * 0.55 + ((by0 + by1) * 0.5 + y0) * 0.45;
+        let estR = Math.max(expR * 0.65, Math.min(expR * 1.08, Math.sqrt(area / Math.PI)));
+        // A pure-dark cast shadow sitting underneath a dark same-hue ball (e.g. dark green 6-ball
+        // on teal cloth, whose own body blended with the cloth while its drop shadow triggered a
+        // dark blob!). Check if this dark blob lacks a glossy highlight of its own yet has the
+        // real ball's bright specular highlight directly above it — if so, re-center on the sphere!
+        if (blackShare >= 0.65) {
+          const tuS = Math.min(tilesU - 1, Math.max(0, Math.floor(exp.u * tilesU)));
+          const tvS = Math.min(tilesV - 1, Math.max(0, Math.floor(exp.v * tilesV)));
+          const cS = tileCloth[tvS * tilesU + tuS] ?? globalCloth;
+          const glossMinRgb = Math.max(145, cS.v * 255 * 1.08);
+          let selfGloss = 0;
+          const rSelf = Math.max(2, Math.round(expR * 0.72));
+          for (let dy = -rSelf; dy <= rSelf; dy++) {
+            const yy = Math.round(cy + dy);
+            if (yy < 0 || yy >= h) continue;
+            for (let dx = -rSelf; dx <= rSelf; dx++) {
+              if (dx * dx + dy * dy > rSelf * rSelf) continue;
+              const xx = Math.round(cx + dx);
+              if (xx < 0 || xx >= w) continue;
+              const i4 = (yy * w + xx) * 4;
+              const mx = Math.max(pixels[i4], pixels[i4 + 1], pixels[i4 + 2]);
+              const mn = Math.min(pixels[i4], pixels[i4 + 1], pixels[i4 + 2]);
+              if (mx >= glossMinRgb && (mx - mn) / Math.max(1, mx) <= 0.38) selfGloss++;
+            }
+          }
+          if (selfGloss < 3) {
+            let gSumX = 0, gSumY = 0, gCnt = 0;
+            const yTop = Math.max(0, Math.round(cy - expR * 2.2));
+            const yBot = Math.max(0, Math.round(cy - expR * 0.55));
+            const xL = Math.max(0, Math.round(cx - expR * 0.95));
+            const xR = Math.min(w - 1, Math.round(cx + expR * 0.95));
+            for (let yy = yTop; yy <= yBot; yy++) {
+              for (let xx = xL; xx <= xR; xx++) {
+                const i4 = (yy * w + xx) * 4;
+                const mx = Math.max(pixels[i4], pixels[i4 + 1], pixels[i4 + 2]);
+                const mn = Math.min(pixels[i4], pixels[i4 + 1], pixels[i4 + 2]);
+                if (mx >= glossMinRgb && (mx - mn) / Math.max(1, mx) <= 0.38) {
+                  gSumX += xx;
+                  gSumY += yy;
+                  gCnt++;
+                }
+              }
+            }
+            if (gCnt >= 3) {
+              const gx = gSumX / gCnt;
+              const gy = gSumY / gCnt;
+              // Confirm a shaded sphere body bridges the upper gloss and lower cast shadow
+              // (not bright lit cloth in between, which would mean an unrelated ball above).
+              const midX = Math.round((gx + cx) * 0.5);
+              const midY = Math.round((gy + cy) * 0.5);
+              let midDark = 0, midAll = 0;
+              const mRad = Math.max(2, Math.round(expR * 0.4));
+              for (let dy = -mRad; dy <= mRad; dy++) {
+                const yy = midY + dy;
+                if (yy < 0 || yy >= h) continue;
+                for (let dx = -mRad; dx <= mRad; dx++) {
+                  const xx = midX + dx;
+                  if (xx < 0 || xx >= w) continue;
+                  const i4 = (yy * w + xx) * 4;
+                  const mx = Math.max(pixels[i4], pixels[i4 + 1], pixels[i4 + 2]);
+                  midAll++;
+                  if (mx < cS.v * 255 * 0.85) midDark++;
+                }
+              }
+              if (midAll >= 4 && midDark / midAll >= 0.55) {
+                cx = gx * 0.65 + cx * 0.35;
+                cy = gy + expR * 0.56;
+                estR = expR;
+              }
+            }
+          }
+        }
         // A pale blob well short of a ball with dark filling the rest of the ball's outline: the
         // number circle and gloss of a black ball. Its body mirrors the cloth, so the mask took
         // it for shadow; the colour has to be read over the whole ball, not just its white.
@@ -1973,6 +2072,38 @@ export function detectBallsInCameraFrame(
     if (isDarkPocketShadow && (pocketNearM(f) < 0 || edgeDistM(f) < R * 0.3)) {
       return false;
     }
+    // Reject flat dark rail/pocket shadows that sneak just outside the pocket radius at high
+    // sensitivity or mismatched table sizes (e.g. corner pocket shadow at u=0.02, v=0.09).
+    // Real photographed dark balls (8, 6, 2) have a glossy highlight/number spot (vHi >= 0.42),
+    // and synthetic unlit dark balls are surrounded by lit cloth on at least 3 of 4 cardinal sides;
+    // a pocket/cushion shadow sits in darkness with <= 2 lit cardinal sides and zero highlight!
+    if (isDarkPocketShadow) {
+      const tuD = Math.min(tilesU - 1, Math.max(0, Math.floor(f.u * tilesU)));
+      const tvD = Math.min(tilesV - 1, Math.max(0, Math.floor(f.v * tilesV)));
+      const cD = tileCloth[tvD * tilesU + tuD] ?? globalCloth;
+      const vHiD = f.cand.tone?.vHi ?? 0;
+      const hasBrightSpot = vHiD >= Math.max(0.36, cD.v * 0.72);
+      if (!hasBrightSpot) {
+        const ringR = f.rPx * 1.5;
+        const litCut = cD.v * 255 * 0.62;
+        const dirs: Array<[number, number]> = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+        let litSides = 0;
+        for (const [dx, dy] of dirs) {
+          let hits = 0;
+          for (const spread of [-0.35, 0, 0.35]) {
+            const sx = Math.round(f.px + (dx - dy * spread) * ringR);
+            const sy = Math.round(f.py + (dy + dx * spread) * ringR);
+            if (sx < 0 || sx >= w || sy < 0 || sy >= h) continue;
+            const i4 = (sy * w + sx) * 4;
+            if (Math.max(pixels[i4], pixels[i4 + 1], pixels[i4 + 2]) >= litCut) hits++;
+          }
+          if (hits >= 2) litSides++;
+        }
+        if (litSides <= 2 || (pocketNearM(f) < R * 1.4 && litSides <= 3)) {
+          return false;
+        }
+      }
+    }
     const neighbour = found.some(
       (o) =>
         o !== f &&
@@ -1980,8 +2111,10 @@ export function detectBallsInCameraFrame(
         Math.hypot(o.px - f.px, o.py - f.py) < 2.3 * Math.max(o.rPx, f.rPx)
     );
     if (!neighbour) return true;
-    // The hard shadow a neighbouring ball throws on the cloth: black, but not a full black disc
-    if (f.black >= 0.35 && f.black < 0.8 && f.ballish < 0.35) return false;
+    // The hard shadow a neighbouring ball throws on the cloth: black, without a ball's gloss/white
+    if (f.black >= 0.35 && f.ballish < 0.35 && (f.black < 0.8 || (f.cand.tone?.vHi ?? 1) < 0.36)) {
+      return false;
+    }
     // A second "ball" centred on the cushion line right behind a real one
     if (edgeDistM(f) < R * 0.3 && mostlyNotBall) return false;
     return true;

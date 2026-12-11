@@ -81,6 +81,21 @@ const CORNER_LABELS = ['TL', 'TR', 'BR', 'BL'] as const;
 
 type PhotoQualityTier = 'good' | 'fair' | 'poor';
 
+type PhotoPickerPlatform = 'ios' | 'android-samsung' | 'android' | 'desktop';
+
+function detectPhotoPickerPlatform(): PhotoPickerPlatform {
+  if (typeof navigator === 'undefined') return 'desktop';
+  const ua = navigator.userAgent || '';
+  const isIos =
+    /iPhone|iPad|iPod/i.test(ua) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  if (isIos) return 'ios';
+  if (/Android/i.test(ua)) {
+    return /SamsungBrowser/i.test(ua) ? 'android-samsung' : 'android';
+  }
+  return 'desktop';
+}
+
 function assessPhotoQuality(
   confidence: number,
   corners: QuadCorners,
@@ -100,7 +115,7 @@ function assessPhotoQuality(
     return {
       tier: 'good',
       label: 'Great photo · Table locked cleanly',
-      hint: 'All 4 rails detected accurately — tap any ball below if you want to tweak a number.',
+      hint: 'All 4 rails detected accurately — fine-tune any corner handle if needed, then tap Flatten & Detect Balls.',
     };
   }
   if (confidence >= 0.42 && areaFrac >= 0.05 && minSide >= 240) {
@@ -128,6 +143,7 @@ export default function TableScannerModal({
   onImport,
 }: TableScannerModalProps) {
   const [phase, setPhase] = useState<StepPhase>('capture');
+  const [alignReturnPhase, setAlignReturnPhase] = useState<'capture' | 'verify'>('capture');
   const [photoSrc, setPhotoSrc] = useState<string | null>(null);
   const [photoSize, setPhotoSize] = useState<{ w: number; h: number }>({ w: 960, h: 640 });
   const [corners, setCorners] = useState<QuadCorners>([
@@ -168,6 +184,7 @@ export default function TableScannerModal({
   useEffect(() => {
     if (!open) return;
     setPhase('capture');
+    setAlignReturnPhase('capture');
     setPhotoSrc(null);
     setWarpedDataUrl(null);
     setWarpedPixels(null);
@@ -284,8 +301,10 @@ export default function TableScannerModal({
 
         // When automatic 4-corner detection succeeds cleanly, jump straight to Verify (with Adjust Corners 1 tap away!)
         if (auto.autoDetected && runWarpAndDetectOn(off, startCorners, sensitivity)) {
+          setAlignReturnPhase('verify');
           setPhase('verify');
         } else {
+          setAlignReturnPhase('capture');
           setPhase('align');
         }
         setIsProcessing(false);
@@ -559,7 +578,48 @@ export default function TableScannerModal({
     [autoCornerConfidence, corners, photoSize.h, photoSize.w]
   );
 
+  const pickerPlatform = useMemo(() => detectPhotoPickerPlatform(), []);
+
+  const handleBackFromAlign = useCallback(() => {
+    if (alignReturnPhase === 'verify' && warpedDataUrl) {
+      setPhase('verify');
+    } else {
+      setPhase('capture');
+    }
+  }, [alignReturnPhase, warpedDataUrl]);
+
+  const handleHeaderBack = useCallback(() => {
+    if (phase === 'align') {
+      handleBackFromAlign();
+      return;
+    }
+    if (phase === 'verify') {
+      if (editingBallId) {
+        setEditingBallId(null);
+        return;
+      }
+      setPhase('capture');
+    }
+  }, [editingBallId, handleBackFromAlign, phase]);
+
+  // Layered Android / browser Back navigation: step back inside the scanner
+  // (ball picker -> verify / align -> import photo -> close) instead of exiting straight to main app!
   useBackDismiss(open, onClose, BACK_PRIORITY.fullView);
+  useBackDismiss(
+    open && phase === 'verify',
+    () => setPhase('capture'),
+    BACK_PRIORITY.fullViewPanel
+  );
+  useBackDismiss(
+    open && phase === 'align',
+    handleBackFromAlign,
+    BACK_PRIORITY.fullViewPanel + 1
+  );
+  useBackDismiss(
+    open && phase === 'verify' && editingBallId !== null,
+    () => setEditingBallId(null),
+    BACK_PRIORITY.fullViewPanel + 2
+  );
 
   if (!open) return null;
 
@@ -586,14 +646,14 @@ export default function TableScannerModal({
         className="w-full max-w-2xl max-h-[94dvh] rounded-3xl bg-zinc-950 border border-white/15 shadow-2xl flex flex-col overflow-hidden"
       >
         {/* Modal Header */}
-        <div className="px-4 sm:px-5 py-3.5 border-b border-white/10 flex items-center justify-between gap-2">
+        <div className="px-4 sm:px-5 py-3 border-b border-white/10 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5 min-w-0">
             {phase !== 'capture' && (
               <button
                 type="button"
-                onClick={() => setPhase(phase === 'verify' ? 'align' : 'capture')}
+                onClick={handleHeaderBack}
                 aria-label="Back step"
-                className="w-8 h-8 rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center text-zinc-300"
+                className="w-8 h-8 rounded-xl bg-white/5 hover:bg-white/10 flex items-center justify-center text-zinc-300 flex-shrink-0"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
@@ -605,17 +665,17 @@ export default function TableScannerModal({
                     ? `Scan After-Shot · ${activeDrillName}`
                     : 'Scan Real Table Photo'}
                 </h2>
-                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-bold text-emerald-300 uppercase">
+                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-bold text-emerald-300 uppercase flex-shrink-0">
                   {phase === 'capture' ? '1 / 3' : phase === 'align' ? '2 / 3' : '3 / 3'}
                 </span>
               </div>
-              <p className="text-[11px] text-zinc-400 truncate">
+              <p className="text-[11px] text-zinc-400 leading-snug">
                 {phase === 'capture' &&
-                  'Snap a photo from any angle — homography flattens skew automatically'}
+                  'Snap or import from any angle — perspective flattens automatically'}
                 {phase === 'align' &&
-                  'Drag the 4 green handles to the corner pockets, where the cloth edges would meet'}
+                  'Drag the 4 green handles to the corner pockets'}
                 {phase === 'verify' &&
-                  `${detectedBalls.length} balls detected · tap any ball to change number or tap felt to add`}
+                  `${detectedBalls.length} balls detected · review numbers below or adjust corners`}
               </p>
             </div>
           </div>
@@ -630,28 +690,33 @@ export default function TableScannerModal({
           </button>
         </div>
 
-        {/* Hidden Native Camera & Gallery Inputs */}
+        {/* Hidden Native Camera & Gallery Inputs (accept="image/*" without capture opens
+            Photo Library on iOS and Android's native Photo Picker in Chrome) */}
         <input
           ref={cameraInputRef}
           type="file"
           accept="image/*"
           capture="environment"
-          className="hidden"
+          tabIndex={-1}
+          aria-hidden="true"
+          className="sr-only"
           onChange={handleFileSelected}
         />
         <input
           ref={galleryInputRef}
           type="file"
           accept="image/*"
-          className="hidden"
+          tabIndex={-1}
+          aria-hidden="true"
+          className="sr-only"
           onChange={handleFileSelected}
         />
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+        <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 space-y-3">
           {/* STEP 1: CAPTURE / UPLOAD */}
           {phase === 'capture' && (
-            <div className="space-y-3.5">
+            <div className="space-y-3">
               {imageError && (
                 <div
                   data-testid="scanner-image-error"
@@ -698,12 +763,34 @@ export default function TableScannerModal({
                   <div className="w-12 h-12 rounded-2xl bg-sky-500/20 text-sky-300 flex items-center justify-center border border-sky-400/35 shadow-lg">
                     <ImageIcon className="w-6 h-6" />
                   </div>
-                  <div className="text-sm font-bold text-white">Import Existing Photo</div>
+                  <div className="text-sm font-bold text-white">
+                    {pickerPlatform === 'ios'
+                      ? 'Choose from Photo Library'
+                      : pickerPlatform === 'android' || pickerPlatform === 'android-samsung'
+                      ? 'Choose from Gallery / Photos'
+                      : 'Import Existing Photo'}
+                  </div>
                   <div className="text-xs text-zinc-300">
-                    Analyze any pool table picture from your phone gallery
+                    {pickerPlatform === 'ios'
+                      ? 'Pick any table photo from your iPhone Photos & Albums'
+                      : pickerPlatform === 'android-samsung'
+                      ? 'Pick a table photo · tap Files (blue icon) for your visual gallery'
+                      : pickerPlatform === 'android'
+                      ? 'Opens your Android Photo Picker & Albums'
+                      : 'Analyze any pool table picture from your device'}
                   </div>
                 </button>
               </div>
+
+              {pickerPlatform === 'android-samsung' && (
+                <div className="rounded-xl bg-sky-500/10 border border-sky-400/25 px-3 py-2 text-[11px] text-sky-100/90 leading-snug">
+                  <strong className="text-sky-200">Samsung Internet tip:</strong> In Android&apos;s
+                  action sheet, tap <strong className="text-white">Files</strong> (blue folder icon)
+                  to browse recent photos visually — or open Tangent in{' '}
+                  <strong className="text-white">Chrome</strong> for Android&apos;s direct Photo
+                  Picker.
+                </div>
+              )}
 
               <button
                 type="button"
@@ -922,25 +1009,27 @@ export default function TableScannerModal({
                     {Math.round(autoCornerConfidence * 100)}%
                   </span>
                 </div>
-                <div className="flex items-center gap-1.5">
-                  {photoQuality.tier === 'poor' && (
-                    <button
-                      type="button"
-                      data-testid="scanner-choose-different-btn"
-                      onClick={() => galleryInputRef.current?.click()}
-                      className="h-7 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-[11px] font-semibold text-white whitespace-nowrap"
-                    >
-                      Other Photo
-                    </button>
-                  )}
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <button
                     type="button"
                     data-testid="scanner-adjust-corners-btn"
-                    onClick={() => setPhase('align')}
+                    onClick={() => {
+                      setAlignReturnPhase('verify');
+                      setPhase('align');
+                    }}
                     className="h-7 px-2.5 rounded-lg bg-white/8 hover:bg-white/15 border border-white/12 text-[11px] font-semibold text-zinc-100 flex items-center gap-1 whitespace-nowrap"
                   >
                     <Crop className="w-3 h-3 text-emerald-300" />
                     <span>Adjust Corners</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="scanner-choose-different-btn"
+                    onClick={() => galleryInputRef.current?.click()}
+                    className="h-7 px-2.5 rounded-lg bg-white/8 hover:bg-white/15 border border-white/12 text-[11px] font-semibold text-zinc-100 flex items-center gap-1 whitespace-nowrap"
+                  >
+                    <ImageIcon className="w-3 h-3 text-sky-300" />
+                    <span>Change Photo</span>
                   </button>
                 </div>
               </div>
@@ -995,9 +1084,15 @@ export default function TableScannerModal({
                 </svg>
               </div>
 
+              {/* Tap-balls helper directly under the warped preview so it is never clipped behind the footer */}
+              <div className="text-[11px] text-zinc-300/90 flex items-start gap-1.5 leading-snug px-0.5">
+                <Plus className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0 mt-0.5" />
+                <span>Tap any ball to rename or remove · Tap empty felt to add a missed ball</span>
+              </div>
+
               {/* 1-Tap Ball Number Switcher / Deleter */}
               {editingBall ? (
-                <div className="rounded-2xl bg-zinc-900 border border-sky-400/40 p-3 space-y-2">
+                <div className="rounded-2xl bg-zinc-900 border border-sky-400/40 p-2.5 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-sky-200">
                       Swap ball type (currently {editingBall.ballType === 'cue' ? 'Cue' : `#${editingBall.ballType}`})
@@ -1031,7 +1126,7 @@ export default function TableScannerModal({
                   </div>
                 </div>
               ) : (
-                <div className="grid sm:grid-cols-2 gap-3 rounded-2xl bg-zinc-900/80 border border-white/10 p-3">
+                <div className="grid sm:grid-cols-2 gap-2.5 rounded-2xl bg-zinc-900/80 border border-white/10 p-2.5">
                   <label className="space-y-1 text-xs">
                     <div className="flex justify-between text-zinc-400">
                       <span>Detection Sensitivity</span>
@@ -1083,11 +1178,6 @@ export default function TableScannerModal({
                   )}
                 </div>
               )}
-
-              <div className="text-[11px] text-zinc-400 flex items-center gap-1">
-                <Plus className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0" />
-                <span>Tap any ball to rename · Tap empty felt to add a missed ball</span>
-              </div>
             </div>
           )}
         </div>
