@@ -1786,7 +1786,7 @@ function summariseBallColour(
  */
 function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): number {
   const { h, s, v, sector, rad } = tone.px;
-  const sMax = white ? Math.max(0.2, white.s + 0.1) : 0.24;
+  const sMax = white ? Math.min(0.34, Math.max(0.22, white.s + 0.14)) : 0.24;
   const tinted = white !== null && white.s > 0.2;
   // Under warm light "white" is itself tinted, so a pale pixel of another hue is ball colour.
   const colourMin = tinted ? 0.15 : sMax;
@@ -1871,10 +1871,10 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
     rimWhiteFrac >= 0.12 || whiteFrac >= 0.52
       ? Math.max(0, Math.min(1, (whiteFrac - 0.4) / 0.16))
       : 0;
-  // One wide cap reaching the rim plus a fair amount of white
-  const capStart = longest >= 4 ? 0.12 : 0.24;
+  // One wide cap reaching the rim plus a fair amount of white (or strong two-tone split)
+  const capStart = longest >= 4 ? 0.12 : tone.toneGap >= 0.38 ? 0.16 : 0.24;
   const byOneCap =
-    longest >= 3 ? Math.max(0, Math.min(0.78, ((whiteFrac - capStart) / 0.14) * 0.78)) : 0;
+    longest >= 3 ? Math.max(0, Math.min(0.8, ((whiteFrac - capStart) / 0.14) * 0.8)) : 0;
   // Substantial white around the outer rim itself (classic stripe caps seen from overhead)
   const byRim = Math.max(0, Math.min(0.85, (rimWhiteFrac - 0.24) / 0.18));
 
@@ -1893,8 +1893,8 @@ const POOL_TONE_PROTOS: ReadonlyArray<{
     solid: '3',
     stripe: '11',
     looks: [
-      { h: 2, s: 0.88, v: 0.9 },
-      { h: 350, s: 0.86, v: 0.88 },
+      { h: 358, s: 0.88, v: 0.86 },
+      { h: 348, s: 0.86, v: 0.86 },
     ],
   },
   {
@@ -1902,10 +1902,17 @@ const POOL_TONE_PROTOS: ReadonlyArray<{
     stripe: '12',
     looks: [
       { h: 276, s: 0.72, v: 0.55 },
-      { h: 342, s: 0.48, v: 0.96 }, // TV magenta-pink (distinct from red h≈2!)
+      { h: 342, s: 0.48, v: 0.96 }, // TV magenta-pink (distinct from saturated red h≈358!)
     ],
   },
-  { solid: '5', stripe: '13', looks: [{ h: 19, s: 0.88, v: 0.98 }] },
+  {
+    solid: '5',
+    stripe: '13',
+    looks: [
+      { h: 14, s: 0.84, v: 0.9 }, // Aramith burnt / tangerine orange
+      { h: 20, s: 0.88, v: 0.98 },
+    ],
+  },
   {
     solid: '6',
     stripe: '14',
@@ -1966,8 +1973,10 @@ export function estimateWarmWhiteBalance(
 
   if (bestWarm) {
     const [r, g, b] = bestWarm.meanRgb;
-    const gG = Math.max(0.95, Math.min(1.25, r / Math.max(1, g)));
-    const gB = Math.max(1.0, Math.min(1.56, r / Math.max(1, b)));
+    // Gentle Von Kries balance: neutralizes warm cream cue & stripe caps without over-boosting
+    // cloth-reflected blue on burnt-orange 5/13 balls (which would shift orange into red!)
+    const gG = Math.max(0.95, Math.min(1.2, r / Math.max(1, g)));
+    const gB = Math.max(1.0, Math.min(1.4, (r / Math.max(1, b)) * 0.94));
     if (gB > 1.06 || gG > 1.05) return [1, gG, gB];
   }
   if (bestCool) {
@@ -2118,12 +2127,12 @@ function namePoolBallsByTone(
   // Cue ball: the least colourful bright ball (white, cream under warm light, or a spotted Pro-Cup
   // measles cue ball whose small red dots leave the rim uncoloured and overall colourFrac low).
   const isProCupCue = (c: RawCandidate, t: BallTone) =>
-    t.vMed >= 0.72 &&
-    t.sMed <= 0.24 &&
-    t.sHi <= 0.42 &&
-    c.whiteRatio >= 0.45 &&
+    t.vMed >= 0.7 &&
+    t.sMed <= 0.28 &&
+    t.sHi <= 0.44 &&
+    (c.whiteRatio >= 0.38 || t.sMed <= 0.22) &&
     t.rimColourFrac < 0.08 &&
-    t.colourFrac < 0.2 &&
+    t.colourFrac < 0.22 &&
     t.darkTopFrac < 0.08;
   const cueExcluded = (c: RawCandidate, t: BallTone) =>
     !isProCupCue(c, t) &&

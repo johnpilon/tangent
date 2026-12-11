@@ -1509,12 +1509,21 @@ export function detectBallsInCameraFrame(
     /** Share of the disc that is black (pocket, hard shadow, 8-ball) and that is plainly ball */
     black: number;
     ballish: number;
+    /** True when recovered from a small bright highlight on a dark same-hue ball */
+    fromGlossSeed?: boolean;
   }
   const found: Found[] = [];
   const visited = new Uint8Array(rw * rh);
   const queue = new Int32Array(rw * rh);
 
-  const pushCandidate = (cx: number, cy: number, radius: number, area: number, expArea: number) => {
+  const pushCandidate = (
+    cx: number,
+    cy: number,
+    radius: number,
+    area: number,
+    expArea: number,
+    fromGlossSeed = false
+  ) => {
     const uv = unprojectPixelToHeight(pose, cx, cy, R);
     if (!uv) return;
     if (uv.u < -0.012 || uv.u > 1.012 || uv.v < -0.02 || uv.v > 1.02) return;
@@ -1525,8 +1534,8 @@ export function detectBallsInCameraFrame(
       pixels, w, h, cx, cy, radius, area, expArea, clothHere?.h, clothHere?.v
     );
     if (!cand) return;
-    // What the disc is made of: black, ball, or just cloth
-    const rIn = Math.max(2, radius * 0.85);
+    // What the expected ball-sized disc is made of: black, ball, or just cloth
+    const rIn = Math.max(2, Math.sqrt(expArea / Math.PI) * 0.85);
     const rInt = Math.ceil(rIn);
     let nAll = 0;
     let nBlack = 0;
@@ -1559,6 +1568,7 @@ export function detectBallsInCameraFrame(
       discR: radius,
       black: nAll > 0 ? nBlack / nAll : 0,
       ballish: nAll > 0 ? nBall / nAll : 0,
+      fromGlossSeed,
     });
   };
 
@@ -1622,7 +1632,25 @@ export function detectBallsInCameraFrame(
 
       // Small bright glossy highlight / number dot sitting on a dark same-hue ball (e.g. a dark
       // green 6-ball on teal-green cloth whose body shares the cloth's hue and was masked as shadow!).
-      if (area < expArea * 0.3) {
+      // Also allow bright non-cloth far-rail balls down to 0.24 * expArea when litCount >= 18.
+      let isClothHalvedSpeck = false;
+      if (area < expArea * 0.3 && area >= expArea * 0.22 && litCount >= 18) {
+        const tu0 = Math.min(tilesU - 1, Math.max(0, Math.floor(exp.u * tilesU)));
+        const tv0 = Math.min(tilesV - 1, Math.max(0, Math.floor(exp.v * tilesV)));
+        const c0 = tileCloth[tv0 * tilesU + tu0] ?? globalCloth;
+        // Compute mean RGB of this small blob; if it matches the cloth hue, it's a highlight/halo
+        let sr = 0, sg = 0, sb = 0;
+        for (let k = 0; k < tail; k++) {
+          const cur = queue[k];
+          const i4 = (((cur - (cur % rw)) / rw + y0) * w + ((cur % rw) + x0)) * 4;
+          sr += pixels[i4];
+          sg += pixels[i4 + 1];
+          sb += pixels[i4 + 2];
+        }
+        const [mh] = rgbToHsv(sr / tail, sg / tail, sb / tail);
+        if (hueDiff(mh, c0.h) < 28) isClothHalvedSpeck = true;
+      }
+      if (area < expArea * 0.22 || (area < expArea * 0.3 && (litCount < 18 || isClothHalvedSpeck))) {
         if (area >= Math.max(5, expArea * 0.04) && litCount >= Math.max(4, area * 0.5)) {
           const tu = Math.min(tilesU - 1, Math.max(0, Math.floor(exp.u * tilesU)));
           const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(exp.v * tilesV)));
@@ -1698,13 +1726,7 @@ export function detectBallsInCameraFrame(
               }
             }
             if (bestScore > 0) {
-              // Avoid duplicating a ball whose body was already found nearby
-              const nearExisting = found.some(
-                (f) => Math.hypot(f.px - bestCx, f.py - bestCy) < expR * 2.1
-              );
-              if (!nearExisting) {
-                pushCandidate(bestCx, bestCy, expR, expArea * 0.78, expArea);
-              }
+              pushCandidate(bestCx, bestCy, expR, expArea * 0.78, expArea, true);
             }
           }
         }
@@ -1734,7 +1756,13 @@ export function detectBallsInCameraFrame(
         const disc = Math.sqrt(Math.max(0, (sxx - syy) * (sxx - syy) + 4 * sxy * sxy));
         const lenMajor = 2 * Math.sqrt(Math.max(0, (tr + disc) * 0.5));
         const lenMinor = 2 * Math.sqrt(Math.max(0, (tr - disc) * 0.5));
-        if (lenMajor > expR * 3.4 && lenMinor < expR * 1.15) continue;
+        if (
+          lenMajor > expR * 4.8 &&
+          lenMinor < expR * 1.15 &&
+          lenMajor / Math.max(1, lenMinor) > 3.6
+        ) {
+          continue;
+        }
       }
 
       const bw = bx1 - bx0 + 1;
@@ -1782,8 +1810,8 @@ export function detectBallsInCameraFrame(
           }
           if (bestFill < minFill || bestX < 0) break;
           // Reject thin-strip false peaks (e.g. a cue stick or rail edge) that fail to span
-          // a ball's diameter in at least 3 of 4 orthogonal/diagonal axes at 0.76 * expR
-          const rSpan = Math.max(2, Math.round(expR * 0.76));
+          // a ball's core across at least 2 orthogonal/diagonal axes at 0.62 * expR
+          const rSpan = Math.max(2, Math.round(expR * 0.62));
           const hasAt = (dx: number, dy: number) => {
             const qx = bestX + dx;
             const qy = bestY + dy;
@@ -1897,7 +1925,45 @@ export function detectBallsInCameraFrame(
   };
   const edgeDistM = (f: Found): number =>
     Math.min(f.uRaw * bedW, (1 - f.uRaw) * bedW, f.vRaw * bedH, (1 - f.vRaw) * bedH);
-  const realBalls = found.filter((f) => {
+  // Drop any gloss-seed recovery candidate that sits near an already-detected normal ball body
+  // (checked AFTER the full raster scan so a top highlight visited before the ball body can
+  // NEVER spawn a duplicate twin ball like a fake 14/2 right next to the 6!).
+  const normalBalls = found.filter((f) => !f.fromGlossSeed);
+  const dedupedFound = found.filter((f) => {
+    if (!f.fromGlossSeed) return true;
+    return normalBalls.every(
+      (o) => Math.hypot((f.u - o.u) * bedW, (f.v - o.v) * bedH) >= R * 3.2 * ballScale
+    );
+  });
+
+  const realBalls = dedupedFound.filter((f) => {
+    // Reject sparse cloth-halo specks (e.g. a small highlight edge whose disc is >62% lit cloth!)
+    if (!f.fromGlossSeed && f.ballish + f.black < 0.38) return false;
+    // Reject a cloth-matched halo blob whose disc averages right onto the local cloth colour,
+    // OR a small bright specular highlight (< 50% of ball area) overlapping directly above a dark
+    // ball body right below it (the glossy top rim of a dark 6/8/2 ball split off from its body!)
+    {
+      const tu = Math.min(tilesU - 1, Math.max(0, Math.floor(f.u * tilesU)));
+      const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(f.v * tilesV)));
+      const cHere = tileCloth[tv * tilesU + tu] ?? globalCloth;
+      const [mr, mg, mb] = f.cand.meanRgb;
+      const [mh, , mv] = rgbToHsv(mr, mg, mb);
+      const meanDist = Math.hypot(mr - cHere.r, mg - cHere.g, mb - cHere.b);
+      if (meanDist < 48 && hueDiff(mh, cHere.h) < 24 && mv >= cHere.v * 0.75) {
+        return false;
+      }
+      const expAreaF = Math.PI * f.rPx * f.rPx;
+      if (f.cand.area < expAreaF * 0.55 && mv >= cHere.v * 0.85) {
+        const splitOverDarkBall = dedupedFound.some(
+          (o) =>
+            o !== f &&
+            o.py > f.py &&
+            Math.hypot(o.px - f.px, o.py - f.py) < (o.rPx + f.rPx) * 1.15 &&
+            (o.cand.tone?.vMed ?? 1) < cHere.v * 0.58
+        );
+        if (splitOverDarkBall) return false;
+      }
+    }
     const mostlyNotBall = f.ballish < 0.45;
     const isDarkPocketShadow =
       (f.black >= 0.3 || (f.cand.tone !== undefined && f.cand.tone.vMed < globalCloth.v * 0.48)) &&
@@ -2170,12 +2236,12 @@ export function squareUpWarpedPhoto(
     warped[idx * 4 + 2] = acc[idx * 3 + 2] / wsum[idx];
   }
 
-  // 3. Put each ball back, round, with a soft contact shadow under it
+  // 3. Put each ball back, round, with a subtle grounded rim (avoid heavy artificial shadows!)
   const rOut = (R / pose.bedWidthM) * ww;
   for (const d of discs) {
     const ox = d.u * ww;
     const oy = d.v * wh;
-    const reach = Math.ceil(rOut * 1.35);
+    const reach = Math.ceil(rOut * 1.18);
     for (let dy = -reach; dy <= reach; dy++) {
       const y = Math.round(oy + dy);
       if (y < 0 || y >= wh) continue;
@@ -2187,8 +2253,8 @@ export function squareUpWarpedPhoto(
         const rr = Math.hypot(fx, fy) / rOut;
         const idx = (y * ww + x) * 4;
         if (rr > 1) {
-          if (rr < 1.3) {
-            const shade = 1 - 0.28 * (1 - (rr - 1) / 0.3);
+          if (rr < 1.16) {
+            const shade = 1 - 0.13 * (1 - (rr - 1) / 0.16);
             warped[idx] *= shade;
             warped[idx + 1] *= shade;
             warped[idx + 2] *= shade;
