@@ -17,6 +17,8 @@ import {
   type WebXrTableFrame,
 } from './ar-pose';
 import {
+  balancePixel,
+  ballWhiteBalance,
   classifyBallCandidates,
   clothSampleFromRgbLists,
   computeHomography,
@@ -1233,6 +1235,52 @@ export function verifyWebXrBallsInFrame(
   };
 }
 
+const discDirections = Array.from({ length: 16 }, (_, i) => {
+  const angle = i * Math.PI / 8;
+  return [Math.cos(angle), Math.sin(angle)];
+});
+
+/** Locate the rim around a lamp reflection on dark paint that has the hue of the felt. */
+function fitDarkDisc(
+  pixels: Uint8ClampedArray, w: number, h: number, seedX: number, seedY: number,
+  expectedR: number, clothValue: number
+): { cx: number; cy: number; radius: number } | null {
+  let bestScore = 0;
+  let best = null;
+  const stride = expectedR * 0.28;
+  for (const radius of [expectedR * 0.9, expectedR * 1.15]) {
+    for (let oy = -1; oy <= 3; oy++) {
+      for (let ox = -2; ox <= 2; ox++) {
+        const cx = seedX + ox * stride;
+        const cy = seedY + oy * stride;
+        let sides = 0;
+        let strength = 0;
+        for (const [dx, dy] of discDirections) {
+          const ix = Math.round(cx + dx * radius * 0.80);
+          const iy = Math.round(cy + dy * radius * 0.80);
+          const ax = Math.round(cx + dx * radius * 1.20);
+          const ay = Math.round(cy + dy * radius * 1.20);
+          if (ax < 0 || ay < 0 || ax >= w || ay >= h || ix < 0 || iy < 0 || ix >= w || iy >= h) continue;
+          const inside = (iy * w + ix) * 4;
+          const outside = (ay * w + ax) * 4;
+          const outer = Math.max(pixels[outside], pixels[outside + 1], pixels[outside + 2]);
+          const inner = Math.max(pixels[inside], pixels[inside + 1], pixels[inside + 2]);
+          const contrast = (outer - inner) / Math.max(30, outer);
+          if (contrast < 0.13 || Math.abs(outer - clothValue) > clothValue * 0.32) continue;
+          sides++;
+          strength += Math.min(0.5, contrast);
+        }
+        const score = sides + strength;
+        if (sides >= 10 && score > bestScore) {
+          best = { cx, cy, radius };
+          bestScore = score;
+        }
+      }
+    }
+  }
+  return best;
+}
+
 /**
  * Find every ball on the table directly in the camera image (NOT in a flattened top-down warp).
  *
@@ -1648,121 +1696,36 @@ export function detectBallsInCameraFrame(
       const expArea = Math.PI * expR * expR;
       if (area > expArea * 22) continue; // arm, cue, bridge
 
-      // Small bright glossy highlight / number dot sitting on a dark same-hue ball (e.g. a dark
-      // green 6-ball on teal-green cloth whose body shares the cloth's hue and was masked as shadow!).
-      // Also allow bright non-cloth far-rail balls down to 0.24 * expArea when litCount >= 18.
-      let isClothHalvedSpeck = false;
-      if (area < expArea * 0.3 && area >= expArea * 0.22 && litCount >= 18) {
-        const tu0 = Math.min(tilesU - 1, Math.max(0, Math.floor(exp.u * tilesU)));
-        const tv0 = Math.min(tilesV - 1, Math.max(0, Math.floor(exp.v * tilesV)));
-        const c0 = tileCloth[tv0 * tilesU + tu0] ?? globalCloth;
-        // Compute mean RGB of this small blob; if it matches the cloth hue, it's a highlight/halo
-        let sr = 0, sg = 0, sb = 0;
+      // A ball with the hue of the felt may leave only its lamp reflection in the mask.
+      // Require evidence of a ball-sized outline before expanding the colour sampling disc.
+      if (area >= Math.max(4, expArea * 0.02) && area < expArea * 0.55 && litCount >= area * 0.5) {
+        const tu = Math.min(tilesU - 1, Math.max(0, Math.floor(exp.u * tilesU)));
+        const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(exp.v * tilesV)));
+        const localCloth = tileCloth[tv * tilesU + tu];
+        const edge = Math.min(exp.u * bedW, (1 - exp.u) * bedW, exp.v * bedH, (1 - exp.v) * bedH);
+        let gloss = 0;
+        const glossCut = Math.max(75, localCloth.v * 255 * 1.04);
         for (let k = 0; k < tail; k++) {
           const cur = queue[k];
-          const i4 = (((cur - (cur % rw)) / rw + y0) * w + ((cur % rw) + x0)) * 4;
-          sr += pixels[i4];
-          sg += pixels[i4 + 1];
-          sb += pixels[i4 + 2];
+          const x = cur % rw;
+          const i = (((cur - x) / rw + y0) * w + x + x0) * 4;
+          const hi = Math.max(pixels[i], pixels[i + 1], pixels[i + 2]);
+          const lo = Math.min(pixels[i], pixels[i + 1], pixels[i + 2]);
+          if (hi >= glossCut && lo > hi * 0.57) gloss++;
         }
-        const [mh] = rgbToHsv(sr / tail, sg / tail, sb / tail);
-        if (hueDiff(mh, c0.h) < 28) isClothHalvedSpeck = true;
-      }
-      if (area < expArea * 0.22 || (area < expArea * 0.3 && (litCount < 18 || isClothHalvedSpeck))) {
-        if (area >= Math.max(5, expArea * 0.04) && litCount >= Math.max(4, area * 0.5)) {
-          const tu = Math.min(tilesU - 1, Math.max(0, Math.floor(exp.u * tilesU)));
-          const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(exp.v * tilesV)));
-          const localCloth = tileCloth[tv * tilesU + tu] ?? globalCloth;
-          const darkCut = 255 * localCloth.v * 0.6;
-          const bodyDarkCut = 255 * localCloth.v * 0.74;
-          const deepDarkCut = 255 * localCloth.v * 0.56;
-          const litClothCut = 255 * localCloth.v * 0.78;
-          // Stay well clear of rails & pockets so rail shadows and pocket lips never match
-          const nearEdge =
-            exp.u * bedW < R * 2.2 ||
-            (1 - exp.u) * bedW < R * 2.2 ||
-            exp.v * bedH < R * 2.2 ||
-            (1 - exp.v) * bedH < R * 2.2;
-          // Require the seed itself to contain bright glossy/white pixels (v >= 0.7, low sat)
-          let hasGloss = false;
-          for (let k = 0; k < tail; k++) {
-            const cur = queue[k];
-            const px = (cur % rw) + x0;
-            const py = ((cur - (cur % rw)) / rw) + y0;
-            const i4 = (py * w + px) * 4;
-            const mx = Math.max(pixels[i4], pixels[i4 + 1], pixels[i4 + 2]);
-            const mn = Math.min(pixels[i4], pixels[i4 + 1], pixels[i4 + 2]);
-            if (mx >= 175 && (mx - mn) / Math.max(1, mx) <= 0.36) {
-              hasGloss = true;
-              break;
-            }
-          }
-          if (!nearEdge && hasGloss && localCloth.v > 0.25) {
-            // Overhead lamp highlight sits near the upper dome of the sphere (~0.35..0.60*expR above center).
-            // Cap oy so we always lock onto the real sphere body and never drift down onto its cast shadow.
-            let bestCx = centX;
-            let bestCy = centY + expR * 0.42;
-            let bestScore = 0;
-            const stepOff = Math.max(1, expR * 0.28);
-            const rIn = expR * 0.88;
-            const rRing0 = expR * 1.35;
-            const rRing1 = expR * 1.8;
-            const rOuterInt = Math.ceil(rRing1);
-            for (const oy of [stepOff * 0.6, stepOff * 1.3, stepOff * 1.95]) {
-              for (const ox of [-stepOff * 0.7, 0, stepOff * 0.7]) {
-                const tx = centX + ox;
-                const ty = centY + oy;
-                let inAll = 0, inDark = 0, inBodyDark = 0, inDeepDark = 0, outAll = 0, outCloth = 0;
-                for (let dy = -rOuterInt; dy <= rOuterInt; dy += 2) {
-                  const yy = Math.round(ty + dy);
-                  if (yy < 0 || yy >= h) continue;
-                  for (let dx = -rOuterInt; dx <= rOuterInt; dx += 2) {
-                    const d2 = dx * dx + dy * dy;
-                    if (d2 > rRing1 * rRing1) continue;
-                    const xx = Math.round(tx + dx);
-                    if (xx < 0 || xx >= w) continue;
-                    const idx4 = (yy * w + xx) * 4;
-                    const mx = Math.max(pixels[idx4], pixels[idx4 + 1], pixels[idx4 + 2]);
-                    if (d2 <= rIn * rIn) {
-                      inAll++;
-                      if (mx < darkCut) inDark++;
-                      if (mx < bodyDarkCut) inBodyDark++;
-                      if (mx < deepDarkCut) inDeepDark++;
-                    } else if (d2 >= rRing0 * rRing0) {
-                      outAll++;
-                      if (mx >= litClothCut) outCloth++;
-                    }
-                  }
-                }
-                if (inAll >= 8 && outAll >= 12) {
-                  const darkFrac = inDark / inAll;
-                  const bodyDarkFrac = inBodyDark / inAll;
-                  const deepDarkFrac = inDeepDark / inAll;
-                  const ringFrac = outCloth / outAll;
-                  if (
-                    (darkFrac >= 0.52 || (bodyDarkFrac >= 0.56 && deepDarkFrac >= 0.22)) &&
-                    ringFrac >= 0.68
-                  ) {
-                    const sc = bodyDarkFrac + deepDarkFrac * 0.8 + ringFrac;
-                    if (sc > bestScore) {
-                      bestScore = sc;
-                      bestCx = tx;
-                      bestCy = ty;
-                    }
-                  }
-                }
-              }
-            }
-            if (bestScore > 0) {
-              pushCandidate(bestCx, bestCy, expR, expArea * 0.78, expArea, true);
-            }
+        if (edge > R * 2.2 && gloss >= Math.max(2, area * 0.04)) {
+          const fit = fitDarkDisc(pixels, w, h, centX, centY, expR, localCloth.v * 255);
+          if (fit) {
+            pushCandidate(fit.cx, fit.cy, fit.radius, expArea * 0.78, expArea, true);
+            continue;
           }
         }
-        continue;
       }
+      if (area < expArea * 0.22 || (area < expArea * 0.3 && litCount < 18)) continue;
 
-      // Reject thin elongated rods (pool cue sticks, bridges, baulk lines, watermarks) at ANY
-      // orientation via 2D PCA eigenvalues — even tilted diagonally where bbox looks square!
+      // A thin component is usually a cue or a cushion seam. A ball touching either can
+      // belong to the same component, so only accept a fully spanned disc inside it.
+      let elongated = false;
       if (area > expArea * 1.05) {
         const mx = sumX / area;
         const my = sumY / area;
@@ -1789,7 +1752,7 @@ export function detectBallsInCameraFrame(
           lenMinor < expR * 1.15 &&
           lenMajor / Math.max(1, lenMinor) > 3.6
         ) {
-          continue;
+          elongated = true;
         }
       }
 
@@ -1858,7 +1821,7 @@ export function detectBallsInCameraFrame(
             const d = Math.hypot(found[j].px - (bestX + bx0 + x0), found[j].py - (bestY + by0 + y0));
             if (d < expR * 1.5) underABall = true;
           }
-          if (!underABall && spannedAxes >= 2) {
+          if (!underABall && spannedAxes >= (elongated ? 4 : 2)) {
             pushCandidate(bestX + bx0 + x0, bestY + by0 + y0, expR, expArea * bestFill, expArea);
           }
           const clearR = Math.ceil(expR * 1.3);
@@ -1872,6 +1835,14 @@ export function detectBallsInCameraFrame(
           }
         }
       };
+
+      if (elongated) {
+        // A far cushion can join a ball into one very long component. Limit the rescue
+        // to seams, where a disc must stand out from the thin rail on both sides.
+        const edge = Math.min(exp.u * bedW, (1 - exp.u) * bedW, exp.v * bedH, (1 - exp.v) * bedH);
+        if (edge < R * 2) peel(1, 0.88, Math.min(16, Math.ceil(litCount / expArea)));
+        continue;
+      }
 
       // Black joined onto something lit: a ball together with its own unlit underside and the
       // hard shadow it throws. Measured as one blob the shadow drags the centre off the ball and
@@ -2048,7 +2019,7 @@ export function detectBallsInCameraFrame(
       const [mr, mg, mb] = f.cand.meanRgb;
       const [mh, , mv] = rgbToHsv(mr, mg, mb);
       const meanDist = Math.hypot(mr - cHere.r, mg - cHere.g, mb - cHere.b);
-      if (meanDist < 48 && hueDiff(mh, cHere.h) < 24 && mv >= cHere.v * 0.75) {
+      if (!f.fromGlossSeed && meanDist < 48 && hueDiff(mh, cHere.h) < 24 && mv >= cHere.v * 0.75) {
         return false;
       }
       const expAreaF = Math.PI * f.rPx * f.rPx;
@@ -2072,6 +2043,12 @@ export function detectBallsInCameraFrame(
     if (isDarkPocketShadow && (pocketNearM(f) < 0 || edgeDistM(f) < R * 0.3)) {
       return false;
     }
+    // Seen from low down, the liner of a far pocket stands over the cloth beyond its hole, and
+    // its sheen can pass for a ball's highlight. It is black nearly all over, with next to
+    // nothing of a ball in it (0.13 of the disc at most in real photos). An 8-ball in the same
+    // spot shows its number circle, the lamp and the room mirrored in it (0.19 and up), and a
+    // dark green or blue ball is not black over most of its disc.
+    if (f.black >= 0.6 && f.ballish < 0.16 && pocketNearM(f) < R * 1.4) return false;
     // Reject flat dark rail/pocket shadows that sneak just outside the pocket radius at high
     // sensitivity or mismatched table sizes (e.g. corner pocket shadow at u=0.02, v=0.09).
     // Real photographed dark balls (8, 6, 2) have a glossy highlight/number spot (vHi >= 0.42),
@@ -2142,13 +2119,16 @@ export function detectBallsInCameraFrame(
   const uvOf = new Map<RawCandidate, { u: number; v: number }>();
   for (const f of kept) {
     let cand = f.cand;
-    if (wbGains) {
+    const gains = wbGains && ballWhiteBalance(cand, wbGains);
+    if (gains) {
       const tu = Math.min(tilesU - 1, Math.max(0, Math.floor(f.u * tilesU)));
       const tv = Math.min(tilesV - 1, Math.max(0, Math.floor(f.v * tilesV)));
       const clothHere = tileCloth[tv * tilesU + tu];
-      // Do not shift dark green/cyan/blue balls that already reflect teal/blue cloth into another hue
-      const [mr, mg, mb] = f.cand.meanRgb;
-      const warmOrNeutral = mr >= mg * 0.72 || mr >= mb * 0.72;
+      // The cloth as the same balance leaves it (a warm-coloured cloth shifts with the balls):
+      // cloth caught at the edge of the disc is told from the ball's own colour by its hue
+      const clothBalanced = clothHere
+        ? rgbToHsv(...balancePixel(clothHere.r, clothHere.g, clothHere.b, gains))
+        : undefined;
       const re = inspectBallDisc(
         pixels,
         w,
@@ -2158,9 +2138,9 @@ export function detectBallsInCameraFrame(
         f.discR,
         f.cand.area,
         Math.PI * f.rPx * f.rPx,
-        clothHere?.h,
-        clothHere?.v,
-        warmOrNeutral ? wbGains : undefined
+        clothBalanced?.[0],
+        clothBalanced?.[2],
+        gains
       );
       if (re) cand = re;
     }
@@ -2188,7 +2168,8 @@ export function snapshotTableFromCameraPixels(
   tableSizeId: TableSizeId,
   cornerKind: TableCornerKind = 'bed'
 ): {
-  balls: PlacedBall[];
+  balls: (PlacedBall & Pick<DetectedBall, 'alternatives' | 'needsReview'>)[];
+  poolSet?: DetectedBall['poolSet'];
   warpedPhotoUrl: string;
   detectedClothColor: ClothColorId;
 } | null {
@@ -2217,9 +2198,11 @@ export function snapshotTableFromCameraPixels(
     squareUpWarpedPhoto(srcPixels, srcW, srcH, pose, warped, WARP_WIDTH, WARP_HEIGHT, detected);
   }
 
-  const balls: PlacedBall[] = detected.map((d, idx) => ({
+  const balls = detected.map((d, idx) => ({
     id: `ar-snap-${Date.now()}-${idx}`,
     ballType: d.ballType,
+    alternatives: d.alternatives,
+    needsReview: d.needsReview,
     u: d.u,
     v: d.v,
   }));
@@ -2237,7 +2220,7 @@ export function snapshotTableFromCameraPixels(
     }
   }
 
-  return { balls, warpedPhotoUrl, detectedClothColor };
+  return { balls, warpedPhotoUrl, detectedClothColor, poolSet: detected[0]?.poolSet };
 }
 
 // ---------- Squared-up "real" photo ----------
@@ -2734,6 +2717,41 @@ export function measureClothExposure(
   if (vals.length < 30) return null;
   vals.sort((a, b) => a - b);
   return { median: vals[vals.length >> 1] / 255, clipped: blown / vals.length };
+}
+
+/**
+ * Share of the balls' own pixels that the camera has blown out (0-1), or null with no ball in
+ * view. A lamp over a table in a dark room makes a phone expose for the room: the cloth still
+ * looks right while the top of every ball burns out to white, and with it the difference between
+ * a solid under glare and a stripe.
+ */
+export function measureBallHighlights(
+  pixels: Uint8ClampedArray,
+  w: number,
+  h: number,
+  pose: TableCameraPose,
+  balls: ReadonlyArray<{ u: number; v: number }>
+): number | null {
+  let total = 0;
+  let blown = 0;
+  for (const ball of balls) {
+    const centre = projectTable3D(pose, ball.u, ball.v, pose.ballRadiusM);
+    if (!centre.visible || centre.zCam <= 0.1) continue;
+    const r = Math.max(2, ((pose.K.fx * pose.ballRadiusM) / centre.zCam) * 0.75);
+    const step = Math.max(1, r / 4);
+    for (let dy = -r; dy <= r; dy += step) {
+      for (let dx = -r; dx <= r; dx += step) {
+        if (dx * dx + dy * dy > r * r) continue;
+        const x = Math.round(centre.x + dx);
+        const y = Math.round(centre.y + dy);
+        if (x < 0 || y < 0 || x >= w || y >= h) continue;
+        const k = (y * w + x) * 4;
+        total++;
+        if (Math.max(pixels[k], pixels[k + 1], pixels[k + 2]) >= 250) blown++;
+      }
+    }
+  }
+  return total >= 20 ? blown / total : null;
 }
 
 // ---------- Realistic 3D Oblique Live AR Simulator (for Desktop & Off-Table Practice!) ----------

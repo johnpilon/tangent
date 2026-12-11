@@ -57,6 +57,10 @@ export interface DetectedBall {
   typeCosts?: Partial<Record<BallType, number>>;
   /** 0..1: how much the ball shows the two-tone look of a stripe */
   isStripeLikelihood?: number;
+  /** Close visual matches to offer during capture review, in order. */
+  alternatives?: BallType[];
+  needsReview?: boolean;
+  poolSet?: 'standard' | 'tv';
 }
 
 export interface DrillScanGrade {
@@ -1410,6 +1414,40 @@ export function clothSampleFromRgbLists(rs: number[], gs: number[], bs: number[]
   return { r: mr, g: mg, b: mb, h: mh, s: ms, v: mv };
 }
 
+/**
+ * A pixel with the room's white balance applied: gains [gR, gG, gB] that turn the lamp-lit white
+ * of this picture neutral.
+ *
+ * The gains undo the colour of the lamp, and only what the lamp lights wears that colour. The
+ * underside of a ball is lit by the cloth instead, and lifting its blue as if it were cream turns
+ * the bottom of a white ball blue: a cue ball that reads as a blue stripe. So a pixel takes the
+ * gains by how much of the lamp's cast it shows. As warm as the lamp-lit white or warmer (cream,
+ * yellow, orange, red, pink paint): all of them. No warmth at all (cloth light, a green or blue
+ * ball, the cloth itself): none. The same holds mirrored for a cool light.
+ */
+export function balancePixel(
+  r: number,
+  g: number,
+  b: number,
+  gains: readonly [number, number, number]
+): [number, number, number] {
+  const [gR, gG, gB] = gains;
+  let share = 1;
+  if (gB > 1) {
+    // Blue as a share of red on the lamp-lit white, from the gain that levels them
+    const white = Math.min(0.97, 0.94 / gB);
+    share = Math.max(0, Math.min(1, (1 - b / Math.max(1, r)) / (1 - white)));
+  } else if (gR > 1) {
+    const white = Math.min(0.97, 1 / gR);
+    share = Math.max(0, Math.min(1, (1 - r / Math.max(1, b)) / (1 - white)));
+  }
+  return [
+    Math.min(255, r * (1 + (gR - 1) * share)),
+    Math.min(255, g * (1 + (gG - 1) * share)),
+    Math.min(255, b * (1 + (gB - 1) * share)),
+  ];
+}
+
 /** Colour statistics of the disc where a ball is believed to sit (any image space). */
 export function inspectBallDisc(
   pixels: Uint8ClampedArray,
@@ -1427,9 +1465,6 @@ export function inspectBallDisc(
   /** Optional Von Kries RGB white-balance gains [gR, gG, gB] to cancel warm/cool room lighting */
   wbGains?: readonly [number, number, number]
 ): RawCandidate | null {
-  const gR = wbGains ? wbGains[0] : 1;
-  const gG = wbGains ? wbGains[1] : 1;
-  const gB = wbGains ? wbGains[2] : 1;
   const rScan = Math.max(3, Math.floor(radius * 0.84));
   let sumR = 0, sumG = 0, sumB = 0, total = 0;
   let whiteCount = 0;
@@ -1448,9 +1483,10 @@ export function inspectBallDisc(
       const px = Math.round(cx + dx);
       if (px < 0 || px >= w) continue;
       const pIdx = (py * w + px) * 4;
-      const r = Math.min(255, pixels[pIdx] * gR);
-      const g = Math.min(255, pixels[pIdx + 1] * gG);
-      const b = Math.min(255, pixels[pIdx + 2] * gB);
+      let r = pixels[pIdx];
+      let g = pixels[pIdx + 1];
+      let b = pixels[pIdx + 2];
+      if (wbGains) [r, g, b] = balancePixel(r, g, b, wbGains);
       sumR += r;
       sumG += g;
       sumB += b;
@@ -1493,11 +1529,10 @@ export function inspectBallDisc(
       const px = Math.round(cx + dx);
       if (px < 0 || px >= w) continue;
       const pIdx = (py * w + px) * 4;
-      const [ph, ps, pv] = rgbToHsv(
-        Math.min(255, pixels[pIdx] * gR),
-        Math.min(255, pixels[pIdx + 1] * gG),
-        Math.min(255, pixels[pIdx + 2] * gB)
-      );
+      const [ringR, ringG, ringB] = wbGains
+        ? balancePixel(pixels[pIdx], pixels[pIdx + 1], pixels[pIdx + 2], wbGains)
+        : [pixels[pIdx], pixels[pIdx + 1], pixels[pIdx + 2]];
+      const [ph, ps, pv] = rgbToHsv(ringR, ringG, ringB);
       // Exclude LIT cloth around the ball's outer rim, but keep dark same-hue ball rims
       // (e.g. a dark green 6-ball on green/teal cloth) so a small top highlight/number circle
       // does not make the rim read as 100% white (which turns solid 6 into striped 14!).
@@ -1677,7 +1712,7 @@ function summariseBallColour(
   bandS.sort((a, b) => a - b);
   const sBandHi =
     bandS.length >= 8 ? bandS[Math.min(bandS.length - 1, Math.floor(bandS.length * 0.95))] : sHi;
-  const capOnStripeBand = sBandHi > sHi + 0.14 && sBandHi >= 0.52;
+  const capOnStripeBand = sMed < 0.28 && sBandHi > sHi + 0.14 && sBandHi >= 0.52;
   const sCut = capOnStripeBand
     ? Math.max(0.2, Math.max(sHi, sBandHi * 0.94) * 0.72)
     : Math.max(0.2, sHi * 0.62);
@@ -1719,8 +1754,16 @@ function summariseBallColour(
     }
     bodyV.sort((a, b) => a - b);
     const vBody = bodyV[Math.min(bodyV.length - 1, Math.floor(bodyV.length * 0.9))] ?? vHi;
+    // A channel at the sensor's ceiling has lost its true value, which drags the hue (a blown
+    // orange turns yellow, a blown crimson turns pink). Where enough of the body is below the
+    // ceiling, the colour is measured there.
+    const CEILING = 0.985;
+    let unclipped = 0;
+    for (const i of bodyIdx) if (vs[i] >= vBody * 0.45 && vs[i] < CEILING) unclipped++;
+    const skipClipped = unclipped >= Math.max(8, bodyIdx.length * 0.2);
     for (const i of bodyIdx) {
       if (vs[i] < vBody * 0.45) continue;
+      if (skipClipped && vs[i] >= CEILING) continue;
       const rad = (hs[i] * Math.PI) / 180;
       cs += Math.cos(rad) * ss[i] * vs[i];
       sn += Math.sin(rad) * ss[i] * vs[i];
@@ -1759,7 +1802,7 @@ function summariseBallColour(
   }
   const rimColourFrac = rLit >= 6 ? rCnt / rLit : 0;
   // A ball that is white all through the middle takes its colour from the rim
-  if (cnt < n * 0.1 && rCnt >= 4 && rimColourFrac >= 0.15) {
+  if (sMed < 0.28 && cnt < n * 0.1 && rCnt >= 4 && rimColourFrac >= 0.15) {
     cs = rcs;
     sn = rsn;
     sumS = rSumS;
@@ -1863,6 +1906,10 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
   let colourCount = 0;
   let rimWhiteCount = 0;
   let rimTotalCount = 0;
+  let litInterior = 0;
+  let unexplained = 0;
+  let glareWhite = 0;
+  let topWhite = 0;
   for (let i = 0; i < s.length; i++) {
     let isWhite = v[i] >= 0.6 && s[i] <= neutralS;
     // Scene-matched warm/cool white (including warm ivory stripe caps on pastel pink 12 whose
@@ -1897,10 +1944,20 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
     // Ball colour: saturated and the ball's own hue, however dark. Anything else (cloth at the
     // very edge, washed-out blends, white in shade) says nothing either way.
     const isColour = !isWhite && s[i] > colourMin && hueDiff(h[i], tone.hue) <= 40;
+    if (rad[i] < 0.82 && v[i] > 0.58) {
+      litInterior++;
+      if (!isWhite && s[i] > 0.28 && hueDiff(h[i], tone.hue) > 62) unexplained++;
+    }
     if (!isWhite && !isColour) continue;
     if (rad[i] <= 0.9) {
-      if (isWhite) whiteCount++;
-      else colourCount++;
+      if (isWhite) {
+        whiteCount++;
+        if (rawV >= 0.985) glareWhite++;
+        // Sectors run clockwise from the right, so the second half of them is the upper half
+        if (sector[i] >= STRIPE_SECTORS / 2) topWhite++;
+      } else {
+        colourCount++;
+      }
     }
     if (rad[i] >= 0.6) {
       rimTotalCount++;
@@ -1960,40 +2017,96 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
   // Substantial white around the outer rim itself (classic stripe caps seen from overhead)
   const byRim = Math.max(0, Math.min(0.85, (rimWhiteFrac - 0.24) / 0.18));
 
-  return Math.max(byCaps, byArea, byOneCap, byRim);
+  // A number disc blurred into a lamp reflection can leave a little ivory around much
+  // of the rim. A stripe has stretches of actual ivory, with very little paint mixed in.
+  const coverage = secAll.map((n, k) => n >= 2 ? secWhite[k] / n : 0);
+  const clearCap = coverage.some((fraction, k) =>
+    fraction >= 0.8 && Math.max(
+      coverage[(k + 1) % STRIPE_SECTORS],
+      coverage[(k + STRIPE_SECTORS - 1) % STRIPE_SECTORS]
+    ) >= 0.54
+  );
+  const score = Math.max(byCaps, byArea, byOneCap, byRim);
+  const supported = clearCap || byCaps > 0 || whiteFrac > 0.52 ? score : Math.min(0.4, score);
+  // Under a lamp the camera overexposes, every ball wears a blown-out patch on top, and on a
+  // solid it runs into the number circle. When the white a ball shows sits on top, along less
+  // than a third of the rim, and a good part of it is such a patch, it could be a cap or the
+  // lamp: the test leans to solid and leaves the ball to be checked. (Blown-out share of that
+  // white in real photos: 0.37 to 0.86 on solids under glare, down to 0.35 once the picture is
+  // soft, and 0.31 to 0.45 on a real cap under the same lamp, so the share cannot settle it.)
+  // A ball that is more than half white is a stripe whatever the lamp does.
+  const glarePatch =
+    byCaps === 0 &&
+    whiteCount >= 6 &&
+    longest <= 5 &&
+    whiteFrac <= 0.52 &&
+    glareWhite >= whiteCount * 0.25 &&
+    topWhite >= whiteCount * 0.8;
+  const judged = glarePatch ? Math.min(0.4, supported) : supported;
+  // A second, unrelated hue across the lit disc can be a reflection or occlusion.
+  // Missing white caps in that part of the image provide weak evidence for a solid.
+  return unexplained > litInterior * 0.12 && whiteFrac >= 0.12 ? Math.max(0.42, judged) : judged;
 }
 
 /** Colours each numbered pool ball can be. Sets differ: TV sets use a magenta-pink 4/12 and a tan 7/15. */
 const POOL_TONE_PROTOS: ReadonlyArray<{
   solid: BallType;
   stripe: BallType;
-  looks: ReadonlyArray<{ h: number; s: number; v: number }>;
+  /**
+   * `set` limits a look to one ball set, `band` to the stripe (true) or the solid (false), and
+   * `vWeight` says how much its brightness counts. The TV-set looks are what a phone measures
+   * off real Aramith TV balls once the cue ball has been balanced to white (in sRGB, as a browser
+   * hands the camera over: the phone's own photos are Display P3 and read a fifth paler until
+   * converted). A band reads ten degrees or so off the solid of the same paint, towards ivory,
+   * because its edges blend with the white beside it.
+   */
+  looks: ReadonlyArray<{
+    h: number;
+    s: number;
+    v: number;
+    set?: 'standard' | 'tv';
+    band?: boolean;
+    vWeight?: number;
+  }>;
 }> = [
-  { solid: '1', stripe: '9', looks: [{ h: 48, s: 0.86, v: 1.02 }] },
+  {
+    solid: '1',
+    stripe: '9',
+    looks: [
+      { h: 48, s: 0.86, v: 1.02 },
+      { h: 40, s: 0.8, v: 1.02, set: 'standard' },
+      { h: 52, s: 0.97, v: 1, set: 'tv', band: false },
+      { h: 43, s: 0.88, v: 1, set: 'tv', band: true },
+    ],
+  },
   { solid: '2', stripe: '10', looks: [{ h: 220, s: 0.85, v: 0.65 }] },
   {
     solid: '3',
     stripe: '11',
     looks: [
-      { h: 358, s: 0.88, v: 0.86 },
-      { h: 348, s: 0.86, v: 0.86 },
+      { h: 358, s: 0.88, v: 0.86, set: 'standard' },
+      { h: 348, s: 0.86, v: 0.86, set: 'standard' },
+      { h: 324, s: 0.95, v: 0.92, set: 'tv' }, // TV crimson: a pink-leaning red
+      { h: 334, s: 0.85, v: 0.96, set: 'tv', band: true },
     ],
   },
   {
     solid: '4',
     stripe: '12',
     looks: [
-      { h: 276, s: 0.72, v: 0.55 },
-      { h: 342, s: 0.48, v: 0.96 }, // TV magenta-pink (distinct from saturated red h≈358!)
-      { h: 349, s: 0.46, v: 0.96 }, // Warm-lit TV rose pink (pastel s≈0.46 vs red s≈0.88)
+      { h: 276, s: 0.72, v: 0.55, set: 'standard' },
+      { h: 328, s: 0.62, v: 0.97, set: 'tv' }, // TV pink: the crimson 3's hue at two thirds its strength
+      { h: 343, s: 0.5, v: 1.06, set: 'tv', band: true },
     ],
   },
   {
     solid: '5',
     stripe: '13',
     looks: [
-      { h: 14, s: 0.84, v: 0.9 }, // Aramith burnt / tangerine orange
-      { h: 20, s: 0.88, v: 0.98 },
+      { h: 14, s: 0.84, v: 0.9, set: 'standard' }, // Aramith burnt / tangerine orange
+      { h: 20, s: 0.88, v: 0.98, set: 'standard' },
+      { h: 11, s: 0.77, v: 0.94, set: 'tv' },
+      { h: 23, s: 0.78, v: 1.05, set: 'tv', band: true },
     ],
   },
   {
@@ -2008,65 +2121,118 @@ const POOL_TONE_PROTOS: ReadonlyArray<{
     solid: '7',
     stripe: '15',
     looks: [
-      { h: 356, s: 0.8, v: 0.47 }, // dark maroon / burgundy
-      { h: 30, s: 0.68, v: 0.72 }, // TV tan / brown
+      // Burgundy differs from the red 3 only in being dark, so its brightness counts for more
+      { h: 356, s: 0.8, v: 0.47, set: 'standard', vWeight: 58 },
+      // TV tan: told from the orange 5 by hue. In a bright picture it is as light as any ball
+      { h: 28, s: 0.74, v: 0.86, set: 'tv' },
     ],
   },
 ];
 
+/** A pixel's red, green and blue as fractions of its largest channel, from its hue and saturation. */
+function chromaFromHueSat(h: number, s: number): [number, number, number] {
+  const k = ((h % 360) + 360) % 360 / 60;
+  const mid = 1 - s * Math.abs((k % 2) - 1);
+  const low = 1 - s;
+  switch (Math.floor(k)) {
+    case 0: return [1, mid, low];
+    case 1: return [mid, 1, low];
+    case 2: return [low, 1, mid];
+    case 3: return [low, mid, 1];
+    case 4: return [mid, low, 1];
+    default: return [1, low, mid];
+  }
+}
+
 /**
- * Estimate Von Kries white-balance gains [gR, gG, gB] to cancel warm tungsten/LED (2700-3500K)
- * OR cool fluorescent (5500-7500K) pool-hall lighting casts.
- * 1. First looks for a bright uniform near-white cue ball (warm cream or cool pale blue-white).
- * 2. If no cue ball is present (e.g. only object balls on the table), checks whether >= 3 balls
- *    share bright warm-cream white spots (number circles / stripe caps) in the raw image.
- * Returns null if the scene is already neutrally balanced.
+ * White-balance gains [gR, gG, gB] that turn this room's "white" neutral, or null when the picture
+ * is already balanced.
+ *
+ * The cue ball is the reference: the palest bright ball on the table, whatever its tint. It is
+ * cream under lamp light, bluish under daylight tubes, and close to neutral (even faintly green
+ * from the cloth) once the camera has blown its lit side out. Its tint is read from the part that
+ * is lit but not clipped. With no cue ball on the table, three or more balls sharing cream caps do
+ * the same job.
  */
 export function estimateWarmWhiteBalance(
   cands: readonly RawCandidate[]
 ): [number, number, number] | null {
-  let bestWarm: RawCandidate | null = null;
-  let bestWarmScore = Infinity;
-  let bestCool: RawCandidate | null = null;
-  let bestCoolScore = Infinity;
-
+  let cue: RawCandidate | null = null;
+  let cueScore = Infinity;
   for (const c of cands) {
     const t = c.tone;
     if (!t) continue;
     const [r, g, b] = c.meanRgb;
-    if (t.vMed < 0.62 || t.sMed > 0.52 || t.sHi > 0.6 || t.darkTopFrac >= 0.08) continue;
-
-    // Warm tungsten/LED cast on cue ball (B/R >= 0.46 separates warm ivory from yellow 1/9!)
-    if (r >= 120 && b >= 58 && b / r >= 0.46 && r > b * 1.14 && t.hue >= 20 && t.hue <= 68) {
-      const score = t.sHi + t.sMed - 0.3 * t.vMed;
-      if (score < bestWarmScore) {
-        bestWarmScore = score;
-        bestWarm = c;
-      }
+    // A warm cue can be yellower than nominal ivory, but has little variation in
+    // saturation across its lit surface. A yellow stripe has two distinct populations.
+    const uniformTint = t.toneGap < 0.18 && t.sHi - t.sMed < 0.12 && t.sHi < 0.67;
+    if (t.vMed < 0.48 || t.darkTopFrac >= 0.08) continue;
+    // Far from a single warm lamp the cue ball is as strongly tinted as a pale stripe (0.54 at
+    // its middle, with under half its red left in blue). What still marks it is that it is one
+    // tint all over its lit side: a stripe turned cap-up is white on top and paint below. (Its
+    // middle has to share that tint: a cap burnt out by the camera leaves only the band to
+    // measure, and a band alone is one tint too.)
+    const lit: number[] = [];
+    for (let i = 0; i < t.px.total; i++) {
+      const v = t.px.v[i];
+      if (v >= 0.62 && v * t.vHi <= 0.985) lit.push(t.px.s[i]);
     }
-    // Cool fluorescent/daylight cast on cue ball
-    if (b >= 120 && r >= 65 && r / b >= 0.54 && b > r * 1.14 && g >= r && t.hue >= 185 && t.hue <= 245) {
-      const score = t.sHi + t.sMed - 0.3 * t.vMed;
-      if (score < bestCoolScore) {
-        bestCoolScore = score;
-        bestCool = c;
-      }
+    lit.sort((x, y) => x - y);
+    const evenTint =
+      lit.length >= 8 &&
+      lit[Math.floor(lit.length * 0.9)] - lit[Math.floor(lit.length * 0.1)] <= 0.24 &&
+      t.sMed >= lit[Math.floor(lit.length * 0.1)] - 0.12 &&
+      t.sMed <= 0.6 &&
+      t.sHi <= 0.7;
+    if (!uniformTint && !evenTint && (t.sMed > 0.52 || t.sHi > 0.6)) continue;
+    const top = Math.max(r, g, b);
+    const low = Math.min(r, g, b);
+    // Ivory keeps some blue where yellow paint has next to none
+    if (top < 120 || low < top * (evenTint ? 0.38 : 0.46)) continue;
+    // Ivory leans yellow or blue, never pink or violet. With its red channel clipped, or the
+    // cloth mirrored in it, cream can lean a little to green.
+    const neutral = low >= top * 0.86;
+    const warm = b === low && r >= g * 0.88 && t.hue >= 20 && t.hue <= 95;
+    const cool = r === low && b > r * 1.14 && g >= r && t.hue >= 185 && t.hue <= 245;
+    if (!neutral && !warm && !cool) continue;
+    const score = t.sHi + t.sMed - 0.3 * t.vMed;
+    if (score < cueScore) {
+      cueScore = score;
+      cue = c;
     }
   }
 
-  if (bestWarm) {
-    const [r, g, b] = bestWarm.meanRgb;
-    // Gentle Von Kries balance: neutralizes warm cream cue & stripe caps without over-boosting
-    // cloth-reflected blue on burnt-orange 5/13 balls (which would shift orange into red!)
-    const gG = Math.max(0.95, Math.min(1.2, r / Math.max(1, g)));
-    const gB = Math.max(1.0, Math.min(1.4, (r / Math.max(1, b)) * 0.94));
-    if (gB > 1.06 || gG > 1.05) return [1, gG, gB];
-  }
-  if (bestCool) {
-    const [r, g, b] = bestCool.meanRgb;
-    const gR = Math.max(1.0, Math.min(1.42, b / Math.max(1, r)));
-    const gG = Math.max(0.95, Math.min(1.22, b / Math.max(1, g)));
-    if (gR > 1.06 || gG > 1.05) return [gR, gG, 1];
+  if (cue) {
+    // Meter lit ivory away from clipped highlights and the underside reflecting the cloth.
+    // Channel ratios survive shading. The median also ignores the Pro-Cup's red dots.
+    const t = cue.tone!;
+    const reds: number[] = [];
+    const greens: number[] = [];
+    const blues: number[] = [];
+    for (let i = 0; i < t.px.total; i++) {
+      const v = t.px.v[i];
+      if (v < 0.62 || v * t.vHi > 0.985) continue;
+      const px = chromaFromHueSat(t.px.h[i], t.px.s[i]);
+      reds.push(px[0]);
+      greens.push(px[1]);
+      blues.push(px[2]);
+    }
+    const measured = reds.length >= Math.max(8, t.px.total * 0.12);
+    const top = Math.max(...cue.meanRgb);
+    const r = measured ? median(reds) : cue.meanRgb[0] / top;
+    const g = measured ? median(greens) : cue.meanRgb[1] / top;
+    const b = measured ? median(blues) : cue.meanRgb[2] / top;
+    if (b <= r && b <= g) {
+      const gG = Math.max(0.95, Math.min(1.35, (0.98 * r) / g));
+      const gB = Math.max(1, Math.min(2.15, (0.94 * r) / b));
+      return gB > 1.06 || gG > 1.05 ? [1, gG, gB] : null;
+    }
+    if (r <= g && r <= b) {
+      const gR = Math.max(1.0, Math.min(1.42, b / r));
+      const gG = Math.max(0.95, Math.min(1.22, b / g));
+      return gR > 1.06 || gG > 1.05 ? [gR, gG, 1] : null;
+    }
+    return null;
   }
 
   // Fallback when no cue ball is on the table: check if multiple coloured balls show warm-tinted
@@ -2102,6 +2268,20 @@ export function estimateWarmWhiteBalance(
   }
 
   return null;
+}
+
+/**
+ * A ball that shows none of the lamp's warmth has little of it to correct: a black or green ball
+ * mostly mirrors the cloth, and a white one burnt out by the camera has lost its cast. What
+ * counts is blue against red. (Cream with its red channel clipped reads green-yellow, and still
+ * needs balancing.)
+ */
+export function ballWhiteBalance(
+  candidate: RawCandidate, gains: readonly [number, number, number]
+): readonly [number, number, number] | undefined {
+  const [r, , b] = candidate.meanRgb;
+  if (gains[2] > 1 && b >= r * 0.84) return undefined;
+  return gains;
 }
 
 /** Minimum-cost one-to-one assignment (rows <= cols). Returns the column chosen for each row. */
@@ -2169,6 +2349,8 @@ function namePoolBallsByTone(
   types: Array<BallType | null>;
   conf: number[];
   typeCosts: Array<Partial<Record<BallType, number>>>;
+  alternatives: BallType[][];
+  poolSet: 'standard' | 'tv';
   stripe: number[];
 } | null {
   if (cands.some((c) => !c.tone)) return null;
@@ -2181,14 +2363,18 @@ function namePoolBallsByTone(
   // saturated dark green 6 / blue 2 / purple 4 when the 8-ball's white number circle faces the camera)
   let eight = -1;
   let eightScore = Infinity;
+  let eightRunnerUp = Infinity;
   for (let i = 0; i < n; i++) {
     const t = tones[i];
     const dark = clothV !== undefined ? t.vMed < clothV * 0.45 && t.vMed < 0.42 : t.vMed < 0.2;
-    if (!dark) continue;
+    if (!dark || (t.sMed > 0.42 && t.colourFrac > 0.45)) continue;
     const score = t.vMed + t.colourFrac * 0.18 + Math.max(0, t.sMed - 0.35) * 0.15;
     if (eight < 0 || score < eightScore) {
+      eightRunnerUp = eightScore;
       eight = i;
       eightScore = score;
+    } else if (score < eightRunnerUp) {
+      eightRunnerUp = score;
     }
   }
   // Or a ball that is colourless wherever it is lit yet mostly not white, and dark there: an
@@ -2196,8 +2382,10 @@ function namePoolBallsByTone(
   // brightness into grey while its body remains dark and achromatic (colourFrac < 0.12).
   const darkLimit = clothV !== undefined ? Math.min(clothV * 0.45, 0.42) : 0.2;
   const achromaticDarkLimit = clothV !== undefined ? Math.min(clothV * 0.62, 0.46) : 0.36;
+  // (the cream of its number circle under a warm lamp reaches a saturation of 0.38; the palest
+  // dark-coloured ball measured, a green 6 in a dim room, starts at 0.49)
   const blackBodied = (t: BallTone) =>
-    t.sHi < 0.34 &&
+    t.sHi < 0.44 &&
     t.bodyFrac >= 0.4 &&
     t.bodyTopFrac >= 0.25 &&
     (t.vBody < darkLimit ||
@@ -2225,6 +2413,7 @@ function namePoolBallsByTone(
     t.colourFrac < 0.22 &&
     t.darkTopFrac < 0.08;
   const cueExcluded = (c: RawCandidate, t: BallTone) =>
+    !(t.sHi < 0.2 && t.sMed < 0.13 && t.vMed > 0.45 && t.darkTopFrac < 0.05 && t.rimColourFrac < 0.12) &&
     !isProCupCue(c, t) &&
     (t.sHi >= 0.64 ||
       t.sMed >= 0.55 ||
@@ -2245,6 +2434,25 @@ function namePoolBallsByTone(
     if (cue < 0 || score < cueScore) {
       cue = i;
       cueScore = score;
+    }
+  }
+  // A table being mapped for a shot has a cue ball on it. When none passes outright (cloth
+  // bleeding into the rim of a small, far ball is enough to fail it), the palest bright ball
+  // stands in, provided it is white through and through: mostly white, with barely a tint at its
+  // middle and no more than a trace of colour round its rim. A stripe seen cap-on has a white
+  // middle too, but its band runs most of the way round; and with other balls on the table to
+  // compare (a lone ball is never guessed at).
+  if (cue < 0 && n >= 3) {
+    for (let i = 0; i < n; i++) {
+      if (i === eight) continue;
+      const t = tones[i];
+      if (t.vMed < 0.45 || t.sMed >= 0.15 || t.darkTopFrac >= 0.08) continue;
+      if (cands[i].whiteRatio < 0.4 || t.rimColourFrac >= 0.3 || t.colourFrac >= 0.2) continue;
+      const score = t.sMed * 0.7 + t.sHi * 0.5 - 0.25 * t.vMed + t.rimColourFrac + 1.5 * t.darkTopFrac;
+      if (cue < 0 || score < cueScore) {
+        cue = i;
+        cueScore = score;
+      }
     }
   }
   if (cue >= 0) {
@@ -2279,7 +2487,7 @@ function namePoolBallsByTone(
   const sGain = rest.length >= 3 && sMax < 0.8 ? Math.min(1.3, 0.86 / Math.max(0.5, sMax)) : 1;
 
   const stripe = tones.map((t) => stripeScore(t, white));
-  const numberedCosts = (i: number): number[] => {
+  const numberedCosts = (i: number, set: 'tv' | 'standard', tint: number): number[] => {
     const t = tones[i];
     const stripey = stripe[i];
     const vRel = t.vTop / vRef;
@@ -2287,37 +2495,46 @@ function namePoolBallsByTone(
     return labels.map((lab) => {
       let best = Infinity;
       for (const look of POOL_TONE_PROTOS[lab.proto].looks) {
+        if (look.set && look.set !== set) continue;
+        if (look.band !== undefined && look.band !== lab.stripe) continue;
+        const valueWeight = rest.length >= 3 ? (look.vWeight ?? 22) : 22;
         const d =
-          hueDiff(t.hue, look.h) * 1.3 + Math.abs(sRel - look.s) * 32 + Math.abs(vRel - look.v) * 22;
+          hueDiff(t.hue, look.h + tint) * 1.3 + Math.abs(sRel - look.s) * 32 + Math.abs(vRel - look.v) * valueWeight;
         if (d < best) best = d;
       }
       // Soft, so two balls of one colour sort themselves: the whiter one takes the stripe
       return best + 34 * (lab.stripe ? 1 - stripey : stripey);
     });
   };
-  const allCosts = tones.map((_, i) => numberedCosts(i));
-
-  if (rest.length > 0) {
-    const cost = rest.map((i) => allCosts[i]);
-    if (rest.length <= labels.length) {
-      const picked = assignMinCost(cost);
-      rest.forEach((i, row) => {
-        types[i] = labels[picked[row]].type;
-        conf[i] = Math.max(0.5, Math.min(0.95, 1 - cost[row][picked[row]] / 150));
-      });
-    } else {
-      // More "balls" than a set holds, so some are not balls. Each number picks the detection
-      // that suits it best; whatever nobody picks is left unnamed and dropped by the caller.
-      const byLabel = labels.map((_, col) => rest.map((_r, row) => cost[row][col]));
-      const picked = assignMinCost(byLabel);
-      labels.forEach((lab, col) => {
-        const row = picked[col];
-        if (row < 0) return;
-        types[rest[row]] = lab.type;
-        conf[rest[row]] = Math.max(0.5, Math.min(0.95, 1 - cost[row][col] / 150));
-      });
+  // Each table uses one set and one camera. Allow a small shared residual hue shift
+  // when several pigments support it. A sparse table uses the nominal colours.
+  let bestTotal = Infinity;
+  let poolSet: 'standard' | 'tv' = 'standard';
+  let allCosts: number[][] = [];
+  let assignment: number[] = [];
+  const overfull = rest.length > labels.length;
+  for (const set of ['standard', 'tv'] as const) {
+    for (const tint of rest.length >= 3 ? [0, -7, 7] : [0]) {
+      const costs = tones.map((_, i) => numberedCosts(i, set, tint));
+      const rows = overfull
+        ? labels.map((_, k) => rest.map((i) => costs[i][k]))
+        : rest.map((i) => costs[i]);
+      const picked = assignMinCost(rows);
+      const total = picked.reduce((sum, col, row) => sum + rows[row][col], Math.abs(tint));
+      if (total < bestTotal) {
+        bestTotal = total;
+        poolSet = set;
+        allCosts = costs;
+        assignment = picked;
+      }
     }
   }
+  assignment.forEach((pick, row) => {
+    const i = rest[overfull ? pick : row];
+    const col = overfull ? row : pick;
+    types[i] = labels[col].type;
+    conf[i] = Math.max(0.5, Math.min(0.95, 1 - allCosts[i][col] / 150));
+  });
 
   // No set has two bodies of one colour except a solid and its stripe. Two balls that measure the
   // same colour are that pair, even when the picture is too small to show the stripe's caps;
@@ -2395,8 +2612,8 @@ function namePoolBallsByTone(
     }
   }
 
-  // Full identity costs for every detection (relative: the best-fitting identity scores 0)
-  const typeCosts = tones.map((t, i) => {
+  const alternatives: BallType[][] = tones.map(() => []);
+  const raws = tones.map((t, i) => {
     const raw: Partial<Record<BallType, number>> = {};
     labels.forEach((lab, col) => {
       raw[lab.type] = allCosts[i][col];
@@ -2413,7 +2630,45 @@ function namePoolBallsByTone(
     const darkness = clothV !== undefined ? vDark / Math.max(0.08, clothV) : vDark / 0.45;
     raw['8'] =
       Math.max(0, darkness - 0.4) * 95 + Math.max(0, t.colourFrac - 0.2) * 60 + stripe[i] * 20;
-    // The identity actually given gets the benefit of the doubt
+    return raw;
+  });
+  // Which balls need a second look, and what else each could be. A number another ball holds is
+  // only on offer at the price of the swap: what that ball loses by taking this one's name.
+  tones.forEach((t, i) => {
+    const given = types[i];
+    if (!given) return;
+    const raw = raws[i];
+    const cost = raw[given]!;
+    const rivals = (Object.entries(raw) as [BallType, number][])
+      .filter(([type]) => type !== given)
+      .map(([type, c]): [BallType, number] => {
+        const holder = types.indexOf(type);
+        if (holder < 0) return [type, c];
+        const swap = (raws[holder][given] ?? Infinity) - (raws[holder][type] ?? 0);
+        return [type, c + Math.max(0, swap)];
+      })
+      .sort((x, y) => x[1] - y[1]);
+    const gap = rivals[0][1] - cost;
+    // The cue and the 8 are picked out by what they are, not by the nearest colour
+    const cleanCue =
+      given === 'cue' && t.darkTopFrac < 0.05 && (t.sHi < 0.2 || (t.sMed < 0.14 && t.rimColourFrac < 0.1));
+    const clearEight = i === eight && !eightByBody && eightRunnerUp - eightScore > 0.08;
+    // How close a call has to be to ask: every wrong name in the real photos won by under 2,
+    // every right one by 4.5 or more. Sooner when the stripe test itself could not tell (a
+    // blown-out patch that is a cap or the lamp), and solid against stripe rests on colour alone.
+    const stripeUndecided = given !== 'cue' && given !== '8' && stripe[i] > 0.3 && stripe[i] < 0.7;
+    const uncertain =
+      !cleanCue && !clearEight && (gap < (stripeUndecided ? 8 : 5) || cost > 44 || t.px.total < 32);
+    if (uncertain) {
+      alternatives[i] = rivals
+        .filter(([, c]) => c <= Math.max(cost, rivals[0][1]) + 13)
+        .slice(0, 2)
+        .map(([type]) => type);
+      conf[i] = Math.min(conf[i], 0.7);
+    }
+  });
+  // The identity actually given gets the benefit of the doubt
+  const typeCosts = raws.map((raw, i) => {
     const given = types[i];
     if (given) raw[given] = Math.min(raw[given] ?? Infinity, Math.min(...Object.values(raw)));
     const min = Math.min(...Object.values(raw));
@@ -2422,7 +2677,7 @@ function namePoolBallsByTone(
     return out;
   });
 
-  return { types, conf, typeCosts, stripe };
+  return { types, conf, typeCosts, alternatives, stripe, poolSet };
 }
 
 /**
@@ -2463,6 +2718,9 @@ export function classifyBallCandidates(
           confidence: Number(named.conf[i].toFixed(2)),
           meanRgb: c.meanRgb,
           typeCosts: named.typeCosts[i],
+          alternatives: named.alternatives[i],
+          needsReview: named.alternatives[i].length > 0,
+          poolSet: named.poolSet,
           isStripeLikelihood: Number(named.stripe[i].toFixed(2)),
         };
       });
@@ -2850,13 +3108,13 @@ export function detectBallsFromWarpedPixels(
   const wbGains = estimateWarmWhiteBalance(kept);
   const finalKept = wbGains
     ? kept.map((c) => {
-        const [mr, mg, mb] = c.meanRgb;
-        if (mr < mg * 0.72 && mr < mb * 0.72) return c;
+        const gains = ballWhiteBalance(c, wbGains);
+        if (!gains) return c;
         const tx = Math.min(tilesX - 1, Math.max(0, Math.floor((c.cx / w) * tilesX)));
         const ty = Math.min(tilesY - 1, Math.max(0, Math.floor((c.cy / h) * tilesY)));
         const clothHere = tileCloth[ty * tilesX + tx];
         const estR = Math.max(minR, Math.min(maxR, Math.sqrt(c.area / Math.PI)));
-        return inspectBallDisc(pixels, w, h, c.cx, c.cy, estR, c.area, expectedArea, clothHere?.h, clothHere?.v, wbGains) ?? c;
+        return inspectBallDisc(pixels, w, h, c.cx, c.cy, estR, c.area, expectedArea, clothHere?.h, clothHere?.v, gains) ?? c;
       })
     : kept;
   const clothVs = tileCloth.map((t) => t.v).sort((x, y) => x - y);

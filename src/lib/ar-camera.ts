@@ -106,6 +106,35 @@ export async function applyCameraSetting(
 }
 
 /**
+ * Ask a camera that is already running for a different picture size, on the lens it is using.
+ * (Asking for 4K when the stream is opened can make the browser pick another lens that happens
+ * to offer it.) The camera settles on the nearest size it has. Resolves false if it refuses.
+ */
+export async function requestCameraResolution(
+  track: MediaStreamTrack | null | undefined,
+  width: number,
+  height: number
+): Promise<boolean> {
+  if (!track || typeof track.applyConstraints !== 'function') return false;
+  try {
+    const caps = (track.getCapabilities?.() ?? {}) as { width?: { max?: number } };
+    const current = track.getSettings?.() ?? {};
+    const landscape = (current.width ?? width) >= (current.height ?? height);
+    // Nothing sharper to be had than what is already streaming
+    if (width > (current.width ?? 0) && typeof caps.width?.max === 'number') {
+      if (caps.width.max <= Math.max(current.width ?? 0, current.height ?? 0)) return false;
+    }
+    await track.applyConstraints({
+      width: { ideal: landscape ? width : height },
+      height: { ideal: landscape ? height : width },
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Source rectangle of the video that fills a W x H view ("cover" fit), optionally cropped in
  * further by a digital zoom factor. Use as drawImage(video, sx, sy, sw, sh, 0, 0, W, H).
  */

@@ -15,12 +15,14 @@ import {
 import {
   detectBallsInCameraFrame,
   layoutFitsBetterHalfTurned,
+  measureBallHighlights,
   measureClothExposure,
   squareUpWarpedPhoto,
   verifyTargetsByDetection,
   type BallSpotTrackMemory,
 } from './ar-spotter';
 import {
+  balancePixel,
   detectTableCornersAuto,
   warpPixelsPerspective,
   type ImagePoint,
@@ -785,6 +787,24 @@ describe('AR: squared-up photo and exposure', () => {
     expect(blown.median).toBeGreaterThan(0.95);
     expect(blown.clipped).toBeGreaterThan(0.9);
   });
+
+  it('measures how much of the balls is blown out, whatever the cloth is doing', () => {
+    const balls: SceneBall[] = [
+      { u: 0.3, v: 0.4, rgb: [244, 242, 236] },
+      { u: 0.62, v: 0.55, rgb: [240, 200, 30] },
+      red,
+    ];
+    expect(measureBallHighlights(renderTableScene(pose, W, H, balls), W, H, pose, [])).toBeNull();
+
+    // A good exposure: only the lamp's glint on each ball touches the ceiling
+    const fine = measureBallHighlights(renderTableScene(pose, W, H, balls), W, H, pose, balls)!;
+    expect(fine).toBeLessThan(0.2);
+
+    // A lamp over a table in a dark room: the cloth is still in range while the balls burn out
+    const pixels = renderTableScene(pose, W, H, balls, { gain: 1.45 });
+    expect(measureClothExposure(pixels, W, H, pose)!.clipped).toBeLessThan(0.06);
+    expect(measureBallHighlights(pixels, W, H, pose, balls)!).toBeGreaterThan(0.3);
+  });
 });
 
 describe('AR camera helpers', () => {
@@ -1215,7 +1235,7 @@ describe('AR vision: pictures whose balls are not regulation size', () => {
       { u: 0.44, v: 0.36, rgb: warmLight([236, 116, 26]), capRgb: warmWhite }, // 13 orange stripe
       { u: 0.53, v: 0.4, rgb: [20, 22, 22], numberDir: [0, 0, 1] }, // 8-ball
       { u: 0.74, v: 0.5, rgb: warmLight([176, 128, 72]) }, // 7 TV tan
-      { u: 0.38, v: 0.76, rgb: warmLight([204, 42, 46]) }, // 3 red solid
+      { u: 0.38, v: 0.76, rgb: warmLight([232, 22, 142]) }, // 3 TV crimson solid (as real TV-set photos measure it, in sRGB)
       { u: 0.26, v: 0.76, rgb: warmLight([240, 200, 32]), capRgb: warmWhite }, // 9 yellow stripe
       { u: 0.72, v: 0.68, rgb: [14, 58, 54], numberDir: [0, 0, 1] }, // 6 dark green on teal cloth
     ];
@@ -1302,5 +1322,31 @@ describe('AR vision: pictures whose balls are not regulation size', () => {
         ).toBe(b.expected);
       }
     }
+  });
+});
+
+describe('AR vision: white balance takes out the lamp, and only the lamp', () => {
+  // A lamp under which white keeps 60% of its red in blue
+  const gains: [number, number, number] = [1, 1.08, 0.94 / 0.6];
+
+  it('turns lamp-lit white neutral', () => {
+    const [r, g, b] = balancePixel(230, 208, 138, gains);
+    expect(r).toBe(230);
+    expect(b / r).toBeGreaterThan(0.92);
+    expect(g / r).toBeGreaterThan(0.92);
+  });
+
+  it('leaves alone what the cloth lights: the underside of a white ball, a black ball', () => {
+    // With the whole correction these turn blue: a cue ball named the 10, an 8-ball named the 2
+    expect(balancePixel(96, 150, 142, gains)).toEqual([96, 150, 142]);
+    expect(balancePixel(28, 40, 36, gains)).toEqual([28, 40, 36]);
+  });
+
+  it('corrects in proportion to the warmth a pixel shows', () => {
+    // Half as warm as the lamp-lit white (blue at 80% of red): half the correction
+    const [, , b] = balancePixel(200, 180, 160, gains);
+    expect(b).toBeCloseTo(160 * (1 + (gains[2] - 1) / 2), 3);
+    // Paint warmer than the white itself (a yellow 1) gets all of it and no more
+    expect(balancePixel(240, 190, 20, gains)[2]).toBeCloseTo(20 * gains[2], 3);
   });
 });
