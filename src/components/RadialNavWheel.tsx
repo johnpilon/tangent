@@ -178,24 +178,37 @@ export default function RadialNavWheel({
     },
   ];
 
-  // Clean 5-item quarter-fan coordinates clearing the bottom dock & viewport edges
-  const itemOffsets: Array<{ x: number; y: number }> = compact
-    ? [
-        { x: -10, y: -134 },  // AR
-        { x: -74, y: -122 },  // Photo
-        { x: -128, y: -82 },  // Drills
-        { x: -76, y: -56 },   // Table
-        { x: -8, y: -74 },    // Save
-      ]
-    : [
-        { x: -10, y: -162 },  // AR
-        { x: -80, y: -142 },  // Photo
-        { x: -138, y: -92 },  // Drills
-        { x: -80, y: -66 },   // Table
-        { x: -8, y: -88 },    // Save
-      ];
+  // True circular crescent arc centered on the bottom-right hub orb:
+  // all 5 circular satellites share one exact radius and uniform angular spacing,
+  // clearing both the right bezel (85° max) and the bottom dock (19° min).
+  const arcRadius = compact ? 176 : 212;
+  const orbSize = compact ? 46 : 52;
+  const arcCenterOffset = (radius: number, deg: number) => {
+    const rad = (deg * Math.PI) / 180;
+    return {
+      x: -radius * Math.cos(rad),
+      y: -radius * Math.sin(rad),
+    };
+  };
+  const arcOffset = (radius: number, deg: number, size: number) => {
+    const center = arcCenterOffset(radius, deg);
+    const fix = (size - 44) / 2;
+    return {
+      x: Math.round(center.x + fix),
+      y: Math.round(center.y + fix),
+    };
+  };
 
-  // 4 clean AR submenu radial satellites when AR is selected!
+  const itemAngles = compact ? [86, 69, 52, 35, 18] : [85, 68.5, 52, 35.5, 19];
+  const itemCenterOffsets = itemAngles.map((deg) => arcCenterOffset(arcRadius, deg));
+  const itemOffsets: Array<{ x: number; y: number }> = itemAngles.map((deg) =>
+    arcOffset(arcRadius, deg, orbSize)
+  );
+
+  // 4 clean AR submenu circular satellites along the exact same crescent arc
+  const arOrbSize = compact ? 54 : 62;
+  const arRadius = compact ? 174 : 208;
+  const arAngles = [84, 62, 40, 18] as const;
   const arSubItems: Array<{
     intent: ArEntryIntent;
     label: string;
@@ -208,7 +221,7 @@ export default function RadialNavWheel({
       intent: 'simulate',
       label: 'Map & Shoot',
       icon: ScanLine,
-      offset: compact ? { x: -8, y: -142 } : { x: -9, y: -178 },
+      offset: arcOffset(arRadius, arAngles[0], arOrbSize),
       ringClass: 'border-fuchsia-400/75 text-fuchsia-200',
       iconBg: 'bg-fuchsia-500/25 text-fuchsia-300',
     },
@@ -216,15 +229,15 @@ export default function RadialNavWheel({
       intent: 'spot',
       label: 'Place Balls',
       icon: Crosshair,
-      offset: compact ? { x: -76, y: -128 } : { x: -81, y: -159 },
-      ringClass: 'border-emerald-400/75 text-emerald-200',
-      iconBg: 'bg-emerald-500/25 text-emerald-300',
+      offset: arcOffset(arRadius, arAngles[1], arOrbSize),
+      ringClass: 'border-felt-400/75 text-felt-200',
+      iconBg: 'bg-felt-500/25 text-felt-300',
     },
     {
       intent: 'capture',
       label: 'Capture',
       icon: Camera,
-      offset: compact ? { x: -136, y: -92 } : { x: -138, y: -112 },
+      offset: arcOffset(arRadius, arAngles[2], arOrbSize),
       ringClass: 'border-sky-400/75 text-sky-200',
       iconBg: 'bg-sky-500/25 text-sky-300',
     },
@@ -232,7 +245,7 @@ export default function RadialNavWheel({
       intent: 'drill',
       label: 'AR Drill',
       icon: Target,
-      offset: compact ? { x: -168, y: -38 } : { x: -172, y: -46 },
+      offset: arcOffset(arRadius, arAngles[3], arOrbSize),
       ringClass: 'border-amber-400/75 text-amber-200',
       iconBg: 'bg-amber-500/25 text-amber-300',
     },
@@ -340,9 +353,9 @@ export default function RadialNavWheel({
 
     if (h.flickMode && !arSubmenuOpen) {
       let bestId: RadialWheelAction['id'] | null = null;
-      let bestDist = 54;
+      let bestDist = 52;
       for (let i = 0; i < actions.length; i++) {
-        const off = itemOffsets[i];
+        const off = itemCenterOffsets[i];
         const d = Math.hypot(dx - off.x, dy - off.y);
         if (d < bestDist) {
           bestDist = d;
@@ -439,7 +452,7 @@ export default function RadialNavWheel({
         {open && !arSubmenuOpen && hoveredAction && (
           <div
             className={`absolute right-1 ${
-              compact ? '-top-[192px]' : '-top-[228px]'
+              compact ? '-top-[224px]' : '-top-[266px]'
             } px-3 py-1 rounded-full bg-zinc-900/95 border border-emerald-400/50 text-xs font-bold text-white shadow-2xl whitespace-nowrap pointer-events-none`}
           >
             <span className={hoveredAction.accentText}>{hoveredAction.label}</span>
@@ -451,7 +464,7 @@ export default function RadialNavWheel({
         {open && !arSubmenuOpen && (
           <div
             className={`absolute right-0 ${
-              compact ? '-top-[194px]' : '-top-[230px]'
+              compact ? '-top-[226px]' : '-top-[268px]'
             } max-w-[calc(100vw-20px)] overflow-x-auto no-scrollbar flex items-center gap-1 p-1 rounded-2xl bg-zinc-900/92 border border-white/15 backdrop-blur-xl shadow-2xl`}
             style={{
               opacity: hoveredAction ? 0 : 1,
@@ -529,14 +542,83 @@ export default function RadialNavWheel({
           </div>
         )}
 
+        {/* Sleek Crescent Orbital Track connecting the fanned satellite orbs */}
+        {open && (() => {
+          const r = arSubmenuOpen ? arRadius : arcRadius;
+          const startDeg = arSubmenuOpen ? arAngles[arAngles.length - 1] : itemAngles[itemAngles.length - 1];
+          const endDeg = arSubmenuOpen ? arAngles[0] : itemAngles[0];
+          const svgBox = r + 48;
+          const cx = svgBox - 22;
+          const cy = svgBox - 22;
+          const a0 = (startDeg * Math.PI) / 180;
+          const a1 = (endDeg * Math.PI) / 180;
+          const x0 = cx - r * Math.cos(a0);
+          const y0 = cy - r * Math.sin(a0);
+          const x1 = cx - r * Math.cos(a1);
+          const y1 = cy - r * Math.sin(a1);
+          const bandWidth = arSubmenuOpen ? (compact ? 62 : 70) : compact ? 54 : 60;
+          const rOuter = r + bandWidth / 2;
+          const rInner = r - bandWidth / 2;
+          const ox0 = cx - rOuter * Math.cos(a0);
+          const oy0 = cy - rOuter * Math.sin(a0);
+          const ox1 = cx - rOuter * Math.cos(a1);
+          const oy1 = cy - rOuter * Math.sin(a1);
+          const ix0 = cx - rInner * Math.cos(a0);
+          const iy0 = cy - rInner * Math.sin(a0);
+          const ix1 = cx - rInner * Math.cos(a1);
+          const iy1 = cy - rInner * Math.sin(a1);
+          return (
+            <svg
+              aria-hidden="true"
+              width={svgBox}
+              height={svgBox}
+              viewBox={`0 0 ${svgBox} ${svgBox}`}
+              className="pointer-events-none absolute bottom-0 right-0 overflow-visible"
+            >
+              {/* Soft translucent dark-glass crescent backing band */}
+              <path
+                d={`M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${r} ${r} 0 0 1 ${x1.toFixed(1)} ${y1.toFixed(1)}`}
+                fill="none"
+                stroke="rgba(9, 13, 12, 0.56)"
+                strokeWidth={bandWidth}
+                strokeLinecap="round"
+              />
+              {/* Delicate outer & inner crescent rim highlights */}
+              <path
+                d={`M ${ox0.toFixed(1)} ${oy0.toFixed(1)} A ${rOuter} ${rOuter} 0 0 1 ${ox1.toFixed(1)} ${oy1.toFixed(1)}`}
+                fill="none"
+                stroke="rgba(230, 220, 192, 0.16)"
+                strokeWidth={1}
+                strokeLinecap="round"
+              />
+              <path
+                d={`M ${ix0.toFixed(1)} ${iy0.toFixed(1)} A ${rInner} ${rInner} 0 0 1 ${ix1.toFixed(1)} ${iy1.toFixed(1)}`}
+                fill="none"
+                stroke="rgba(52, 211, 153, 0.18)"
+                strokeWidth={1}
+                strokeLinecap="round"
+              />
+              {/* Fine dotted orbital guide linking the orb centers */}
+              <path
+                d={`M ${x0.toFixed(1)} ${y0.toFixed(1)} A ${r} ${r} 0 0 1 ${x1.toFixed(1)} ${y1.toFixed(1)}`}
+                fill="none"
+                stroke="rgba(230, 220, 192, 0.28)"
+                strokeWidth={1.4}
+                strokeDasharray="3 6"
+                strokeLinecap="round"
+              />
+            </svg>
+          );
+        })()}
+
         {/* AR sub-menu (Map & Shoot · Place Balls · Capture · AR Drill) */}
         {open && arSubmenuOpen && (
           <>
             <button
               type="button"
               onClick={() => setArSubmenuOpen(false)}
-              style={{ transform: compact ? 'translate(-10px, -68px)' : 'translate(-12px, -84px)' }}
-              className="absolute bottom-0 right-0 h-8 px-2.5 rounded-full bg-zinc-900/92 border border-white/15 text-zinc-300 hover:text-white text-[11px] font-semibold flex items-center gap-1 shadow-xl"
+              style={{ transform: compact ? 'translate(-46px, -60px)' : 'translate(-58px, -74px)' }}
+              className="absolute bottom-0 right-0 h-8 px-3 rounded-full bg-zinc-900/92 border border-white/15 text-zinc-200 hover:text-white text-[11px] font-semibold flex items-center gap-1 shadow-xl"
             >
               <ChevronLeft className="w-3.5 h-3.5" />
               <span>Back</span>
@@ -560,13 +642,13 @@ export default function RadialNavWheel({
                     transition: `transform 220ms cubic-bezier(0.22, 1.35, 0.36, 1) ${idx * 30}ms`,
                   }}
                   className={`absolute bottom-0 right-0 ${
-                    compact ? 'w-[60px] h-[60px]' : 'w-[68px] h-[68px]'
-                  } rounded-2xl border bg-zinc-900/95 backdrop-blur-xl shadow-[0_12px_32px_rgba(0,0,0,0.7)] flex flex-col items-center justify-center gap-1 hover:scale-105 active:scale-95 ${item.ringClass}`}
+                    compact ? 'w-[54px] h-[54px]' : 'w-[62px] h-[62px]'
+                  } rounded-full border bg-zinc-900/95 backdrop-blur-xl shadow-[0_12px_32px_rgba(0,0,0,0.7)] flex flex-col items-center justify-center gap-0.5 hover:scale-105 active:scale-95 ${item.ringClass}`}
                 >
-                  <div className={`${compact ? 'w-7 h-7' : 'w-8 h-8'} rounded-xl flex items-center justify-center ${item.iconBg}`}>
-                    <Icon className="w-4 h-4" />
+                  <div className={`${compact ? 'w-6 h-6' : 'w-7 h-7'} rounded-full flex items-center justify-center ${item.iconBg}`}>
+                    <Icon className="w-3.5 h-3.5" />
                   </div>
-                  <span className="text-[9.5px] font-bold text-white leading-none">
+                  <span className="text-[8.5px] font-bold text-white leading-none">
                     {item.label}
                   </span>
                 </button>
@@ -575,7 +657,7 @@ export default function RadialNavWheel({
           </>
         )}
 
-        {/* Main 6 Radial Satellite Action Orbs */}
+        {/* Main 5 Crescent-Arc Circular Satellite Orbs */}
         {!arSubmenuOpen &&
           actions.map((act, idx) => {
             const Icon = act.icon;
@@ -599,15 +681,15 @@ export default function RadialNavWheel({
                   transition: `transform 240ms cubic-bezier(0.22, 1.35, 0.36, 1) ${open ? idx * 24 : 0}ms, opacity 160ms ease ${open ? idx * 18 : 0}ms`,
                 }}
                 className={`absolute bottom-0 right-0 ${
-                  compact ? 'w-[48px] h-[48px]' : 'w-[54px] h-[54px]'
-                } rounded-2xl border backdrop-blur-xl shadow-[0_10px_28px_rgba(0,0,0,0.65)] flex flex-col items-center justify-center gap-0.5 ${
+                  compact ? 'w-[46px] h-[46px]' : 'w-[52px] h-[52px]'
+                } rounded-full border backdrop-blur-xl shadow-[0_10px_28px_rgba(0,0,0,0.65)] flex flex-col items-center justify-center gap-0.5 ${
                   isHovered
                     ? 'bg-zinc-800 border-white ring-2 ring-emerald-400/50'
                     : `bg-zinc-900/92 ${act.accentBorder}`
                 }`}
               >
                 <div
-                  className={`w-6 h-6 rounded-lg flex items-center justify-center ${act.accentBg} ${act.accentText}`}
+                  className={`w-6 h-6 rounded-full flex items-center justify-center ${act.accentBg} ${act.accentText}`}
                 >
                   <Icon className="w-3.5 h-3.5" />
                 </div>
