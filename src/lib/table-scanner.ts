@@ -2489,6 +2489,19 @@ function namePoolBallsByTone(
   const sGain = rest.length >= 3 && sMax < 0.8 ? Math.min(1.3, 0.86 / Math.max(0.5, sMax)) : 1;
 
   const stripe = tones.map((t) => stripeScore(t, white));
+  // With several orange/tan balls, a number patch can look like a third
+  // stripe. The solid still has paint across most of its lit face.
+  const warmStripes = rest.filter(i => stripe[i] >= 0.75 && hueDiff(tones[i].hue, 22) < 18);
+  if (warmStripes.length > 2) {
+    for (const i of warmStripes) {
+      const { h, s, v } = tones[i].px;
+      let paint = 0;
+      for (let k = 0; k < h.length; k++) {
+        if (v[k] > 0.55 && s[k] > 0.35 && hueDiff(h[k], tones[i].hue) < 30) paint++;
+      }
+      if (paint > h.length * 0.6) stripe[i] = 0.45;
+    }
+  }
   const numberedCosts = (i: number, set: 'tv' | 'standard', tint: number): number[] => {
     const t = tones[i];
     const stripey = stripe[i];
@@ -2599,6 +2612,15 @@ function namePoolBallsByTone(
       if (!types[j] || pairSeen.has(j) || protoOf(types[j]) !== pi) continue;
       pairSeen.add(i);
       pairSeen.add(j);
+      // A number patch on a pink 4 often looks whiter than the cap of a 12.
+      // The band blended into ivory is less saturated than the solid body.
+      if (poolSet === 'tv' && POOL_TONE_PROTOS[pi].solid === '4' &&
+          Math.min(stripe[i], stripe[j]) >= 0.75 && Math.abs(tones[i].sTop - tones[j].sTop) > 0.06) {
+        const iStripe = tones[i].sTop < tones[j].sTop;
+        types[i] = iStripe ? '12' : '4';
+        types[j] = iStripe ? '4' : '12';
+        continue;
+      }
       // Only disambiguate when direct stripe-cap evidence didn't strongly separate them
       if (Math.abs(stripe[i] - stripe[j]) >= 0.15) continue;
       const paleness = (idx: number) =>

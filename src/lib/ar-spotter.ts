@@ -37,7 +37,7 @@ import {
   type RawCandidate,
 } from './table-scanner';
 
-export type ArToleranceId = 'league' | 'tight' | 'pro';
+export type ArToleranceId = 'easy' | 'league' | 'tight' | 'pro';
 
 export interface ArTolerancePreset {
   id: ArToleranceId;
@@ -49,6 +49,13 @@ export interface ArTolerancePreset {
 }
 
 export const AR_TOLERANCES: Record<ArToleranceId, ArTolerancePreset> = {
+  easy: {
+    id: 'easy',
+    label: 'Relaxed',
+    shortLabel: '±¾ ball',
+    maxErrorMm: 43,
+    description: 'Allow three quarters of a pool ball for casual setups',
+  },
   league: {
     id: 'league',
     label: 'League (±½ ball)',
@@ -78,6 +85,15 @@ export const AR_TOLERANCES: Record<ArToleranceId, ArTolerancePreset> = {
  * occluded: a hand / cue is covering the spot.
  */
 export type BallSpotStatus = 'missing' | 'close' | 'locked' | 'wrong-ball' | 'occluded';
+
+/** Same distance cues for the camera and world-tracked views. */
+export function spotColor(status: BallSpotStatus, errorMm: number | null, tolerance: ArToleranceId) {
+  if (status === 'locked') return '#44ed9e';
+  if (status === 'wrong-ball') return '#ff5266';
+  if (status !== 'close' || errorMm === null) return '#c0e6ff';
+  const remaining = errorMm - AR_TOLERANCES[tolerance].maxErrorMm;
+  return remaining <= 35 ? '#ffe366' : remaining <= 110 ? '#ff9b46' : '#ff615e';
+}
 
 export interface ClothColorProfile {
   r: number;
@@ -919,7 +935,7 @@ export function verifyWebXrBallsInFrame(
     // Tight ROI around expected 3D sphere center
     const sx = sphereCenter.x;
     const sy = sphereCenter.y;
-    const roiRadius = Math.round(Math.max(20, Math.min(Math.min(w, h) * 0.36, rPx * 2.75)));
+    const roiRadius = Math.round(Math.max(20, Math.min(Math.min(w, h) * 0.4, rPx * 5)));
     const x0 = Math.max(0, Math.floor(sx - roiRadius));
     const y0 = Math.max(0, Math.floor(sy - roiRadius));
     const x1 = Math.min(w - 1, Math.ceil(sx + roiRadius));
@@ -1183,7 +1199,12 @@ export function verifyWebXrBallsInFrame(
     const errorBallWidths = errorMm / 1000 / (frame.ballRadiusM * 2);
 
     const effectiveTol = prevMem.locked ? toleranceMm * 1.22 : toleranceMm;
-    const inRange = errorMm <= effectiveTol;
+    const warning = checkObviousColorMismatch(target.ballType, best.whiteRatio, best.darkRatio, best.satRatio);
+    // Adjacent search areas overlap. Only the nearest spot may claim a physical ball.
+    const nearer = targetBalls.some(other => other.id !== target.id &&
+      Math.hypot((other.u - detectedFelt.u) * frame.bedWidthM,
+        (other.v - detectedFelt.v) * frame.bedHeightM) * 1000 < errorMm);
+    const inRange = !nearer && !warning && errorMm <= effectiveTol;
     const nextInRange = inRange ? prevMem.inRangeFrames + 1 : 0;
     const nowLocked = prevMem.locked ? inRange : nextInRange >= requiredLockFrames;
     const justLocked = nowLocked && !prevMem.locked;
@@ -1201,7 +1222,7 @@ export function verifyWebXrBallsInFrame(
       ballType: target.ballType,
       targetFelt: { u: target.u, v: target.v },
       projection,
-      status: nowLocked ? 'locked' : 'close',
+      status: nowLocked ? 'locked' : nearer ? 'missing' : warning ? 'wrong-ball' : 'close',
       justLocked,
       detectedFelt,
       detectedPx: { x: best.cx, y: best.cy },
@@ -1211,12 +1232,7 @@ export function verifyWebXrBallsInFrame(
       nudgeDxPx,
       nudgeDyPx,
       nudgeText,
-      colorWarning: checkObviousColorMismatch(
-        target.ballType,
-        best.whiteRatio,
-        best.darkRatio,
-        best.satRatio
-      ),
+      colorWarning: warning,
       nextMemory: {
         locked: nowLocked,
         inRangeFrames: nextInRange,
@@ -1834,7 +1850,7 @@ export function detectBallsInCameraFrame(
             const d = Math.hypot(found[j].px - (bestX + bx0 + x0), found[j].py - (bestY + by0 + y0));
             if (d < expR * 1.5) underABall = true;
           }
-          if (!underABall && spannedAxes >= (elongated ? 4 : 2)) {
+          if (!underABall && spannedAxes >= (elongated ? 3 : 2)) {
             // Several windows can be full. The first one clips the upper left of the ball,
             // so centre the colour sample on the local foreground, away from the seam.
             let dxSum = 0, dySum = 0, count = 0;
@@ -1866,7 +1882,7 @@ export function detectBallsInCameraFrame(
         // A far cushion can join a ball into one very long component. Limit the rescue
         // to seams, where a disc must stand out from the thin rail on both sides.
         // The seam's centroid can sit well inside the cushion when several balls touch it.
-        if (edge < R * 3) peel(1, 0.88, Math.min(16, Math.ceil(litCount / expArea)));
+        if (edge < R * 3) peel(1, 0.82, Math.min(16, Math.ceil(litCount / expArea)));
         continue;
       }
 

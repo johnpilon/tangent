@@ -1,5 +1,5 @@
 import type { Annotation, ClothColorId, FeltPoint, PlacedBall, TableSizeId } from '@/types/tangent';
-import { BALL_META, getBallLabel } from './table-spec';
+import { drawSpot } from './ar-target';
 import {
   computeWebXrTableFrameAuto,
   computeWebXrTableFrameFrom4WorldCorners,
@@ -339,16 +339,24 @@ export async function startWebXrArSession(
   if (!gl) {
     throw new Error('WebGL context could not be initialized for WebXR.');
   }
-  if (typeof gl.makeXRCompatible === 'function') {
-    await gl.makeXRCompatible();
-  }
-
+  // Request while the launch tap still carries user activation. The overlay hosts
+  // both the targets and all controls, so fall back to camera if it isn't available.
   const session = await nav.xr.requestSession('immersive-ar', {
-    requiredFeatures: ['hit-test', 'local-floor'],
-    optionalFeatures: ['dom-overlay', 'camera-access'],
+    requiredFeatures: ['hit-test', 'local-floor', 'dom-overlay'],
+    optionalFeatures: ['camera-access'],
     domOverlay: { root: opts.overlayRoot },
   });
 
+  try {
+    await gl.makeXRCompatible?.();
+    return await runSession(session, gl, opts);
+  } catch (error) {
+    await session.end().catch(() => {});
+    throw error;
+  }
+}
+
+async function runSession(session: XrSessionLike, gl: WebGLRenderingContext, opts: WebXrStartOptions): Promise<WebXrSessionHandle> {
   const XRWebGLLayerCtor = (
     window as unknown as { XRWebGLLayer: new (s: unknown, g: unknown) => unknown }
   ).XRWebGLLayer;
@@ -447,6 +455,7 @@ export async function startWebXrArSession(
       if (built) {
         lockFrame(built);
       } else {
+        anchor2 = null;
         phase = 'anchor-2';
         emitState();
       }
@@ -526,7 +535,7 @@ export async function startWebXrArSession(
             camTex,
             view.camera.width,
             view.camera.height,
-            400
+            640
           );
           if (read) {
             if (!hasCameraAccess) {
@@ -540,7 +549,7 @@ export async function startWebXrArSession(
             // 2a. Automatic 4-corner table lock while scanning!
             if (phase === 'scanning' && latestReticle) {
               const det = detectTableCornersAuto(read.pixels, read.width, read.height);
-              if (det.autoDetected && det.confidence >= 0.62) {
+              if (det.autoDetected && !det.clipped && det.confidence >= 0.62) {
                 const w0 = unprojectWebXrPixelToPlane(
                   det.corners[0].x,
                   det.corners[0].y,
@@ -582,13 +591,15 @@ export async function startWebXrArSession(
                     [w0, w1, w2, w3],
                     tableSizeId
                   );
-                  if (candidate && candidate.scaleMatchPct >= 70) {
+                  if (candidate && candidate.scaleMatchPct >= 85) {
                     if (
                       autoCandidateFrame &&
                       Math.hypot(
                         candidate.origin.x - autoCandidateFrame.origin.x,
                         candidate.origin.z - autoCandidateFrame.origin.z
-                      ) < 0.25
+                      ) < 0.065 &&
+                      Math.abs(candidate.origin.y - autoCandidateFrame.origin.y) < 0.03 &&
+                      candidate.uAxis.x * autoCandidateFrame.uAxis.x + candidate.uAxis.z * autoCandidateFrame.uAxis.z > 0.998
                     ) {
                       autoAgreeStreak++;
                     } else {
@@ -845,148 +856,20 @@ export async function startWebXrArSession(
       for (const ball of targets) {
         const cv = verifById.get(ball.id);
         const isLocked = manualSpotted.has(ball.id) || cv?.status === 'locked';
-        const isClose = !isLocked && cv?.status === 'close';
-        const isOccluded = !isLocked && cv?.status === 'occluded';
-        const isWrong = !isLocked && cv?.status === 'wrong-ball';
-        const meta = BALL_META[ball.ballType];
-
-        const color = isLocked
-          ? '#10b981'
-          : isWrong
-          ? '#f43f5e'
-          : isClose
-          ? '#f59e0b'
-          : isOccluded
-          ? '#60a5fa'
-          : '#38bdf8';
-
-        const ringR = tableFrame.ballRadiusM * (isLocked ? 1.24 : 1.12 + pulse * 0.07);
-        const du = ringR / tableFrame.bedWidthM;
-        const dv = ringR / tableFrame.bedHeightM;
-
-        // 5a. Flat cloth placement ring at Z = 0
-        const ringPts: Array<{ x: number; y: number }> = [];
-        for (let i = 0; i < 28; i++) {
-          const a = (i / 28) * Math.PI * 2;
-          const wPt = tableToWebXrWorld(
-            tableFrame,
-            ball.u + Math.cos(a) * du,
-            ball.v + Math.sin(a) * dv,
-            0.002
-          );
-          const sp = projectWorldPointWithMat4(wPt, viewProj, cssW, cssH);
-          if (sp.visible) ringPts.push({ x: sp.x, y: sp.y });
-        }
-
-        if (ringPts.length > 3) {
-          ctx.save();
-          ctx.beginPath();
-          ctx.moveTo(ringPts[0].x, ringPts[0].y);
-          for (let i = 1; i < ringPts.length; i++) ctx.lineTo(ringPts[i].x, ringPts[i].y);
-          ctx.closePath();
-          ctx.fillStyle = isLocked
-            ? 'rgba(16, 185, 129, 0.28)'
-            : isWrong
-            ? `rgba(244, 63, 94, ${0.16 + pulse * 0.14})`
-            : isClose
-            ? 'rgba(245, 158, 11, 0.18)'
-            : 'rgba(56, 189, 248, 0.14)';
-          ctx.fill();
-          if (!isLocked && !isClose && !isWrong) ctx.setLineDash([6, 4]);
-          ctx.strokeStyle = color;
-          ctx.lineWidth = isLocked ? 4 : 2.8;
-          ctx.stroke();
-          ctx.restore();
-        }
-
-        // 5b. 3D Sphere halo at Z = +R (wraps right around the physical ball when leaned over!)
-        const spherePt = projectWorldPointWithMat4(
-          tableToWebXrWorld(tableFrame, ball.u, ball.v, tableFrame.ballRadiusM),
-          viewProj,
-          cssW,
-          cssH
+        const project = (u: number, v: number) => projectWorldPointWithMat4(
+          tableToWebXrWorld(tableFrame!, u, v, tableFrame!.ballRadiusM), viewProj, cssW, cssH
         );
-        const edgePt = projectWorldPointWithMat4(
-          tableToWebXrWorld(
-            tableFrame,
-            ball.u + tableFrame.ballRadiusM / tableFrame.bedWidthM,
-            ball.v,
-            tableFrame.ballRadiusM
-          ),
-          viewProj,
-          cssW,
-          cssH
-        );
-        const screenR = Math.max(10, Math.min(72, Math.hypot(edgePt.x - spherePt.x, edgePt.y - spherePt.y) || 14));
-
-        if (spherePt.visible) {
-          ctx.save();
-          if (isLocked) {
-            ctx.beginPath();
-            ctx.arc(spherePt.x, spherePt.y, screenR * 1.35, 0, Math.PI * 2);
-            ctx.strokeStyle = 'rgba(52, 211, 153, 0.5)';
-            ctx.lineWidth = 4.5;
-            ctx.stroke();
-
-            ctx.beginPath();
-            ctx.arc(spherePt.x, spherePt.y, screenR * 1.15, 0, Math.PI * 2);
-            ctx.strokeStyle = '#10b981';
-            ctx.lineWidth = 3.2;
-            ctx.stroke();
-          } else if (isClose && cv?.detectedPx && lastCamW > 0 && lastCamH > 0) {
-            // Directional nudge arrow in screen space
-            const detX = (cv.detectedPx.x / lastCamW) * cssW;
-            const detY = (cv.detectedPx.y / lastCamH) * cssH;
-            const dx = spherePt.x - detX;
-            const dy = spherePt.y - detY;
-            if (Math.hypot(dx, dy) > 8) {
-              ctx.beginPath();
-              ctx.moveTo(detX, detY);
-              ctx.lineTo(spherePt.x, spherePt.y);
-              ctx.strokeStyle = '#fbbf24';
-              ctx.lineWidth = 3.2;
-              ctx.stroke();
-            }
-          }
-
-          // Compact floating ball badge (Cue / 1 / 8 + ✓ or nudge)
-          const label = meta.isCue ? 'Cue' : getBallLabel(ball.ballType);
-          const badgeText = isLocked
-            ? `${label} ✓`
-            : isWrong && cv?.colorWarning
-            ? `✕ ${cv.colorWarning}`
-            : isClose && cv?.nudgeText
-            ? cv.nudgeText.startsWith(`${getBallLabel(ball.ballType)} `)
-              ? cv.nudgeText
-              : `${label} ${cv.nudgeText}`
-            : label;
-          const badgeY = spherePt.y - screenR * 1.35 - 12;
-
-          ctx.font = '700 11px system-ui, -apple-system, sans-serif';
-          const tw = ctx.measureText(badgeText).width;
-          const pw = Math.max(28, tw + 16);
-          const ph = 22;
-
-          ctx.beginPath();
-          ctx.roundRect(spherePt.x - pw * 0.5, badgeY - ph * 0.5, pw, ph, 11);
-          ctx.fillStyle = isLocked
-            ? 'rgba(5, 150, 105, 0.95)'
-            : isWrong
-            ? 'rgba(190, 18, 60, 0.95)'
-            : isClose
-            ? 'rgba(180, 83, 9, 0.94)'
-            : 'rgba(15, 23, 42, 0.88)';
-          ctx.fill();
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 1.6;
-          ctx.stroke();
-
-          ctx.fillStyle = '#ffffff';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(badgeText, spherePt.x, badgeY + 0.5);
-          ctx.restore();
-        }
+        const center = project(ball.u, ball.v);
+        if (!center.visible) continue;
+        const edgeU = project(ball.u + tableFrame.ballRadiusM / tableFrame.bedWidthM, ball.v);
+        const edgeV = project(ball.u, ball.v + tableFrame.ballRadiusM / tableFrame.bedHeightM);
+        const radius = Math.max(Math.hypot(edgeU.x - center.x, edgeU.y - center.y),
+          Math.hypot(edgeV.x - center.x, edgeV.y - center.y));
+        // Verification is slower than head tracking. Reproject both ends of the
+        // guide in the current view instead of drawing last frame's camera pixels.
+        const physical = cv?.detectedFelt && project(cv.detectedFelt.u, cv.detectedFelt.v);
+        drawSpot(ctx, ball.ballType, center, radius, isLocked ? 'locked' : cv?.status ?? 'missing',
+          physical?.visible ? physical : null, cv?.errorMm ?? null, toleranceId, true);
       }
     }
   };
@@ -1059,15 +942,12 @@ export async function startWebXrArSession(
         rect.height,
         lastViewMat,
         lastProjMat,
-        tableFrame.origin.y
+        tableFrame.origin.y + tableFrame.ballRadiusM
       );
       if (!worldPt) return null;
       const felt = webXrWorldToTable(tableFrame, worldPt);
       if (felt.u < -0.05 || felt.u > 1.05 || felt.v < -0.05 || felt.v > 1.05) return null;
-      return {
-        u: Math.max(0.03, Math.min(0.97, felt.u)),
-        v: Math.max(0.05, Math.min(0.95, felt.v)),
-      };
+      return felt;
     },
     captureTableSnapshot: () => {
       if (!tableFrame || !lastCamPixels || !lastViewProjMat || lastCamW <= 0 || lastCamH <= 0) {

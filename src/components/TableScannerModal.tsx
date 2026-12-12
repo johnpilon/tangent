@@ -8,7 +8,7 @@ import {
   ChevronLeft,
   Crop,
   Image as ImageIcon,
-  Plus,
+  SlidersHorizontal,
   RotateCw,
   ScanLine,
   Trash2,
@@ -37,7 +37,7 @@ import {
   type ImagePoint,
   type QuadCorners,
 } from '@/lib/table-scanner';
-import { CLOTH_COLORS, TABLE_SIZES } from '@/lib/table-spec';
+import { CLOTH_COLORS, getBallLabel, TABLE_SIZES } from '@/lib/table-spec';
 import {
   solveTablePoseAutoOrient,
   solveTablePoseFromCorners,
@@ -78,6 +78,31 @@ interface TableScannerModalProps {
 type StepPhase = 'capture' | 'align' | 'verify';
 
 const CORNER_LABELS = ['TL', 'TR', 'BR', 'BL'] as const;
+
+function CaptureGuide() {
+  return (
+    <svg viewBox="0 0 320 138" className="w-full max-h-[22dvh] rounded-xl bg-[#101c1b]" aria-hidden="true">
+      <defs>
+        <radialGradient id="scan-cloth" r=".62">
+          <stop stopColor="#189582" /><stop offset="1" stopColor="#075148" />
+        </radialGradient>
+      </defs>
+      <g transform="translate(0 6)">
+        <path d="M59 15H261L294 113H26Z" fill="#080a09" stroke="#090907" strokeWidth="16" strokeLinejoin="round"/>
+        <path d="M59 11H261L294 109H26Z" fill="url(#scan-cloth)" stroke="#816044" strokeWidth="9" strokeLinejoin="round"/>
+        <path d="M59 11H261L294 109H26Z" fill="none" stroke="#094a3f" strokeWidth="5" />
+        {[[59,12],[160,12],[261,12],[29,109],[160,109],[291,109]].map(([x,y]) =>
+          <ellipse key={x+'-'+y} cx={x} cy={y} rx="6.5" ry="4.5" fill="#080b0a" />)}
+        <path d="M107 86L204 44L258 16" fill="none" stroke="#effff0" strokeOpacity=".68" strokeDasharray="3 4" />
+        <g transform="translate(107 86)"><Ball ballType="cue" radius={7} /></g>
+        <g transform="translate(209 42)"><Ball ballType="1" radius={6} /></g>
+        <g transform="translate(181 79)"><Ball ballType="11" radius={7} /></g>
+        <g transform="translate(131 38)"><Ball ballType="8" radius={5.5} /></g>
+        <path d="M42 25V1H67 M253 1H278V25 M12 96V121H37 M283 121H308V96" fill="none" stroke="#efdaa0" strokeWidth="2.5" strokeLinecap="round" />
+      </g>
+    </svg>
+  );
+}
 
 type PhotoQualityTier = 'good' | 'fair' | 'poor';
 
@@ -266,7 +291,7 @@ export default function TableScannerModal({
       setIsProcessing(true);
       const img = new Image();
       img.onload = () => {
-        const maxSide = 1200;
+        const maxSide = 2048;
         const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
         const w = Math.max(200, Math.round(img.naturalWidth * scale));
         const h = Math.max(200, Math.round(img.naturalHeight * scale));
@@ -643,7 +668,7 @@ export default function TableScannerModal({
       <div
         role="dialog"
         aria-label="Table Photo Scanner"
-        className="w-full max-w-2xl max-h-[94dvh] rounded-3xl bg-zinc-950 border border-white/15 shadow-2xl flex flex-col overflow-hidden"
+        className="w-full max-w-xl max-h-[94dvh] rounded-2xl bg-zinc-950 border border-white/15 shadow-2xl flex flex-col overflow-hidden"
       >
         {/* Modal Header */}
         <div className="px-4 sm:px-5 py-3 border-b border-white/10 flex items-center justify-between gap-2">
@@ -659,23 +684,14 @@ export default function TableScannerModal({
               </button>
             )}
             <div className="min-w-0">
-              <div className="flex items-center gap-2">
-                <h2 className="text-sm sm:text-base font-semibold text-white truncate">
-                  {isDrillAfterShotMode && activeDrillName
-                    ? `Scan After-Shot · ${activeDrillName}`
-                    : 'Scan Real Table Photo'}
-                </h2>
-                <span className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/30 text-[10px] font-bold text-emerald-300 uppercase flex-shrink-0">
-                  {phase === 'capture' ? '1 / 3' : phase === 'align' ? '2 / 3' : '3 / 3'}
-                </span>
-              </div>
-              <p className="text-[11px] text-zinc-400 leading-snug">
-                {phase === 'capture' &&
-                  'Snap or import from any angle — perspective flattens automatically'}
-                {phase === 'align' &&
-                  'Drag the 4 green handles to the corner pockets'}
-                {phase === 'verify' &&
-                  `${detectedBalls.length} balls detected · review numbers below or adjust corners`}
+              <h2 className="text-lg font-bold text-white truncate">
+                {isDrillAfterShotMode && activeDrillName ? activeDrillName :
+                  phase === 'capture' ? 'Scan a table' : phase === 'align' ? 'Align the rails' : 'Review layout'}
+              </h2>
+              <p className="text-xs text-zinc-400">
+                {phase === 'capture' ? 'Keep all four corner pockets in view.' :
+                  phase === 'align' ? 'Drag the handles to the corners.' :
+                  `${detectedBalls.length} balls · Tap to edit or tap felt to add`}
               </p>
             </div>
           </div>
@@ -729,80 +745,31 @@ export default function TableScannerModal({
 
               {isDrillAfterShotMode && activeDrillStep && (
                 <div className="rounded-2xl bg-emerald-950/35 border border-emerald-500/30 p-3 text-xs text-emerald-100">
-                  <div className="font-semibold text-emerald-300 mb-0.5">
-                    Before / After Drill Grading Active
-                  </div>
-                  Shoot <strong>{activeDrillStep.label}</strong> on your real table, snap a quick
-                  after-photo, and Tangent will measure how close your cue ball finished to the
-                  target landing zone in inches &amp; ball-widths!
+                  Take a photo after <strong>{activeDrillStep.label}</strong> to measure your cue ball position.
                 </div>
               )}
 
-              <div className="grid sm:grid-cols-2 gap-3">
-                <button
-                  type="button"
-                  data-testid="scanner-camera-btn"
-                  onClick={() => cameraInputRef.current?.click()}
-                  className="p-5 rounded-2xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 flex flex-col items-center justify-center gap-2 text-center transition-all"
-                >
-                  <div className="w-12 h-12 rounded-2xl bg-emerald-500 text-zinc-950 flex items-center justify-center shadow-lg">
-                    <Camera className="w-6 h-6" />
-                  </div>
-                  <div className="text-sm font-bold text-white">Take Table Photo</div>
-                  <div className="text-xs text-zinc-400">
-                    Opens your phone&apos;s rear camera right at the table
-                  </div>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="scanner-gallery-btn"
-                  onClick={() => galleryInputRef.current?.click()}
-                  className="p-5 rounded-2xl bg-sky-500/10 hover:bg-sky-500/20 border border-sky-400/35 hover:border-sky-300/60 flex flex-col items-center justify-center gap-2 text-center transition-all"
-                >
-                  <div className="w-12 h-12 rounded-2xl bg-sky-500/20 text-sky-300 flex items-center justify-center border border-sky-400/35 shadow-lg">
-                    <ImageIcon className="w-6 h-6" />
-                  </div>
-                  <div className="text-sm font-bold text-white">
-                    {pickerPlatform === 'ios'
-                      ? 'Choose from Photo Library'
-                      : pickerPlatform === 'android' || pickerPlatform === 'android-samsung'
-                      ? 'Choose from Gallery / Photos'
-                      : 'Import Existing Photo'}
-                  </div>
-                  <div className="text-xs text-zinc-300">
-                    {pickerPlatform === 'ios'
-                      ? 'Pick any table photo from your iPhone Photos & Albums'
-                      : pickerPlatform === 'android-samsung'
-                      ? 'Pick a table photo · tap Files (blue icon) for your visual gallery'
-                      : pickerPlatform === 'android'
-                      ? 'Opens your Android Photo Picker & Albums'
-                      : 'Analyze any pool table picture from your device'}
-                  </div>
-                </button>
-              </div>
-
-              {pickerPlatform === 'android-samsung' && (
-                <div className="rounded-xl bg-sky-500/10 border border-sky-400/25 px-3 py-2 text-[11px] text-sky-100/90 leading-snug">
-                  For a wider shot, take a 0.6× photo in Samsung Camera first. Choose Gallery above
-                  and tap the blue <strong className="text-white">Files</strong> icon.
+              <div className="grid gap-4 landscape:sm:grid-cols-2 items-center">
+                <CaptureGuide />
+                <div className="space-y-2">
+                  <button type="button" data-testid="scanner-camera-btn"
+                    onClick={() => cameraInputRef.current?.click()}
+                    className="flex w-full items-center justify-center gap-2 h-12 rounded-xl bg-emerald-500 text-zinc-950 text-sm font-bold">
+                    <Camera className="h-5 w-5" /> Take photo
+                  </button>
+                  <button type="button" data-testid="scanner-gallery-btn"
+                    onClick={() => galleryInputRef.current?.click()}
+                    className="flex w-full items-center justify-center gap-2 h-12 rounded-xl bg-white/10 text-sm font-semibold text-white">
+                    <ImageIcon className="w-5 h-5" /> Choose photo
+                  </button>
+                  {pickerPlatform === 'android-samsung' && (
+                    <p className="text-xs text-zinc-400 leading-relaxed">
+                      For 0.6×, use Samsung Camera first. Choose the photo in Files.
+                    </p>
+                  )}
+                  <button type="button" data-testid="scanner-demo-btn" onClick={handleTryDemoPhoto}
+                    className="w-full h-9 text-sm font-semibold text-emerald-300">Try a sample</button>
                 </div>
-              )}
-
-              <button
-                type="button"
-                data-testid="scanner-demo-btn"
-                onClick={handleTryDemoPhoto}
-                className="w-full py-3 px-4 rounded-2xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-400/35 flex items-center justify-center gap-2 text-xs sm:text-sm font-semibold text-sky-200 transition-colors"
-              >
-                <ImageIcon className="w-4 h-4 text-sky-300" />
-                <span>Try it with a sample photo</span>
-              </button>
-
-              <div className="rounded-xl bg-zinc-900/70 border border-white/10 p-3 text-[11px] text-zinc-400 leading-relaxed">
-                <strong className="text-zinc-200">Pro tip for best accuracy:</strong> Stand
-                chest-high near the side rail (or end rail) with all 4 corner pockets visible.
-                Works on any cloth color (green, blue, burgundy, grey) and 100% offline on-device.
               </div>
             </div>
           )}
@@ -980,52 +947,17 @@ export default function TableScannerModal({
           {/* STEP 3: VERIFY & 1-TAP BALL CORRECTION */}
           {phase === 'verify' && warpedDataUrl && (
             <div className="space-y-2.5">
-              {/* Compact Photo Quality + Auto-Corner & Cloth Sync Bar */}
-              <div
-                data-testid="scanner-photo-quality"
-                className={`rounded-xl border px-3 py-2 flex items-center justify-between gap-2 flex-wrap text-xs ${
-                  photoQuality.tier === 'good'
-                    ? 'bg-emerald-500/10 border-emerald-400/35 text-emerald-100'
-                    : photoQuality.tier === 'fair'
-                    ? 'bg-amber-500/12 border-amber-400/35 text-amber-100'
-                    : 'bg-rose-500/12 border-rose-400/40 text-rose-100'
-                }`}
-              >
-                <div className="flex items-center gap-2 min-w-0">
-                  {photoQuality.tier === 'good' ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-300 flex-shrink-0" />
-                  ) : (
-                    <AlertTriangle
-                      className={`w-4 h-4 flex-shrink-0 ${
-                        photoQuality.tier === 'fair' ? 'text-amber-300' : 'text-rose-300'
-                      }`}
-                    />
-                  )}
-                  <span className="font-semibold truncate">{photoQuality.label}</span>
-                </div>
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <button
-                    type="button"
-                    data-testid="scanner-adjust-corners-btn"
-                    onClick={() => {
-                      setAlignReturnPhase('verify');
-                      setPhase('align');
-                    }}
-                    className="h-7 px-2.5 rounded-lg bg-white/8 hover:bg-white/15 border border-white/12 text-[11px] font-semibold text-zinc-100 flex items-center gap-1 whitespace-nowrap"
-                  >
-                    <Crop className="w-3 h-3 text-emerald-300" />
-                    <span>Adjust Corners</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="scanner-choose-different-btn"
-                    onClick={() => galleryInputRef.current?.click()}
-                    className="h-7 px-2.5 rounded-lg bg-white/8 hover:bg-white/15 border border-white/12 text-[11px] font-semibold text-zinc-100 flex items-center gap-1 whitespace-nowrap"
-                  >
-                    <ImageIcon className="w-3 h-3 text-sky-300" />
-                    <span>Change Photo</span>
-                  </button>
-                </div>
+              <div data-testid="scanner-photo-quality" className="flex items-center justify-between gap-2 text-xs">
+                <button type="button" data-testid="scanner-adjust-corners-btn"
+                  onClick={() => { setAlignReturnPhase('verify'); setPhase('align'); }}
+                  className="flex items-center gap-1.5 h-9 font-semibold text-emerald-300">
+                  <Crop className="w-4 h-4" /> {photoQuality.tier === 'good' ? 'Adjust corners' : 'Check corners'}
+                </button>
+                <button type="button" data-testid="scanner-choose-different-btn"
+                  onClick={() => galleryInputRef.current?.click()}
+                  className="flex items-center gap-1.5 h-9 text-zinc-300 font-semibold">
+                  <ImageIcon className="w-4 h-4" /> Change photo
+                </button>
               </div>
 
               <div className="relative rounded-2xl overflow-hidden border border-white/15 bg-black">
@@ -1076,21 +1008,27 @@ export default function TableScannerModal({
                 </svg>
               </div>
 
-              {/* Tap-balls helper directly under the warped preview so it is never clipped behind the footer */}
-              <div className="text-[11px] text-zinc-300/90 flex items-start gap-1.5 leading-snug px-0.5">
-                <Plus className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0 mt-0.5" />
-                <span>
-                  {detectedBalls.some(b => b.needsReview) && <strong className="text-amber-300">Check the amber rings. </strong>}
-                  Tap a ball to edit or empty felt to add.
-                </span>
-              </div>
+              {!editingBall && detectedBalls.length > 0 && (
+                <div className="flex flex-wrap gap-1 py-1">
+                  {[...detectedBalls].sort((a,b) => Number(!!b.needsReview) - Number(!!a.needsReview) ||
+                    (Number(a.ballType) || 0) - (Number(b.ballType) || 0)).map(b => (
+                    <button type="button" key={b.id} onClick={() => setEditingBallId(b.id)}
+                      aria-label={`Edit ${getBallLabel(b.ballType)}${b.needsReview ? ', check identity' : ''}`}
+                      className={`grid place-items-center h-10 w-10 rounded-full ${b.needsReview ? 'ring-2 ring-amber-300 bg-amber-300/10' : 'active:bg-white/15'}`}>
+                      <svg width="32" height="32" viewBox="-16 -16 32 32" aria-hidden="true">
+                        <Ball ballType={b.ballType} radius={15} ballStyle={b.poolSet === 'tv' ? 'tv-pro' : ballStyleId} showShadow={false} />
+                      </svg>
+                    </button>
+                  ))}
+                </div>
+              )}
 
               {/* 1-Tap Ball Number Switcher / Deleter */}
               {editingBall ? (
                 <div className="rounded-2xl bg-zinc-900 border border-sky-400/40 p-2.5 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-sky-200">
-                      Swap ball type (currently {editingBall.ballType === 'cue' ? 'Cue' : `#${editingBall.ballType}`})
+                      Change {editingBall.ballType === 'cue' ? 'cue ball' : getBallLabel(editingBall.ballType)}
                     </span>
                     <button
                       type="button"
@@ -1121,7 +1059,12 @@ export default function TableScannerModal({
                   </div>
                 </div>
               ) : (
-                <div className="grid sm:grid-cols-2 gap-2.5 rounded-2xl bg-zinc-900/80 border border-white/10 p-2.5">
+                <details className="border-t border-white/10 text-zinc-300">
+                  <summary className="flex items-center gap-2 cursor-pointer text-xs font-semibold py-3">
+                    <SlidersHorizontal className="w-4 h-4"/> Scan settings
+                    <span className="ml-auto text-amber-300">{detectedBalls.some(b => b.needsReview) && 'Check amber rings'}</span>
+                  </summary>
+                  <div className="grid sm:grid-cols-2 gap-3 pb-2">
                   <label className="space-y-1 text-xs">
                     <div className="flex justify-between text-zinc-400">
                       <span>Detection Sensitivity</span>
@@ -1171,7 +1114,8 @@ export default function TableScannerModal({
                       <span>Match {CLOTH_COLORS[detectedCloth].label} cloth</span>
                     </label>
                   )}
-                </div>
+                  </div>
+                </details>
               )}
             </div>
           )}
