@@ -29,6 +29,7 @@ import {
 } from '@/lib/ball-placement';
 import { BUILT_IN_DRILLS } from '@/lib/drills';
 import Ball from './Ball';
+import type { QuickRackPreset } from './BallRack';
 
 export type DrawerTab = 'drills' | 'racks' | 'saved' | 'table';
 
@@ -52,7 +53,7 @@ interface StudioDrawerProps {
   drillProgress: Record<string, DrillProgress>;
   onClose: () => void;
   onSelectDrill: (drill: Drill) => void;
-  onApplyRack: (title: string, balls: PlacedBall[], forceSizeId?: TableSizeId) => void;
+  onApplyRack: (preset: QuickRackPreset) => void;
   onRandomLayout: () => void;
   onClearAll: () => void;
   onSaveDiagram: (name: string) => void;
@@ -125,7 +126,7 @@ export function MiniTablePreview({
         const px = feltToTablePx({ u: b.u, v: b.v });
         return (
           <g key={b.id} transform={`translate(${px.x}, ${px.y})`}>
-            <Ball ballType={b.ballType} radius={34} ballStyle={ballStyleId} showShadow={false} />
+            <Ball ballType={b.ballType} groupOnly={b.groupOnly} radius={34} ballStyle={ballStyleId} showShadow={false} />
           </g>
         );
       })}
@@ -208,13 +209,6 @@ const CARD = 'rounded-xl border bg-zinc-900 text-left transition-colors active:b
 const OUTLINE_BUTTON =
   'flex items-center justify-center gap-2 rounded-lg border border-zinc-600 text-zinc-100 text-[13px] font-semibold hover:bg-zinc-800';
 
-const RACK_TITLES: Record<string, string> = {
-  '8-Ball': '8-Ball Triangle Rack',
-  '9-Ball': '9-Ball Diamond Rack',
-  '10-Ball': '10-Ball Triangle Rack',
-  Snooker: 'Full Snooker Setup (12ft)',
-};
-
 const TABS: ReadonlyArray<{ id: DrawerTab; label: string }> = [
   { id: 'drills', label: 'Drills' },
   { id: 'racks', label: 'Racks' },
@@ -288,32 +282,27 @@ export default function StudioDrawer({
   };
 
   const isSnooker = tableSizeId === '12ft-snooker';
-  const poolSize = (fallback: TableSizeId) => (isSnooker ? fallback : tableSizeId);
-  const forcedSize = (fallback: TableSizeId) => (isSnooker ? fallback : undefined);
-  const racks: Array<{ name: string; desc: string; balls: PlacedBall[]; forceSize?: TableSizeId }> = [
+  const poolSize = isSnooker ? '8ft' : tableSizeId;
+  const racks: Array<{ id: QuickRackPreset; name: string; desc: string; balls: PlacedBall[] }> = [
     {
-      name: '8-Ball',
+      id: '8-ball', name: '8-Ball',
       desc: 'Full triangle on the foot spot',
-      balls: generateEightBallRack(poolSize('8ft')),
-      forceSize: forcedSize('8ft'),
+      balls: generateEightBallRack(poolSize),
     },
     {
-      name: '9-Ball',
+      id: '9-ball', name: '9-Ball',
       desc: 'Diamond, 1 on the spot, 9 in the middle',
-      balls: generateNineBallRack(poolSize('9ft')),
-      forceSize: forcedSize('9ft'),
+      balls: generateNineBallRack(poolSize),
     },
     {
-      name: '10-Ball',
+      id: '10-ball', name: '10-Ball',
       desc: 'Triangle, 10 in the middle of row three',
-      balls: generateTenBallRack(poolSize('9ft')),
-      forceSize: forcedSize('9ft'),
+      balls: generateTenBallRack(poolSize),
     },
     {
-      name: 'Snooker',
+      id: 'snooker', name: 'Snooker',
       desc: '15 reds and six colours on their spots',
       balls: generateSnookerRack(),
-      forceSize: '12ft-snooker',
     },
   ];
 
@@ -483,7 +472,7 @@ export default function StudioDrawer({
                       key={preset.name}
                       type="button"
                       onClick={() => {
-                        onApplyRack(RACK_TITLES[preset.name], preset.balls, preset.forceSize);
+                        onApplyRack(preset.id);
                         onClose();
                       }}
                       className={`${CARD} p-1.5 border-zinc-800 hover:border-zinc-600`}

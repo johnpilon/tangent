@@ -4,6 +4,14 @@
   "short_name": "Tangent",
   "description": "Mobile-first pool & billiards shot diagrammer, play-by-play studio, and drill coach.",
   "start_url": "./",
+  "share_target": {
+    "action": "./share-photo",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": {
+      "files": [{ "name": "photo", "accept": ["image/*"] }]
+    }
+  },
   "display": "standalone",
   "display_override": ["fullscreen", "standalone"],
   "orientation": "any",

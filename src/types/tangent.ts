@@ -43,7 +43,11 @@ export interface TablePoint {
   y: number;
 }
 
+export type Game = '8-ball' | '9-ball' | '10-ball' | 'snooker' | 'custom';
+
 export interface PlacedBall {
+  /** In a quick sketch the number is just a free simulation slot within the group. */
+  groupOnly?: boolean;
   id: string;
   ballType: BallType;
   u: number;
@@ -170,6 +174,7 @@ export type ToolMode =
   | 'eraser';
 
 export interface SavedDiagram {
+  game?: Game;
   id: string;
   name: string;
   frames: ShotFrame[];

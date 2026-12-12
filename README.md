@@ -1,31 +1,32 @@
 # Tangent
 
-**Live App (PWA):** [https://johnpilon.github.io/tangent/](https://johnpilon.github.io/tangent/)
+[Open Tangent](https://johnpilon.github.io/tangent/)
 
-A mobile-first, zero-backend pool & billiards shot diagrammer, 3D-spin physics Shot Lab, on-device computer-vision table scanner, and **Live 3D AR Ball Spotter** — built in pure TypeScript + React (~126 KB gzipped, zero heavy 3D/CV dependencies).
+Sketch a pool shot from memory, share it with a teammate and set it up again on another table. Drawing, simulation and photo analysis run on your device.
 
----
+## At the table
 
-## Highlights
+- **Balls** starts with the cue ball. Tap the felt to place it, then sketch solids and stripes in 8-ball. Tap a ball to give it a number or remove it. Drag it to move it. The game selector at the top also offers 9-ball, 10-ball, snooker and a custom pool layout.
+- **Draw** brings back your last pen. Slide up from Draw to choose a tool in one motion, or tap Draw again for colours, paths and snapping.
+- **Menu** opens the wheel. Tap a labelled ball or slide from the centre button and release to choose. Open My shots to save, or Add shot to keep building a sequence. Back closes the current layer. Tap outside a popup to dismiss it.
+- **Scan** offers Live camera, Take photo and Choose photo. Include all four corners and check the markings before importing. Camera and lens controls depend on what the device exposes to the browser.
+  - On Android, install Tangent through Chrome to open an image directly from Gallery or Google Photos using **Share → Tangent**. This skips the browser's file picker.
+  - On iPhone, tap **Choose photo → Photo Library** in Safari.
+- **Shoot** lets you try the shot with speed, spin and cue elevation. **Set up** helps you reproduce the layout on a real table. Use the diamond guide for one ball at a time when tracking is difficult. Changing table sizes preserves positions relative to the rail diamonds, subject to ball clearance.
+- **Share** sends an image of the current shot or an editable link for the full sequence. Compatible browsers can also record a short video tracing drawn paths. Save edits to an incoming link in My shots if you want to keep them.
 
-- **Full-Bleed Mobile-First UX + Twin-Thumb Radial Command Discs (`ToolRadialDisc` + `RadialNavWheel`):**
-  - Edge-to-edge portrait table on phones with zero felt-blocking draw bars, auto-fading glass HUD while interacting, and 1-tap **Focus Mode**.
-  - **Left-Thumb Radial Tool Disc:** tap or **press, drag, and flick-release** to pick **Shot Arrow**, **Cue Path**, **Curve**, **Tangent / Ghost Ball**, **Zones**, **Chalk**, **Label**, or **Eraser**, with an orbital color & stroke-style arc that remembers your active ink and a floating selection pill (`Flip Arc`, `Color`, `Style`, `Delete`) whenever a markup is tapped.
-  - **Right-Thumb Studio Radial Wheel (`✦`):** spring-fans open **AR**, **Photo Scan**, **Drills**, **Spin**, **Table & Cloth Speed**, **Save**, and **`+ Shot`** multi-frame sequencing.
-  - **Frustration-Free Collapsible Drill Pill:** drills load with an ultra-slim `36px` floating pill—tapping expands coaching & step-ladder cards that close immediately when you tap anywhere on the table, exiting keeps your balls on the felt, and virtual Shot Lab attempts auto-grade on completion.
-  - **2.5× Live Optical Precision Magnifier Loupe:** dragging any ball floats a 2.5× optical loupe above your fingertip with hairline crosshairs, neighboring balls, and live diamond coordinates (`D 4.0 × 2.0`).
-- **Live 3D AR Ball Spotter (`AR Spot`) & Identity-Aware 3D Homing Beacon:**
-  - Projects any saved shot, virtual setup (all 16 pool balls `Cue` + `1–15` or Snooker colors), or drill onto a real physical pool table using **3D camera pose estimation (`solvePnP`)** with **$Z = +R$ ball-height parallax correction**.
-  - **Identity-Aware Full-Table 3D Homing Beacon:** tracks each ball's color & stripe identity across the table (even a lone **15-ball**!), drawing a shrinking 3D perspective radar ring on the cloth and animated directional homing chevrons (`15 → 3.2"`) with quickening sonar ticks & haptics until it bursts green on lock—while alerting with a pulsing rose `✕` & warning tone if the wrong ball is placed on a target spot.
-  - **1-Tap `⚡ Map & Shoot` (Live AR & Photo Scanner):** snap or freeze a real table, touch up any ball or corner with a 2.5× auto-flipping corner loupe, and jump straight into the virtual Shot Lab ready to aim and fire.
-- **True 3D-Spin & 3D Jump Shot Physics Lab (`Shoot`):**
-  - Pure-TypeScript 480 Hz true-scale metric solver modeling **Cloth Speed presets** (*Fast Tournament Worsted*, *Medium Club*, *Slow Bar Woolen*), pocket jaws & drop shelves, speed-independent squirt, Alciatore collision/spin-induced throw, sliding→rolling curves, massé swerve, and **True 3D Jump Shots** (`Normal` | `⚡ Jump` | `🌀 Massé`).
-  - **Gaming-Grade 2.5D Jump Visuals:** shorter phenolic jump cue, separating ground drop-shadow, overhead perspective ball lift & scale, lifted 3D parabolic flight arc with apex height badge (`↑ 1.4 balls`), `CLEAR ✓` / `CLIP!` obstacle halos, `FOUL · OFF TABLE` rail-clearance detection, landing shockwave ripples, and synthesized **Web Audio phenolic jump-crack, slate-landing bounce, ball click, cushion thud, and pocket rattle SFX**.
-- **Full Diagramming Studio & Curated Coaching Drills:**
-  - Shot arrows, multi-rail cue paths, curved Bézier paths, ghost ball + 90° tangent line & cut-angle badge, target/danger zones, freehand chalk, text callouts, multi-frame play-by-play scenes, shareable URL links, and high-res PNG export.
-  - **Table Styles:** *Brunswick Gold Crown*, *Diamond Pro-Am*, *Olhausen Classic* · **6 Cloth Colors** · **7ft / 8ft / 9ft / 12ft Snooker** · **3 Ball Styles**.
+## Project onto a table
 
----
+For screen mirroring, connect the phone to the display using its normal mirroring controls. In Tangent choose **Menu → Project**. Drag the four handles to the inside corners of the cushions and tap **Project**. Tap the display to align again, hide paths or black out the image. Alignment is saved in the display browser.
+
+To keep your phone controls off the projector, use the optional laptop companion.
+
+1. Connect the laptop to the projector and put the phone and laptop on the same trusted private Wi-Fi. In this folder run `npm install` once, then `npm run projector`.
+2. Open the printed display address on the laptop. Put that window on the projector, enter fullscreen and align the four handles.
+3. Scan the terminal QR code with your phone. If there are several, choose the address on the same Wi-Fi network. Draw or import a photo and tap **Go live**. Tap **Black out** to clear the display.
+4. Press **Ctrl+C** on the laptop to stop the companion. Each start generates a fresh session link.
+
+The controller uses a separate local copy of Tangent over unencrypted HTTP. Use only on a trusted network and keep the QR code private. The companion relays the current layout and markings in memory. Photos stay on the phone. If the browser blocks the live camera, use **Scan → Choose photo**. To bring in a saved shot, use **Share → Copy interactive link** in the installed app, then paste it into **Menu → More** on the controller.
 
 ## Quick Start
 
@@ -37,6 +38,7 @@ npm run dev
 Open [http://localhost:5173](http://localhost:5173) — or install the live HTTPS PWA directly on iPhone / Android via *Add to Home Screen*.
 
 ## Scripts
+- `npm run projector` — Build and start the optional local display companion
 - `npm run dev` — Start local dev server (LAN-accessible via `--host`)
 - `npm run check` — Strict TypeScript check (`tsc --noEmit`)
 - `npm run test` — Run the unit tests (3D-spin physics incl. cue elevation & massé, homography, 3D pose & parallax, table/ball detection on ray-traced scenes incl. tables that overflow the frame, ball naming for TV and traditional sets, stripes vs solids, drill placement, Back-button handling, drills)

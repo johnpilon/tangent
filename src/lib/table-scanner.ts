@@ -43,6 +43,7 @@ export type Matrix3x3 = [
 ];
 
 export interface DetectedBall {
+  groupOnly?: boolean;
   id: string;
   ballType: BallType;
   u: number;

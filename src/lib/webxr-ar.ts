@@ -869,7 +869,7 @@ async function runSession(session: XrSessionLike, gl: WebGLRenderingContext, opt
         // guide in the current view instead of drawing last frame's camera pixels.
         const physical = cv?.detectedFelt && project(cv.detectedFelt.u, cv.detectedFelt.v);
         drawSpot(ctx, ball.ballType, center, radius, isLocked ? 'locked' : cv?.status ?? 'missing',
-          physical?.visible ? physical : null, cv?.errorMm ?? null, toleranceId, true);
+          physical?.visible ? physical : null, cv?.errorMm ?? null, toleranceId, true, ball.groupOnly);
       }
     }
   };

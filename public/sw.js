@@ -7,7 +7,7 @@
  *   cached copy is always the right one. Cache first.
  * - Everything else on this origin: network first with a cached fallback.
  */
-const CACHE = 'tangent-offline-v13';
+const CACHE = 'tangent-offline-v14';
 const PAGE_TIMEOUT_MS = 4000;
 
 async function precacheShell() {
@@ -114,8 +114,34 @@ self.addEventListener('message', (event) => {
   }
 });
 
+// Android delivers Gallery shares as a form POST. Keep the photo local while
+// the scanner starts, even when the app was closed or the device is offline.
+async function receivePhoto(request) {
+  const scope = self.registration.scope;
+  let token = 'error';
+  try {
+    const photo = (await request.formData()).get('photo');
+    if (photo instanceof Blob && photo.size && photo.type.startsWith('image/')) {
+      const inbox = await caches.open('tangent-shared-photos');
+      const id = crypto.randomUUID();
+      // Discard abandoned handoffs if a previous launch was interrupted.
+      const stale = await inbox.keys();
+      await inbox.put(new URL('./shared-photo/' + id, scope), new Response(photo));
+      token = id;
+      await Promise.all(stale.map(key => inbox.delete(key)));
+    }
+  } catch {
+    // Fall back to the ordinary picker without forwarding the POST.
+  }
+  return Response.redirect(new URL('./#photo=' + token, scope), 303);
+}
+
 self.addEventListener('fetch', (event) => {
   const request = event.request;
+  if (request.method === 'POST' && request.url === new URL('./share-photo', self.registration.scope).href) {
+    event.respondWith(receivePhoto(request));
+    return;
+  }
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin) return;

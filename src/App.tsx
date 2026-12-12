@@ -1,34 +1,33 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
+  PlusCircle, Projector, Layers, Library, Settings2,
   ChevronUp,
-  Dices,
   Download,
   Eye,
   EyeOff,
   FlipVertical2,
   Grid3X3,
-  Hand,
   Image as ImageIcon,
-  LayoutGrid,
   Maximize,
   Minimize,
   Palette,
   Pencil,
-  Redo2,
   RefreshCw,
   RotateCw,
-  ScanEye,
   Target,
   Trash2,
-  Undo2,
-  Save,
-  ScanLine,
   X,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import CueIcon from '@/components/CueIcon';
+import { Action, BallEditor, GameBall, BallPicks, Dock, InkPicks, InkSettings, Sheet, TopBar } from './components/Workbench';
+import { freeBall, games, palette, pickLabel, tapFeedback, type Pick } from './lib/game';
+import ThumbWheel, { type WheelPress } from './components/ThumbWheel';
+import { ImportShotLink, RemoteControl } from './components/ProjectionLink';
+import ProjectionView from './components/Projector';
+import ShareShot from './components/ShareShot';
+import './workbench.css';
 import type {
   Annotation,
   BallStyleId,
@@ -40,6 +39,7 @@ import type {
   Drill,
   DrillProgress,
   FeltPoint,
+  Game,
   PlacedBall,
   SavedDiagram,
   ShotCueMode,
@@ -71,28 +71,25 @@ import {
   TABLE_SIZES,
 } from '@/lib/table-spec';
 import {
-  claimOrbHints,
   decodeShareHash,
   encodeShareHash,
   loadDrillProgress,
   loadPrefs,
   PATH_MODE_ORDER,
   loadSavedDiagrams,
-  markOrbOpened,
   saveDrillProgress,
   savePrefs,
   saveSavedDiagrams,
-  type OrbHintId,
+  loadDraft, saveDraft,
   type UserPrefs,
 } from '@/lib/storage';
-import { exportDiagramToPng } from '@/lib/export-png';
+import { diagramPng, downloadFile, renderDiagram } from '@/lib/export-png';
 import { getPocketOverlayUrl, pocketArtVariantFor } from '@/lib/pocket-art';
 import { computeGhostBallFelt, describeCueTip } from '@/lib/geometry';
 import { BACK_PRIORITY, useBackDismiss } from '@/lib/back-stack';
 import {
   SHORT_LANDSCAPE_QUERY,
   useAppUpdateChecker,
-  useFitLevel,
   useFullscreen,
   useInstallPrompt,
   useMediaQuery,
@@ -102,11 +99,7 @@ import TableCanvas, {
   type TableCanvasHandle,
 } from '@/components/TableCanvas';
 import BallRack, { type QuickRackPreset } from '@/components/BallRack';
-import ToolRadialDisc, {
-  CURVE_BEND_PRESETS,
-  DRAW_COLOR_SWATCHES,
-  type CurveBendPreset,
-} from '@/components/ToolRadialDisc';
+import { COLORS as DRAW_COLOR_SWATCHES, CURVE_BEND_PRESETS, type CurveBendPreset } from '@/components/DrawToolbar';
 import CueSpinPad from '@/components/CueSpinPad';
 import ShotStepper from '@/components/ShotStepper';
 import SceneStrip from '@/components/SceneStrip';
@@ -118,7 +111,7 @@ import ArSpotterModal, {
   type ArSnapshotImport,
   type ArSpotterHandle,
 } from '@/components/ArSpotterModal';
-import RadialNavWheel, { type ArEntryIntent } from '@/components/RadialNavWheel';
+import type { ArEntryIntent } from '@/components/RadialNavWheel';
 
 const MAX_HISTORY = 40;
 
@@ -163,10 +156,18 @@ function isWithinPopover(target: EventTarget | null, name: string): boolean {
 const STROKE_STYLE_ORDER: readonly StrokeStyle[] = ['solid', 'dashed', 'dotted'];
 
 export default function App() {
-  const [prefs, setPrefs] = useState<UserPrefs>(() => loadPrefs());
-  const [title, setTitle] = useState('Untitled Shot');
-  const [frames, setFrames] = useState<ShotFrame[]>(() => [createEmptyFrame('Shot 1')]);
-  const [activeFrameIndex, setActiveFrameIndex] = useState(0);
+  const [shared] = useState(() => decodeShareHash(window.location.hash));
+  const [draft] = useState(() => shared ? null : loadDraft());
+  const [prefs, setPrefs] = useState<UserPrefs>(() => {
+    const base = loadPrefs();
+    const source = shared ?? draft;
+    return source ? { ...base, tableSizeId: source.tableSizeId, game: source.game ?? base.game,
+      tableBrandId: source.tableBrandId ?? base.tableBrandId, clothColorId: source.clothColorId,
+      clothSpeedId: source.clothSpeedId ?? base.clothSpeedId, ballStyleId: source.ballStyleId } : base;
+  });
+  const [title, setTitle] = useState(shared?.title || draft?.title || 'Untitled Shot');
+  const [frames, setFrames] = useState<ShotFrame[]>(() => shared?.frames ?? draft?.frames ?? [createEmptyFrame()]);
+  const [activeFrameIndex, setActiveFrameIndex] = useState(draft?.index ?? 0);
 
   const [undoStack, setUndoStack] = useState<WorkspaceSnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<WorkspaceSnapshot[]>([]);
@@ -183,12 +184,15 @@ export default function App() {
   );
   const [zoomLevel, setZoomLevel] = useState(1);
 
-  // Sleek mobile-first collapsible HUD + Twin-Thumb Radial Discs + Auto-Fade state
-  const [radialWheelOpen, setRadialWheelOpen] = useState(false);
-  const [toolDiscOpen, setToolDiscOpen] = useState(false);
-  const [rackOpen, setRackOpen] = useState<boolean>(() =>
-    typeof window !== 'undefined' ? window.innerWidth >= 768 : false
-  );
+  const [panel, setPanel] = useState<'menu' | 'game' | 'ink' | 'share' | 'project' | 'view' | null>(null);
+  const wheelPointer = useRef<WheelPress>();
+  function openWheel(kind: 'menu' | 'ink', pointer?: WheelPress) {
+    wheelPointer.current = pointer;
+    setPanel(kind);
+  }
+  const [editId, setEditId] = useState<string | null>(null);
+  const [pick, setPick] = useState<Pick | null | undefined>();
+  const [rackOpen, setRackOpen] = useState(false);
   const [hudHidden, setHudHidden] = useState(false);
   const [shotListOpen, setShotListOpen] = useState(false);
   const [isTableInteracting, setIsTableInteracting] = useState(false);
@@ -202,7 +206,7 @@ export default function App() {
       if (narrow !== lastNarrow) {
         lastNarrow = narrow;
         setIsPortrait(narrow && window.innerHeight >= window.innerWidth);
-        setRackOpen(!narrow);
+        setRackOpen(false);
       } else if (narrow) {
         setIsPortrait(window.innerHeight >= window.innerWidth);
       }
@@ -230,22 +234,20 @@ export default function App() {
   const [spinPadOpen, setSpinPadOpen] = useState(false);
   // After a shot, tapping away tucks the replay panel into a slim pill
   const [shotPanelCollapsed, setShotPanelCollapsed] = useState(false);
-  // First-use discovery cue on the two corner menus (phones only, a few launches at most)
-  const [orbHints, setOrbHints] = useState<{
-    ids: OrbHintId[];
-    phase: 'show' | 'fade';
-  } | null>(null);
   // Height of the bottom control stack, so the table can sit exactly above the Shot Lab
   const bottomStackRef = useRef<HTMLDivElement>(null);
   const [bottomStackHeight, setBottomStackHeight] = useState(0);
   const [pendingTextPoint, setPendingTextPoint] = useState<FeltPoint | null>(null);
   const [pendingTextValue, setPendingTextValue] = useState('');
   const [editingTextId, setEditingTextId] = useState<string | null>(null);
-  const [onboardingDismissed, setOnboardingDismissed] = useState(false);
 
   // Camera Table Scanner + Cinematic Real->Virtual Crossfade + Before/After Drill Grade
-  const [scannerOpen, setScannerOpen] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(() => window.location.hash.startsWith('#photo='));
   const [scannerDrillMode, setScannerDrillMode] = useState(false);
+  const openScanner = useCallback(() => {
+    setScannerDrillMode(false);
+    setScannerOpen(true);
+  }, []);
   const [scanOverlayUrl, setScanOverlayUrl] = useState<string | null>(null);
   const [scanOverlayOpacity, setScanOverlayOpacity] = useState(0);
   const [scanOverlayAnimated, setScanOverlayAnimated] = useState(false);
@@ -279,6 +281,7 @@ export default function App() {
   const scanCollapseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeFrame = frames[activeFrameIndex] ?? frames[0];
+  const editingBall = activeFrame.balls.find(b => b.id === editId);
   const displayBalls = useMemo(
     () => (replaySim ? replaySim.finalBalls : activeFrame.balls),
     [activeFrame.balls, replaySim]
@@ -289,6 +292,10 @@ export default function App() {
   const effectiveTableSizeId: TableSizeId =
     activeDrill && prefs.tableSizeId === '12ft-snooker' ? '8ft' : prefs.tableSizeId;
   const isSnooker = TABLE_SIZES[effectiveTableSizeId].isSnooker;
+
+  const game = isSnooker ? 'snooker' : prefs.game && prefs.game !== 'snooker' ? prefs.game : '8-ball';
+  const activePick = pick === null ? null : pick && freeBall(pick, activeFrame.balls) ? pick
+    : palette(game).find(p => freeBall(p, activeFrame.balls)) ?? null;
 
   const notify = useCallback((message: string) => {
     setToastMsg(message);
@@ -301,26 +308,19 @@ export default function App() {
   }, [toastMsg]);
 
   useEffect(() => {
-    savePrefs(prefs);
-  }, [prefs]);
+    if (!shared) savePrefs(prefs);
+  }, [prefs, shared]);
 
+  // A received link or a drill never replaces the owner's work in progress.
   useEffect(() => {
-    const shared = decodeShareHash(window.location.hash);
-    if (shared) {
-      setTitle(shared.title || 'Shared Shot');
-      setFrames(shared.frames);
-      setActiveFrameIndex(0);
-      setPrefs((p) => ({
-        ...p,
-        tableSizeId: shared.tableSizeId || p.tableSizeId,
-        tableBrandId: shared.tableBrandId || p.tableBrandId,
-        clothColorId: shared.clothColorId || p.clothColorId,
-        clothSpeedId: shared.clothSpeedId || p.clothSpeedId,
-        ballStyleId: shared.ballStyleId || p.ballStyleId,
-      }));
-      notify(`Loaded shared diagram: "${shared.title || 'Shared Shot'}"`);
-    }
-  }, [notify]);
+    if (shared || activeDrill || isTableInteracting || isDraggingTableBall) return;
+    saveDraft({
+      title, frames, index: activeFrameIndex, game, tableSizeId: effectiveTableSizeId,
+      tableBrandId: prefs.tableBrandId, clothColorId: prefs.clothColorId,
+      clothSpeedId: prefs.clothSpeedId, ballStyleId: prefs.ballStyleId,
+    });
+  }, [activeDrill, activeFrameIndex, effectiveTableSizeId, frames, game, isDraggingTableBall,
+      isTableInteracting, prefs, shared, title]);
 
   useEffect(() => {
     return () => {
@@ -635,14 +635,6 @@ export default function App() {
         setSelectedAnnotationId(null);
         return;
       }
-      if (e.key === 'Escape') {
-        clearReplay();
-        setToolMode('move');
-        setSelectedAnnotationId(null);
-        setPendingTextPoint(null);
-        setEditingTextId(null);
-        setSpinPadOpen(false);
-      }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -651,7 +643,7 @@ export default function App() {
   // ---------- Ball Operations ----------
 
   const handleBallPlace = useCallback(
-    (ballType: BallType, targetFelt: FeltPoint) => {
+    (ballType: BallType, targetFelt: FeltPoint, groupOnly = false) => {
       clearReplay();
       pushUndo();
       updateActiveFrame((f) => {
@@ -679,6 +671,7 @@ export default function App() {
             {
               id: `${ballType}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
               ballType,
+              ...(groupOnly && { groupOnly }),
               u: resolved.u,
               v: resolved.v,
             },
@@ -814,9 +807,8 @@ export default function App() {
     (mode: ToolMode, defaultColor?: string, defaultStyle?: StrokeStyle) => {
       clearReplay();
       setToolMode(mode);
-      if (mode !== 'move') {
-        setOnboardingDismissed(true);
-      }
+      setRackOpen(false);
+      setSelectedAnnotationId(null);
       if (mode !== 'move' && mode !== 'shoot') {
         lastDrawToolRef.current = mode;
       }
@@ -825,33 +817,14 @@ export default function App() {
         setDrawColor(defaultColor);
       }
       if (defaultStyle) setDrawStrokeStyle(defaultStyle);
-      if (mode !== 'move' && mode !== 'curve') setSelectedAnnotationId(null);
 
       if (mode === 'shoot') {
         preloadPoolAudio();
         const currBalls = framesRef.current[activeIdxRef.current]?.balls ?? [];
-        const hasCue = currBalls.some((b) => b.ballType === 'cue');
-        if (!hasCue) {
-          // Auto-place cue ball on head spot so Shoot mode is instantly usable (undoable!)
-          const placed = resolveBallPlaceFelt({ u: 0.25, v: 0.5 }, currBalls, effectiveTableSizeId);
-          if (placed) {
-            pushUndo();
-            const cueBall: PlacedBall = {
-              id: `cue-${Date.now()}`,
-              ballType: 'cue',
-              u: placed.u,
-              v: placed.v,
-            };
-            const nextBalls = [...currBalls, cueBall];
-            updateActiveFrame((f) => ({ ...f, balls: nextBalls }));
-            initSmartAim(nextBalls);
-            return;
-          }
-        }
         initSmartAim(currBalls);
       }
     },
-    [clearReplay, effectiveTableSizeId, initSmartAim, pushUndo, updateActiveFrame]
+    [clearReplay, initSmartAim]
   );
 
   const handlePlaceCueBall = useCallback(() => {
@@ -1230,7 +1203,6 @@ export default function App() {
       // Default straight into Shoot mode so the cue is in hand ready to aim & shoot!
       preloadPoolAudio();
       setToolMode('shoot');
-      setToolDiscOpen(false);
       setRackOpen(false);
       initSmartAim(sanitized, undefined, targetSize);
     },
@@ -1244,13 +1216,16 @@ export default function App() {
   const handleRandomLayout = useCallback(() => {
     const size = effectiveTableSizeId;
     const current = activeFrame.balls.map((b) => b.ballType);
-    const layout =
-      current.length >= 2 ? scatterBalls(size, current) : generateRandomLayout(size, 8);
+    const layout = current.length >= 2
+      ? scatterBalls(size, current).map((b,i) => ({ ...b, groupOnly: activeFrame.balls[i]?.groupOnly }))
+      : generateRandomLayout(size, 8, game === '9-ball' ? 9 : game === '10-ball' ? 10 : 15);
     handleApplyRack('Random Spread', layout, size);
-  }, [activeFrame.balls, effectiveTableSizeId, handleApplyRack]);
+  }, [activeFrame.balls, effectiveTableSizeId, game, handleApplyRack]);
 
   const handleQuickRack = useCallback(
     (preset: QuickRackPreset) => {
+      setPick(undefined);
+      setPrefs(p => ({ ...p, game: preset }));
       if (preset === 'snooker') {
         handleApplyRack('Full Snooker Setup', generateSnookerRack(), '12ft-snooker');
         notify('Racked 12ft Snooker table');
@@ -1388,21 +1363,12 @@ export default function App() {
         setActiveDrill(null);
         setDrillScanGrade(null);
         setTitle('Scanned Table');
-        if (openInShootMode && !sanitized.some((b) => b.ballType === 'cue')) {
-          const spot = resolveBallPlaceFelt({ u: 0.25, v: 0.5 }, sanitized, sizeForImport);
-          if (spot) {
-            sanitized = [
-              ...sanitized,
-              { id: `cue-${Date.now()}`, ballType: 'cue', u: spot.u, v: spot.v },
-            ];
-          }
-        }
+        setPick(null);
         setFrames([{ ...createEmptyFrame('Shot 1'), balls: sanitized }]);
         setActiveFrameIndex(0);
         setSelectedAnnotationId(null);
         if (openInShootMode) {
           setToolMode('shoot');
-          setToolDiscOpen(false);
           setRackOpen(false);
           initSmartAim(sanitized);
           notify(`Table mapped: ${sanitized.length} balls · Aim & tap SHOOT`);
@@ -1508,6 +1474,7 @@ export default function App() {
       const resolvedFrames = getResolvedFramesForSave();
       const item: SavedDiagram = {
         id: `saved-${Date.now()}`,
+        game,
         name,
         frames: resolvedFrames,
         tableSizeId: effectiveTableSizeId,
@@ -1532,6 +1499,7 @@ export default function App() {
       clearReplay,
       effectiveTableSizeId,
       getResolvedFramesForSave,
+      game,
       notify,
       prefs.ballStyleId,
       prefs.clothColorId,
@@ -1544,8 +1512,10 @@ export default function App() {
   );
 
   const handleLoadDiagram = useCallback(
-    (item: SavedDiagram) => {
+    (item: Omit<SavedDiagram, 'id' | 'updatedAt'>) => {
       clearReplay();
+      setPick(undefined);
+      setScanOverlayUrl(null);
       pushUndo();
       setActiveDrill(null);
       setTitle(item.name);
@@ -1554,6 +1524,7 @@ export default function App() {
       setPrefs((p) => ({
         ...p,
         tableSizeId: item.tableSizeId,
+        game: item.game ?? '8-ball',
         tableBrandId: item.tableBrandId ?? p.tableBrandId,
         clothColorId: item.clothColorId,
         clothSpeedId: item.clothSpeedId ?? p.clothSpeedId,
@@ -1574,12 +1545,11 @@ export default function App() {
     [savedDiagrams]
   );
 
-  const handleExportPng = useCallback(async () => {
+  const makeDiagram = useCallback(async () => {
     const svg = tableRef.current?.getSvgElement();
-    if (!svg) return;
+    if (!svg) throw new Error('No table');
     const pocketVariant = pocketArtVariantFor(effectiveTableSizeId);
-    try {
-      await exportDiagramToPng({
+    return renderDiagram({
         svgElement: svg,
         clothSrc: TABLE_ASSET_SRCS.cloth,
         railsSrc: TABLE_ASSET_SRCS.rails,
@@ -1596,10 +1566,6 @@ export default function App() {
         frameLabel: frames.length > 1 || activeDrill ? activeFrame.label : undefined,
         cueTip: activeFrame.cueTip,
       });
-      notify('Exported high-res PNG diagram');
-    } catch {
-      notify('Could not export PNG');
-    }
   }, [
     activeDrill,
     activeFrame.cueTip,
@@ -1612,34 +1578,32 @@ export default function App() {
     title,
   ]);
 
-  const handleCopyShareLink = useCallback(async () => {
+  const handleExportPng = async () => {
     try {
-      const hash = encodeShareHash({
-        title,
-        frames: getResolvedFramesForSave(),
-        tableSizeId: effectiveTableSizeId,
-        tableBrandId: prefs.tableBrandId,
-        clothColorId: prefs.clothColorId,
-        clothSpeedId: prefs.clothSpeedId,
-        ballStyleId: prefs.ballStyleId,
-      });
-      const url = `${window.location.origin}${window.location.pathname}${hash}`;
-      window.history.replaceState(window.history.state, '', hash);
-      await navigator.clipboard.writeText(url);
-      notify('Shareable shot link copied!');
+      downloadFile(await diagramPng(await makeDiagram(), title));
     } catch {
-      notify('URL updated — copy from address bar');
+      notify('Could not export image');
     }
-  }, [
-    effectiveTableSizeId,
-    getResolvedFramesForSave,
-    notify,
-    prefs.ballStyleId,
-    prefs.clothColorId,
-    prefs.clothSpeedId,
-    prefs.tableBrandId,
-    title,
-  ]);
+  };
+
+  const getShotLink = () => {
+    const hash = encodeShareHash({
+      title, frames: getResolvedFramesForSave(), tableSizeId: effectiveTableSizeId, game,
+      tableBrandId: prefs.tableBrandId, clothColorId: prefs.clothColorId,
+      clothSpeedId: prefs.clothSpeedId, ballStyleId: prefs.ballStyleId,
+    });
+    return window.location.origin + window.location.pathname + hash;
+  };
+
+  const handleCopyShareLink = async () => {
+    try {
+      await navigator.clipboard.writeText(getShotLink());
+      notify('Shot link copied');
+    } catch {
+      setDrawerOpen(false);
+      setPanel('share');
+    }
+  };
 
   const handleChangeTableSize = useCallback(
     (size: TableSizeId) => {
@@ -1676,13 +1640,19 @@ export default function App() {
     setPrefs((p) => ({ ...p, ballStyleId }));
   }, []);
 
+  const openedFromShare = useRef(false);
   const openDrawer = (tab: DrawerTab) => {
-    setOnboardingDismissed(true);
+    openedFromShare.current = panel === 'share';
+    setPanel(null);
     setDrawerTab(tab);
     setDrawerOpen(true);
   };
 
   const currentDrillStep = activeDrill ? activeDrill.steps[drillStepIndex] ?? activeDrill.steps[0] : null;
+  const projection = useMemo(() => ({
+    balls: activeFrame.balls, size: effectiveTableSizeId,
+    annotations: currentDrillStep && showDrillGuide ? [...currentDrillStep.guideAnnotations, ...activeFrame.annotations] : activeFrame.annotations,
+  }), [activeFrame, currentDrillStep, effectiveTableSizeId, showDrillGuide]);
   const activeBallTypes = activeFrame.balls.map((b) => b.ballType);
   const currentDrillProg = activeDrill
     ? drillProgress[activeDrill.id] ?? { made: 0, missed: 0, streak: 0, bestStreak: 0 }
@@ -1705,6 +1675,7 @@ export default function App() {
   const fullscreen = useFullscreen();
   const installPrompt = useInstallPrompt();
   const appUpdate = useAppUpdateChecker();
+  useBackDismiss(appUpdate.updateAvailable && !appUpdate.isUpdating, appUpdate.dismissUpdate, BACK_PRIORITY.fullViewPanel + 5);
 
   // Whenever the user drops a cue ball (or closes the Ball Tray) in Shoot mode with no aim set yet,
   // line up the cue cleanly at the nearest object ball automatically.
@@ -1715,28 +1686,21 @@ export default function App() {
     }
   }, [activeFrame.balls, aimTargetFelt, initSmartAim, rackOpen, toolMode]);
 
-  // Bottom dock: drop labels uniformly (never "active label only" which resized the bar on every mode tap!)
-  const dockRowRef = useRef<HTMLDivElement>(null);
-  const dockSqueeze = useFitLevel(
-    dockRowRef,
-    2,
-    `${shortLandscape}|${hudHidden}|${String(activeFrame.balls.length).length}`
-  );
-
   // Android Back: step out of whatever is open instead of leaving the app.
   useBackDismiss(Boolean(activeDrill), handleExitDrill, BACK_PRIORITY.mode);
   useBackDismiss(
     toolMode !== 'move',
     () => {
       handleSelectTool('move');
-      setToolDiscOpen(false);
     },
     BACK_PRIORITY.mode
   );
   useBackDismiss(hudHidden, () => setHudHidden(false), BACK_PRIORITY.mode);
-  useBackDismiss(drawerOpen, () => setDrawerOpen(false));
-  useBackDismiss(radialWheelOpen, () => setRadialWheelOpen(false));
-  useBackDismiss(toolDiscOpen, () => setToolDiscOpen(false));
+  useBackDismiss(drawerOpen, () => { setDrawerOpen(false); if (drawerTab === 'saved' && openedFromShare.current) setPanel('share'); else openWheel('menu'); });
+  useBackDismiss(replaySim !== null, clearReplay, BACK_PRIORITY.mode + 1);
+  useBackDismiss(rackOpen, () => setRackOpen(false));
+  useBackDismiss(shotListOpen, () => setShotListOpen(false));
+  useBackDismiss(!!selectedAnnotationId, () => setSelectedAnnotationId(null), BACK_PRIORITY.mode + 2);
   useBackDismiss(spinPadOpen, () => setSpinPadOpen(false));
   useBackDismiss(pendingTextPoint !== null, () => {
     setPendingTextPoint(null);
@@ -1754,33 +1718,6 @@ export default function App() {
   const toggleSpinPad = useCallback(() => {
     if (performance.now() - spinDismissedAtRef.current < 400) return;
     setSpinPadOpen((v) => !v);
-  }, []);
-
-  const dismissOrbHints = useCallback(() => {
-    setOrbHints((h) => (h && h.phase === 'show' ? { ...h, phase: 'fade' } : h));
-    setTimeout(() => setOrbHints(null), 320);
-  }, []);
-
-  useEffect(() => {
-    let fadeTimer: ReturnType<typeof setTimeout> | undefined;
-    let doneTimer: ReturnType<typeof setTimeout> | undefined;
-    const startTimer = setTimeout(() => {
-      // Desktop has labelled header buttons; the cue is for the icon-only phone dock
-      if (window.innerWidth >= 768) return;
-      const ids = claimOrbHints();
-      if (ids.length === 0) return;
-      setOrbHints({ ids, phase: 'show' });
-      fadeTimer = setTimeout(
-        () => setOrbHints((h) => (h ? { ...h, phase: 'fade' } : h)),
-        4500
-      );
-      doneTimer = setTimeout(() => setOrbHints(null), 4850);
-    }, 700);
-    return () => {
-      clearTimeout(startTimer);
-      if (fadeTimer) clearTimeout(fadeTimer);
-      if (doneTimer) clearTimeout(doneTimer);
-    };
   }, []);
 
   // Mid-drag the stack briefly changes shape (the "return to rack" zone); never resize the table then
@@ -1844,12 +1781,14 @@ export default function App() {
     };
   }, [rackWanted, replayPanelOpen, scanSliderOpen, shotListOpen, spinPadOpen]);
 
-  const undoRowHidden = toolDiscOpen || radialWheelOpen || hudAutoFaded || orbHints !== null;
+  useBackDismiss(scanSliderOpen, () => setScanSliderExpanded(false));
+  useBackDismiss(replayPanelOpen, () => setShotPanelCollapsed(true));
 
   // Previous / next shot: steps of the loaded drill, otherwise frames of the play-by-play
   const stepperCount = activeDrill ? activeDrill.steps.length : frames.length;
   const stepperIndex = activeDrill ? drillStepIndex : activeFrameIndex;
   const handleSelectFrame = (i: number) => {
+    setShotListOpen(false);
     clearReplay();
     setActiveFrameIndex(i);
     setSelectedAnnotationId(null);
@@ -1998,35 +1937,12 @@ export default function App() {
     >
       {/* FULL-BLEED EDGE-TO-EDGE POOL TABLE STAGE (100% viewport!) */}
       <main
-        onPointerDownCapture={(e) => {
-          if (
-            !onboardingDismissed &&
-            !(e.target as HTMLElement).closest('[data-onboarding-card]')
-          ) {
-            setOnboardingDismissed(true);
-          }
-          if (orbHints) dismissOrbHints();
+        style={hudHidden ? { padding: 4 } : {
+          paddingTop: 'calc(env(safe-area-inset-top) + ' + ((shortLandscape ? 44 : 56) + (activeDrill ? 42 : 0)) + 'px)',
+          paddingBottom: shotStacked && bottomStackHeight > 0 ? bottomStackHeight + 4 :
+            'calc(max(7px, env(safe-area-inset-bottom)) + ' + (shortLandscape ? 58 : 134) + 'px)',
         }}
-        style={
-          shotStacked && !hudHidden && bottomStackHeight > 0
-            ? { paddingBottom: bottomStackHeight + 6 }
-            : undefined
-        }
-        className={`absolute inset-0 z-0 transition-[padding] duration-200 ${
-          hudHidden
-            ? 'p-1'
-            : `${
-                activeDrill
-                  ? 'pt-[calc(max(0.4rem,env(safe-area-inset-top))+42px)] md:pt-[84px]'
-                  : 'pt-[max(0.375rem,env(safe-area-inset-top))] md:pt-[52px]'
-              } ${
-                shotStacked
-                  ? 'pb-[166px] md:pb-[176px]'
-                  : shortLandscape
-                    ? 'pb-[106px] md:pb-[72px]'
-                    : 'pb-[76px] md:pb-[72px]'
-              }`
-        }`}
+        className="absolute inset-0 z-0"
       >
         <TableCanvas
           ref={tableRef}
@@ -2049,6 +1965,16 @@ export default function App() {
           selectedAnnotationId={selectedAnnotationId}
           isOverRemoveZone={isOverRemoveZone}
           allowDirectBallDrag={rackOpen}
+          onBallTap={toolMode === 'move' && !rackOpen && !hudHidden && !shotListOpen ? setEditId : undefined}
+          onPlaceTap={toolMode === 'move' && activePick && !rackOpen && !hudHidden && !shotListOpen &&
+            !activeDrill && !scanSliderOpen && !spinPadOpen ? (pt) => {
+              const type = freeBall(activePick, activeFrame.balls);
+              if (!type) return;
+              const grouped = activePick === 'solid' || activePick === 'stripe';
+              handleBallPlace(type, pt, grouped);
+              tapFeedback();
+              if (!grouped && activePick !== 'red') setPick(undefined);
+            } : undefined}
           aimTargetFelt={aimTargetFelt}
           cueTip={activeFrame.cueTip}
           liveSimPreview={liveSimPreview}
@@ -2086,351 +2012,17 @@ export default function App() {
           onInteractingChange={setIsTableInteracting}
         />
 
-        {/* Intuitive Empty-Table Start Screen (replaces stranded blank Move mode!) */}
-        {activeFrame.balls.length === 0 &&
-          activeFrame.annotations.length === 0 &&
-          !activeDrill &&
-          toolMode !== 'shoot' &&
-          !hudHidden &&
-          !onboardingDismissed && (
-            <div
-              data-onboarding-card
-              className="pointer-events-none absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-10 w-[min(340px,92%)] flex flex-col items-center gap-2.5"
-            >
-              <div className="pointer-events-auto relative w-full px-3.5 py-3.5 rounded-2xl bg-zinc-950/86 border border-white/15 backdrop-blur-xl text-center shadow-2xl space-y-2.5">
-                <button
-                  type="button"
-                  data-testid="onboard-dismiss"
-                  aria-label="Dismiss starter tips"
-                  onClick={() => setOnboardingDismissed(true)}
-                  className="absolute top-2 right-2 w-7 h-7 rounded-lg hover:bg-white/10 text-zinc-400 hover:text-white flex items-center justify-center transition-colors"
-                >
-                  <X className="w-4 h-4" />
-                </button>
-                <div className="px-6">
-                  <div className="font-display text-[22px] leading-none font-semibold text-emerald-100">
-                    Start on the table
-                  </div>
-                  <p className="text-[11.5px] text-zinc-400 mt-1">
-                    Rack balls, deal a random spread, practice a drill, or scan a real table
-                  </p>
-                </div>
-
-                {/* Primary 2-col Action Grid */}
-                <div className="grid grid-cols-2 gap-1.5 text-left">
-                  <button
-                    type="button"
-                    data-testid="onboard-8ball"
-                    onClick={() => {
-                      setOnboardingDismissed(true);
-                      handleQuickRack('8-ball');
-                    }}
-                    className="h-11 px-3 rounded-xl bg-emerald-300 hover:bg-emerald-200 active:scale-[0.98] text-zinc-950 text-xs font-bold flex items-center gap-2 shadow-md transition-all"
-                  >
-                    <LayoutGrid className="w-4 h-4 flex-shrink-0" />
-                    <span className="truncate">8-Ball Rack</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="onboard-random"
-                    onClick={() => {
-                      setOnboardingDismissed(true);
-                      handleRandomLayout();
-                    }}
-                    className="h-11 px-3 rounded-xl bg-amber-400/22 hover:bg-amber-400/32 active:scale-[0.98] border border-amber-300/55 text-amber-100 text-xs font-bold flex items-center gap-2 shadow-md transition-all"
-                  >
-                    <Dices className="w-5 h-5 text-amber-300 flex-shrink-0" />
-                    <span className="truncate">Random Spread</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="onboard-balls"
-                    onClick={() => {
-                      setOnboardingDismissed(true);
-                      setToolMode('shoot');
-                      setToolDiscOpen(false);
-                      setRackOpen(true);
-                    }}
-                    className="h-10 px-3 rounded-xl bg-zinc-900/90 hover:bg-zinc-800 active:scale-[0.98] border border-white/12 text-zinc-100 text-xs font-semibold flex items-center gap-2 transition-all"
-                  >
-                    <span className="flex items-center -space-x-1 flex-shrink-0">
-                      <span className="w-3 h-3 rounded-full bg-[#faf7ef] border border-zinc-400/60 inline-block" />
-                      <span className="w-3 h-3 rounded-full bg-zinc-900 border border-white/40 text-[7px] font-extrabold text-white flex items-center justify-center">
-                        8
-                      </span>
-                    </span>
-                    <span className="truncate">Place Balls</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="onboard-drill"
-                    onClick={() => {
-                      setOnboardingDismissed(true);
-                      openDrawer('drills');
-                    }}
-                    className="h-10 px-3 rounded-xl bg-sky-500/18 hover:bg-sky-500/28 active:scale-[0.98] border border-sky-400/45 text-sky-100 text-xs font-semibold flex items-center gap-2 transition-all"
-                  >
-                    <Target className="w-4 h-4 text-sky-300 flex-shrink-0" />
-                    <span className="truncate">Try a Drill</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="onboard-map"
-                    onClick={() => {
-                      setOnboardingDismissed(true);
-                      handleLaunchAr('simulate');
-                    }}
-                    className="h-10 px-3 rounded-xl bg-felt-500/20 hover:bg-felt-500/32 active:scale-[0.98] border border-felt-400/50 text-felt-100 text-xs font-semibold flex items-center gap-2 transition-all"
-                  >
-                    <ScanLine className="w-4 h-4 text-felt-300 flex-shrink-0" />
-                    <span className="truncate">AR Map Table</span>
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="onboard-photo"
-                    onClick={() => {
-                      setOnboardingDismissed(true);
-                      setScannerDrillMode(false);
-                      setScannerOpen(true);
-                    }}
-                    className="h-10 px-3 rounded-xl bg-zinc-900/90 hover:bg-zinc-800 active:scale-[0.98] border border-white/12 text-zinc-100 text-xs font-semibold flex items-center gap-2 transition-all"
-                  >
-                    <ImageIcon className="w-4 h-4 text-amber-300 flex-shrink-0" />
-                    <span className="truncate">Import Photo</span>
-                  </button>
-                </div>
-
-                <button
-                  type="button"
-                  data-testid="onboard-draw"
-                  onClick={() => {
-                    setOnboardingDismissed(true);
-                    handleSelectTool('object-line', '#fbbf24', 'solid');
-                  }}
-                  className="w-full h-9 px-3 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-zinc-300 hover:text-white text-[11.5px] font-semibold flex items-center justify-center gap-1.5 transition-colors"
-                >
-                  <Pencil className="w-3.5 h-3.5 text-sky-300" />
-                  <span>Or jump straight into Drawing Mode</span>
-                </button>
-              </div>
-              {installPrompt.canInstall && (
-                <button
-                  type="button"
-                  data-testid="install-app-button"
-                  onClick={installPrompt.install}
-                  className="pointer-events-auto h-9 px-3.5 rounded-full bg-emerald-500 hover:bg-emerald-400 active:scale-95 text-zinc-950 text-xs font-bold flex items-center gap-1.5 shadow-xl transition-all"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  Install: always full screen
-                </button>
-              )}
-            </div>
-          )}
+        {!hudHidden && !hasTableContent && !rackOpen && !hudAutoFaded && toolMode === 'move' && activePick && (
+          <div className="tg-start" style={{marginTop:shortLandscape ? -8 : -38}}>
+            <PlusCircle size={28} strokeWidth={1.5} />
+            <span>Tap the felt to place {activePick === 'cue' ? 'the cue ball' : pickLabel(activePick)}</span>
+          </div>
+        )}
       </main>
 
-      {/* FLOATING MINIMAL TRANSLUCENT TOP BAR */}
-      {!hudHidden && (
-        <header
-          className={`hidden md:block fixed top-0 inset-x-0 z-30 px-4 pt-[max(0.4rem,env(safe-area-inset-top))] pointer-events-none transition-opacity duration-150 ${
-            hudAutoFaded ? 'opacity-15' : 'opacity-100'
-          }`}
-        >
-          {/* Wide screens only: phones get the whole height for the table and keep these
-              controls in the strip above the dock. */}
-          <div className="mx-auto max-w-6xl flex items-center justify-end gap-2">
-            {/* Play-by-play shot strip */}
-            {!activeDrill && (
-              <div className={`${frames.length > 1 ? 'flex' : 'hidden lg:flex'} mr-auto pointer-events-auto`}>
-                <SceneStrip
-                  frames={frames}
-                  activeIndex={activeFrameIndex}
-                  onSelectFrame={handleSelectFrame}
-                  onAddNextFrame={handleAddNextFrame}
-                  onDeleteFrame={handleDeleteFrame}
-                />
-              </div>
-            )}
-
-            {/* Right Translucent Utility Capsule (Ultra-clean 3 icons on phones; rich desktop shortcuts!) */}
-            <div className="pointer-events-auto flex items-center gap-0.5 sm:gap-1 p-1 rounded-2xl bg-zinc-950/78 border border-white/12 backdrop-blur-xl shadow-xl">
-              <button
-                type="button"
-                onClick={handleUndo}
-                disabled={undoStack.length === 0}
-                title="Undo (Ctrl+Z)"
-                aria-label="Undo"
-                className="hidden md:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
-              >
-                <Undo2 className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleRedo}
-                disabled={redoStack.length === 0}
-                title="Redo (Ctrl+Shift+Z)"
-                aria-label="Redo"
-                className="hidden md:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10 disabled:opacity-30 disabled:pointer-events-none"
-              >
-                <Redo2 className="w-4 h-4" />
-              </button>
-
-              {/* Desktop quick-access buttons (on mobile these live inside the Magic Radial Wheel!) */}
-              <button
-                type="button"
-                data-testid="scan-table-button"
-                onClick={() => {
-                  setScannerDrillMode(false);
-                  setScannerOpen(true);
-                }}
-                title="Scan Real Table Photo (Camera → Virtual)"
-                aria-label="Scan table photo"
-                className="hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium text-sky-300 hover:text-white hover:bg-sky-500/20 transition-colors"
-              >
-                <Camera className="w-3.5 h-3.5" />
-                <span>Scan</span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="ar-spot-button"
-                onClick={() => handleLaunchAr(activeDrill ? 'drill' : 'spot')}
-                title="Cast this table onto a real pool table in AR"
-                aria-label="Cast to AR"
-                className="hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium text-felt-300 hover:text-white hover:bg-felt-500/20 transition-colors"
-              >
-                <ScanEye className="w-3.5 h-3.5" />
-                <span>{hasTableContent ? 'Cast AR' : 'AR'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => openDrawer('drills')}
-                title="Drills Library"
-                aria-label="Drills Library"
-                className={`hidden md:flex h-7 px-2 rounded-xl items-center gap-1 text-xs font-medium transition-colors ${
-                  activeDrill
-                    ? 'bg-emerald-500/20 text-emerald-300'
-                    : 'text-zinc-300 hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Target className="w-3.5 h-3.5" />
-                <span>Drills</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setPrefs((p) => ({ ...p, showDiamondGrid: !p.showDiamondGrid }))}
-                title="Toggle 8×4 Diamond Grid"
-                aria-label="Toggle diamond grid"
-                className={`hidden lg:flex w-8 h-7 rounded-xl items-center justify-center transition-colors ${
-                  prefs.showDiamondGrid
-                    ? 'bg-sky-500/20 text-sky-300'
-                    : 'text-zinc-300 hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Grid3X3 className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => openDrawer('table')}
-                title="Table Brand, Cloth Color, Size & Ball Style"
-                aria-label="Table appearance"
-                className="hidden md:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10"
-              >
-                <Palette className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setIsPortrait((v) => !v)}
-                title={isPortrait ? 'Switch to Landscape' : 'Switch to Portrait'}
-                aria-label="Rotate table"
-                className="hidden lg:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10"
-              >
-                <RotateCw className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleClearAll}
-                disabled={activeFrame.balls.length === 0 && activeFrame.annotations.length === 0 && !scanOverlayUrl}
-                title="Clear table & markups"
-                aria-label="Clear table"
-                className="hidden md:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-rose-300 hover:bg-rose-500/15 disabled:opacity-30 disabled:pointer-events-none"
-              >
-                <Trash2 className="w-4 h-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleExportPng}
-                title="Export high-res PNG"
-                aria-label="Export PNG"
-                className="hidden lg:flex w-8 h-7 rounded-xl items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10"
-              >
-                <Download className="w-4 h-4" />
-              </button>
-
-              {fullscreen.available && (
-                <button
-                  type="button"
-                  data-testid="fullscreen-button"
-                  onClick={fullscreen.toggle}
-                  title={fullscreen.active ? 'Exit full screen' : 'Full screen'}
-                  aria-label={fullscreen.active ? 'Exit full screen' : 'Full screen'}
-                  className={`w-8 h-7 rounded-xl flex items-center justify-center hover:bg-white/10 ${
-                    fullscreen.active ? 'text-emerald-300' : 'text-zinc-300 hover:text-white'
-                  }`}
-                >
-                  {fullscreen.active ? (
-                    <Minimize className="w-3.5 h-3.5" />
-                  ) : (
-                    <Maximize className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => {
-                  setRadialWheelOpen(false);
-                  setToolDiscOpen(false);
-                  setHudHidden(true);
-                }}
-                title="Focus Mode (Hide all controls)"
-                aria-label="Hide HUD"
-                className="w-8 h-7 rounded-xl flex items-center justify-center text-zinc-300 hover:text-white hover:bg-white/10"
-              >
-                <EyeOff className="w-3.5 h-3.5" />
-              </button>
-
-              <button
-                type="button"
-                data-testid="top-save-button"
-                onClick={() => openDrawer('saved')}
-                title={hasTableContent ? 'Save, Load & Share' : 'Saved Layouts & Library'}
-                aria-label={hasTableContent ? 'Save and share' : 'Saved layouts and library'}
-                className={`h-7 px-2.5 rounded-xl flex items-center gap-1.5 text-xs font-semibold transition-colors ${
-                  hasTableContent
-                    ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-200 border border-emerald-400/45'
-                    : 'bg-white/5 hover:bg-white/12 text-zinc-300 hover:text-white border border-white/10'
-                }`}
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Save</span>
-                {hasTableContent && (
-                  <span
-                    className="w-1.5 h-1.5 rounded-full bg-emerald-400 flex-shrink-0"
-                    aria-hidden="true"
-                  />
-                )}
-              </button>
-            </div>
-          </div>
-        </header>
-      )}
+      {!hudHidden && <TopBar game={game} size={effectiveTableSizeId} onGame={() => setPanel('game')}
+        undo={undoStack.length ? handleUndo : undefined} redo={redoStack.length ? handleRedo : undefined}
+        onShare={() => setPanel('share')} onScan={openScanner} faded={hudAutoFaded} />}
 
       {/* Collapsible Tap-Away Drill Coaching Pill & Popover (mounted outside header stacking context!) */}
       {activeDrill && !hudHidden && (
@@ -2480,7 +2072,7 @@ export default function App() {
       {/* Smart Zoom Pill — ONLY appears when zoomed in (>102%) so zero clutter at 100%! */}
       {zoomLevel > 1.02 && !hudHidden && (
         <div
-          className={`fixed ${activeDrill ? 'top-12' : 'top-[max(0.5rem,env(safe-area-inset-top))]'} md:top-12 right-2.5 sm:right-4 z-30 flex items-center gap-1 p-1 rounded-xl bg-zinc-950/85 border border-white/12 backdrop-blur-xl shadow-lg transition-opacity duration-150 ${
+          className={`fixed ${activeDrill ? 'top-24' : 'top-[calc(env(safe-area-inset-top)+56px)]'} right-2.5 sm:right-4 z-30 flex items-center gap-1 p-1 rounded-xl bg-zinc-950/85 border border-white/12 backdrop-blur-xl shadow-lg transition-opacity duration-150 ${
             hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
           }`}
         >
@@ -2517,7 +2109,7 @@ export default function App() {
         scanSliderExpanded ? (
           <div
             data-popover="scan"
-            className="fixed top-[max(0.5rem,env(safe-area-inset-top))] md:top-12 left-2.5 sm:left-4 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-zinc-950/92 border border-sky-400/45 backdrop-blur-xl shadow-xl"
+            className="fixed top-[calc(env(safe-area-inset-top)+56px)] left-2.5 sm:left-4 z-30 flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-zinc-950/92 border border-sky-400/45 backdrop-blur-xl shadow-xl"
           >
             <span className="text-[10.5px] font-semibold text-zinc-400 whitespace-nowrap">
               Virtual
@@ -2568,7 +2160,7 @@ export default function App() {
           </div>
         ) : (
           <div
-            className={`fixed top-[max(0.5rem,env(safe-area-inset-top))] md:top-12 left-2.5 sm:left-4 z-30 flex items-center gap-1 p-1 rounded-full bg-zinc-950/88 border border-sky-400/40 backdrop-blur-xl shadow-lg transition-opacity duration-150 ${
+            className={`fixed top-[calc(env(safe-area-inset-top)+56px)] left-2.5 sm:left-4 z-30 flex items-center gap-1 p-1 rounded-full bg-zinc-950/88 border border-sky-400/40 backdrop-blur-xl shadow-lg transition-opacity duration-150 ${
               hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
             }`}
           >
@@ -2609,7 +2201,7 @@ export default function App() {
           <button
             type="button"
             onClick={() => setSpinPadOpen(true)}
-            className={`fixed top-[max(0.5rem,env(safe-area-inset-top))] md:top-12 left-2.5 sm:left-4 z-30 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-950/85 hover:bg-zinc-900 border border-white/15 backdrop-blur-xl shadow-lg transition-opacity duration-150 ${
+            className={`fixed top-[calc(env(safe-area-inset-top)+56px)] left-2.5 sm:left-4 z-30 flex items-center gap-2 px-2.5 py-1.5 rounded-xl bg-zinc-950/85 hover:bg-zinc-900 border border-white/15 backdrop-blur-xl shadow-lg transition-opacity duration-150 ${
               hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
             }`}
           >
@@ -2738,7 +2330,7 @@ export default function App() {
       {!hudHidden && (
         <div
           ref={bottomStackRef}
-          className="fixed bottom-0 inset-x-0 z-30 pointer-events-none pb-[max(0.45rem,env(safe-area-inset-bottom))] flex flex-col items-center gap-1.5"
+          className="tg-bottom fixed bottom-0 inset-x-0 z-30 pointer-events-none flex flex-col items-center gap-1.5"
         >
           {/* Compact Floating Markup Selection Pill (works in Move AND Draw modes!) */}
           {selectedAnnotation && !isDraggingTableBall && toolMode !== 'shoot' && (
@@ -2862,7 +2454,7 @@ export default function App() {
                 closing={rackClosing}
                 activeBallTypes={activeBallTypes}
                 ballStyleId={prefs.ballStyleId}
-                isSnooker={isSnooker}
+                game={game}
                 isDraggingTableBall={isDraggingTableBall}
                 isOverRemoveZone={isOverRemoveZone}
                 removeZoneRef={removeZoneRef}
@@ -2881,7 +2473,7 @@ export default function App() {
 
           {/* Every shot of the play-by-play, opened from the stepper's counter */}
           {shotListOpen && !activeDrill && !isDraggingTableBall && (
-            <div data-popover="shots" className="md:hidden pointer-events-auto max-w-full px-2">
+            <div data-popover="shots" className="pointer-events-auto max-w-full px-2">
               <SceneStrip
                 frames={frames}
                 activeIndex={activeFrameIndex}
@@ -2892,341 +2484,105 @@ export default function App() {
             </div>
           )}
 
-          {/* Phone utility strip: Save · Cast AR · Clear · Hide | previous / next shot | Undo · Redo.
-              It lies over the table's end rail (never the cloth), so it costs the table no height.
-              Fades with the rest of the HUD but keeps its space. */}
-          {!isDraggingTableBall && !shotInline && !(shotStacked && replaySim !== null && shotPanelCollapsed) && (
-            <div
-              data-popover="rack shot shots"
-              data-testid="utility-strip"
-              aria-hidden={undoRowHidden}
-              className={`md:hidden max-w-full px-1.5 flex items-center justify-center gap-1 transition-opacity duration-150 ${
-                undoRowHidden ? 'opacity-0 pointer-events-none' : 'opacity-100 pointer-events-auto'
-              }`}
-            >
-              <div className="h-10 flex items-stretch rounded-xl border border-zinc-600 bg-zinc-950/90 shadow-lg overflow-hidden">
-                <button
-                  type="button"
-                  data-testid="strip-save-button"
-                  onClick={() => openDrawer('saved')}
-                  tabIndex={undoRowHidden ? -1 : undefined}
-                  title={hasTableContent ? 'Save, load and share' : 'Saved layouts'}
-                  aria-label={hasTableContent ? 'Save this layout' : 'Saved layouts'}
-                  className="relative w-9 flex items-center justify-center text-zinc-100 active:bg-zinc-800"
-                >
-                  <Save className="w-[18px] h-[18px]" />
-                  {hasTableContent && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-amber-400"
-                    />
-                  )}
-                </button>
-                {hasTableContent && (
-                  <button
-                    type="button"
-                    data-testid="strip-ar-cast-button"
-                    onClick={() => handleLaunchAr(activeDrill ? 'drill' : 'spot')}
-                    tabIndex={undoRowHidden ? -1 : undefined}
-                    title="Cast this layout onto a real table in AR"
-                    aria-label="Cast layout to AR"
-                    className="w-9 border-l border-zinc-700 flex items-center justify-center text-felt-300 active:bg-zinc-800"
-                  >
-                    <ScanEye className="w-[18px] h-[18px]" />
-                  </button>
-                )}
-                {hasTableContent && (
-                  <button
-                    type="button"
-                    data-testid="strip-clear-button"
-                    onClick={handleClearAll}
-                    tabIndex={undoRowHidden ? -1 : undefined}
-                    title="Clear table & markups"
-                    aria-label="Clear table"
-                    className="w-9 border-l border-zinc-700 flex items-center justify-center text-rose-300 active:bg-zinc-800"
-                  >
-                    <Trash2 className="w-[17px] h-[17px]" />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  data-testid="strip-hide-button"
-                  onClick={() => {
-                    setRadialWheelOpen(false);
-                    setToolDiscOpen(false);
-                    setHudHidden(true);
-                  }}
-                  tabIndex={undoRowHidden ? -1 : undefined}
-                  title="Hide the controls"
-                  aria-label="Hide the controls"
-                  className="w-9 border-l border-zinc-700 flex items-center justify-center text-zinc-300 active:bg-zinc-800"
-                >
-                  <EyeOff className="w-[17px] h-[17px]" />
-                </button>
-              </div>
-
-              <ShotStepper
-                index={stepperIndex}
-                count={stepperCount}
-                noun={activeDrill ? 'Step' : 'Shot'}
-                onPrev={() => handleStepShot(-1)}
-                onNext={() => handleStepShot(1)}
-                onAdd={activeDrill ? undefined : handleAddShotFromHere}
-                onOpenList={
-                  !activeDrill && frames.length > 1 ? () => setShotListOpen((v) => !v) : undefined
-                }
-                listOpen={shotListOpen}
-              />
-
-              <div className="h-10 flex items-stretch rounded-xl border border-zinc-600 bg-zinc-950/90 shadow-lg overflow-hidden">
-                <button
-                  type="button"
-                  data-testid="lower-undo-button"
-                  onClick={handleUndo}
-                  disabled={undoStack.length === 0}
-                  tabIndex={undoRowHidden ? -1 : undefined}
-                  title="Undo"
-                  aria-label="Undo"
-                  className="w-10 flex items-center justify-center text-zinc-100 active:bg-zinc-800 disabled:text-zinc-600"
-                >
-                  <Undo2 className="w-[19px] h-[19px] stroke-[2.3]" />
-                </button>
-                <button
-                  type="button"
-                  data-testid="lower-redo-button"
-                  onClick={handleRedo}
-                  disabled={redoStack.length === 0}
-                  tabIndex={undoRowHidden ? -1 : undefined}
-                  title="Redo"
-                  aria-label="Redo"
-                  className="w-10 border-l border-zinc-700 flex items-center justify-center text-zinc-100 active:bg-zinc-800 disabled:text-zinc-600"
-                >
-                  <Redo2 className="w-[19px] h-[19px] stroke-[2.3]" />
-                </button>
-              </div>
+          {!activeDrill && stepperCount > 1 && !isDraggingTableBall && !selectedAnnotation && (
+            <div data-popover="shots" className="pointer-events-auto">
+              <ShotStepper index={stepperIndex} count={stepperCount} noun="Shot"
+                onPrev={() => handleStepShot(-1)} onNext={() => handleStepShot(1)} onAdd={handleAddShotFromHere}
+                onOpenList={() => setShotListOpen(v => !v)} listOpen={shotListOpen} />
             </div>
           )}
-
-          {/* Twin-Thumb Dock: [ToolRadialDisc] · [Balls | Move | Shoot | Draw] · [RadialNavWheel] */}
-          <div
-            ref={dockRowRef}
-            data-testid="thumb-dock"
-            data-popover="rack shot"
-            className={`w-full flex items-center justify-between gap-1.5 sm:gap-2 ${
-              shortLandscape
-                ? 'pl-[max(0.5rem,env(safe-area-inset-left))] pr-[max(0.5rem,env(safe-area-inset-right))]'
-                : 'max-w-xl px-2 sm:px-4'
-            }`}
-          >
-            {/* Left Thumb: Radial Tool Disc (zero felt obstruction!) */}
-            {!shotInline && (
-              <div className="pointer-events-auto flex-shrink-0">
-                <ToolRadialDisc
-                  open={toolDiscOpen}
-                  hint={orbHints?.ids.includes('tools') ? orbHints.phase : null}
-                  onOpenChange={(next) => {
-                    setToolDiscOpen(next);
-                    if (next) {
-                      markOrbOpened('tools');
-                      dismissOrbHints();
-                      setOnboardingDismissed(true);
-                      setRadialWheelOpen(false);
-                      if (window.innerWidth < 768) setRackOpen(false);
-                    }
-                  }}
-                  hidden={hudAutoFaded}
-                  compact={shortLandscape}
-                  toolMode={toolMode}
-                  drawColor={drawColor}
-                  drawStrokeStyle={drawStrokeStyle}
-                  drawArrowEnd={drawArrowEnd}
-                  curveBendPreset={curveBendPreset}
-                  snapEnabled={prefs.snapEnabled}
-                  annotationCount={activeFrame.annotations.length}
-                  onSelectTool={(mode, color, style) => {
-                    handleSelectTool(mode, color, style);
-                    if (window.innerWidth < 768 && mode !== 'move') {
-                      setRackOpen(false);
-                    }
-                  }}
-                  onChangeColor={handleChangeDrawColor}
-                  onChangeStrokeStyle={setDrawStrokeStyle}
-                  onToggleArrowEnd={() => setDrawArrowEnd((v) => !v)}
-                  onChangeCurveBendPreset={handleChangeCurveBendPreset}
-                  onToggleSnap={() => setPrefs((p) => ({ ...p, snapEnabled: !p.snapEnabled }))}
-                  onClearAnnotations={handleClearAnnotations}
-                />
-              </div>
+          <div className="tg-toolbar" style={{ opacity: hudAutoFaded ? .25 : 1 }}>
+            {!isDraggingTableBall && !rackPresent && !selectedAnnotation && (
+              toolMode === 'move' ? <BallPicks game={game} balls={activeFrame.balls} pick={activePick}
+                onPick={setPick} onNumbers={() => setRackOpen(true)} style={prefs.ballStyleId} /> :
+              isDrawToolActive ? <InkPicks mode={toolMode} color={drawColor} onTool={handleSelectTool}
+                onMore={() => openWheel('ink')} /> :
+              shotInline ? <div className="tg-inline">{renderShotLab(true)}</div> : null
             )}
-
-            {/* Center: Segmented Glass Pill (Balls | Shoot · Draw · Hand) */}
-            <div
-              className={`pointer-events-auto flex-shrink-0 h-11 p-1 rounded-2xl bg-zinc-950/82 border border-white/12 backdrop-blur-xl shadow-xl flex items-center gap-0.5 transition-opacity duration-150 ${
-                hudAutoFaded ? 'opacity-15 pointer-events-none' : 'opacity-100'
-              }`}
-            >
-              {!shotInline && (
-                <>
-                  <button
-                    type="button"
-                    data-testid="toggle-rack-button"
-                    onClick={() => {
-                      setOnboardingDismissed(true);
-                      setToolDiscOpen(false);
-                      setRackOpen((v) => !v);
-                    }}
-                    className={`h-9 px-2 sm:px-2.5 rounded-xl text-[11px] sm:text-xs font-bold flex items-center gap-1 transition-colors ${
-                      rackOpen
-                        ? 'bg-emerald-500/22 text-emerald-200 ring-1 ring-emerald-400/45'
-                        : 'text-zinc-300 hover:text-white hover:bg-white/10'
-                    }`}
-                  >
-                    <span className="flex items-center -space-x-1.5 flex-shrink-0">
-                      <span className="w-3 h-3 rounded-full bg-[#faf7ef] border border-zinc-400/60 shadow-sm inline-block" />
-                      <span className="w-3 h-3 rounded-full bg-zinc-900 border border-white/40 text-[7px] font-extrabold text-white flex items-center justify-center">
-                        8
-                      </span>
-                    </span>
-                    {dockSqueeze < 1 && <span>Balls</span>}
-                    {activeFrame.balls.length > 0 && (
-                      <span className="px-1 py-0.5 rounded-full bg-white/10 text-[9.5px] font-bold tabular-nums text-zinc-200">
-                        {activeFrame.balls.length}
-                      </span>
-                    )}
-                  </button>
-                  <div className="w-px h-5 bg-white/10 mx-0.5 flex-shrink-0" />
-                </>
-              )}
-
-              <button
-                type="button"
-                data-testid="dock-mode-shoot"
-                onClick={() => {
-                  if (toolMode === 'shoot' && rackOpen) {
-                    setRackOpen(false);
-                    return;
-                  }
-                  if (toolMode === 'shoot' && replaySim !== null && shotStacked) {
-                    setShotPanelCollapsed((v) => !v);
-                    return;
-                  }
-                  handleSelectTool('shoot');
-                  setToolDiscOpen(false);
-                  setRackOpen(false);
-                }}
-                className={`h-9 rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors ${
-                  shortLandscape || dockSqueeze >= 2 ? 'w-9 px-0' : 'w-[68px] sm:w-[76px] px-1.5'
-                } ${
-                  toolMode === 'shoot'
-                    ? 'bg-amber-400 text-zinc-950 shadow-sm'
-                    : 'text-zinc-300 hover:text-amber-200 hover:bg-white/10'
-                }`}
-              >
-                <CueIcon className="w-3.5 h-3.5 flex-shrink-0" />
-                <span className={shortLandscape || dockSqueeze >= 2 ? 'hidden' : ''}>Shoot</span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="dock-mode-draw"
-                onClick={() => {
-                  if (!isDrawToolActive) {
-                    const lastTool = lastDrawToolRef.current;
-                    handleSelectTool(lastTool);
-                    if (window.innerWidth < 768) setRackOpen(false);
-                  } else {
-                    setToolDiscOpen((v) => {
-                      const next = !v;
-                      if (next) {
-                        setRadialWheelOpen(false);
-                        if (window.innerWidth < 768) setRackOpen(false);
-                      }
-                      return next;
-                    });
-                  }
-                }}
-                className={`h-9 rounded-xl text-[11px] sm:text-xs font-bold flex items-center justify-center gap-1 transition-colors ${
-                  shortLandscape || dockSqueeze >= 2 ? 'w-9 px-0' : 'w-[68px] sm:w-[76px] px-1.5'
-                } ${
-                  isDrawToolActive || toolDiscOpen
-                    ? 'bg-sky-500 text-zinc-950 shadow-sm'
-                    : 'text-zinc-300 hover:text-sky-200 hover:bg-white/10'
-                }`}
-              >
-                <Pencil className="w-3.5 h-3.5 flex-shrink-0" />
-                <span className={shortLandscape || dockSqueeze >= 2 ? 'hidden' : ''}>Draw</span>
-              </button>
-
-              <button
-                type="button"
-                data-testid="dock-mode-move"
-                aria-label="Move balls & pan (Hand)"
-                title="Move balls & pan (Hand)"
-                onClick={() => {
-                  handleSelectTool('move');
-                  setToolDiscOpen(false);
-                }}
-                className={`h-9 w-9 rounded-xl flex items-center justify-center transition-colors ${
-                  toolMode === 'move'
-                    ? 'bg-emerald-500 text-zinc-950 shadow-sm'
-                    : 'text-zinc-300 hover:text-white hover:bg-white/10'
-                }`}
-              >
-                <Hand className="w-4 h-4 flex-shrink-0" />
-              </button>
-            </div>
-
-            {/* Sideways phone: the whole Shot Lab lives in this one row */}
-            {shotInline && (
-              <div
-                className={`pointer-events-auto flex-1 min-w-0 transition-opacity duration-150 ${
-                  isTableInteracting ? 'opacity-20 pointer-events-none' : 'opacity-100'
-                }`}
-              >
-                {renderShotLab(true)}
-              </div>
-            )}
-
-            {/* Right Thumb: Tangent Magic Radial Command Wheel Hub Orb */}
-            <div className="pointer-events-auto flex-shrink-0">
-              <RadialNavWheel
-                open={radialWheelOpen}
-                hint={orbHints?.ids.includes('nav') ? orbHints.phase : null}
-                onOpenChange={(next) => {
-                  setRadialWheelOpen(next);
-                  if (next) {
-                    markOrbOpened('nav');
-                    dismissOrbHints();
-                    setOnboardingDismissed(true);
-                    setToolDiscOpen(false);
-                  }
-                }}
-                hidden={hudAutoFaded}
-                compact={shortLandscape}
-                activeDrill={Boolean(activeDrill)}
-                showDiamondGrid={prefs.showDiamondGrid}
-                isPortrait={isPortrait}
-                canClear={activeFrame.balls.length > 0 || activeFrame.annotations.length > 0 || Boolean(scanOverlayUrl)}
-                onLaunchAr={handleLaunchAr}
-                onOpenPhotoScanner={() => {
-                  setScannerDrillMode(false);
-                  setScannerOpen(true);
-                }}
-                onOpenDrills={() => openDrawer('drills')}
-                onOpenTableStyle={() => openDrawer('table')}
-                onOpenSaveShare={() => openDrawer('saved')}
-                onAddShotFrame={handleAddNextFrame}
-                onToggleGrid={() =>
-                  setPrefs((p) => ({ ...p, showDiamondGrid: !p.showDiamondGrid }))
-                }
-                onToggleRotate={() => setIsPortrait((v) => !v)}
-                onExportPng={handleExportPng}
-                onClearAll={handleClearAll}
-              />
-            </div>
+            <Dock mode={toolMode}
+              onBalls={() => {
+                if (toolMode === 'move' && !rackOpen && !selectedAnnotation) setPick(activePick ? null : undefined);
+                else setPick(undefined);
+                handleSelectTool('move');
+              }}
+              onDraw={() => {
+                if (isDrawToolActive) openWheel('ink');
+                else handleSelectTool(lastDrawToolRef.current);
+              }}
+              onMenu={pointer => openWheel('menu', pointer)}
+              onInk={pointer => openWheel('ink', pointer)}
+              onShoot={() => handleSelectTool(toolMode === 'shoot' ? 'move' : 'shoot')}
+              onSetup={() => handleLaunchAr('spot')} />
           </div>
         </div>
       )}
+
+      {editingBall && <BallEditor ball={editingBall} balls={activeFrame.balls} game={game} style={prefs.ballStyleId}
+        onEdit={balls => { pushUndo(); updateActiveFrame(f => ({...f, balls})); setEditId(null); }}
+        onRemove={() => { handleBallRemove(editingBall.id); setEditId(null); }} onClose={() => setEditId(null)} />}
+
+      {panel === 'game' && <Sheet title="Choose a game" onClose={() => setPanel(null)}>
+        <div className="grid gap-1.5">
+          {(Object.keys(games) as Game[]).map(id => <Action key={id} icon={<GameBall game={id} />} active={game === id}
+            onClick={() => {
+              const targetSize = id === 'snooker' ? '12ft-snooker' : isSnooker ? '8ft' : effectiveTableSizeId;
+              if (targetSize !== effectiveTableSizeId) handleChangeTableSize(targetSize);
+              setPrefs(p => ({ ...p, game: id }));
+              setPick(undefined);
+              handleSelectTool('move');
+              setPanel(null);
+            }}>{games[id]}{id === '8-ball' && <small>Solids and stripes</small>}{id === 'custom' && <small>All 15 numbered balls</small>}</Action>)}
+        </div>
+        <p>Table size</p>
+        <div className="tg-switch">{(Object.keys(TABLE_SIZES) as TableSizeId[]).map(size =>
+          <button key={size} aria-pressed={size === effectiveTableSizeId} onClick={() => {
+            handleChangeTableSize(size);
+            setPick(undefined);
+          }}>{TABLE_SIZES[size].shortLabel}</button>)}</div>
+      </Sheet>}
+
+      {panel === 'ink' && <InkSettings pointer={wheelPointer.current} onClose={() => setPanel(null)}
+          mode={toolMode} color={drawColor} onColor={handleChangeDrawColor}
+          stroke={drawStrokeStyle} onStroke={setDrawStrokeStyle} arrow={drawArrowEnd}
+          toggleArrow={() => setDrawArrowEnd(v => !v)} curve={curveBendPreset} onCurve={handleChangeCurveBendPreset}
+          snap={prefs.snapEnabled} toggleSnap={() => setPrefs(p => ({ ...p, snapEnabled: !p.snapEnabled }))}
+          onClear={activeFrame.annotations.length ? () => { handleClearAnnotations(); setPanel(null); } : undefined}
+          onTool={(...args) => { handleSelectTool(...args); setPanel(null); }} />}
+
+      <RemoteControl layout={projection} />
+      {panel === 'project' && <ProjectionView onClose={() => setPanel(null)} onBack={() => openWheel('menu')} layout={projection} />}
+
+      {panel === 'share' && <ShareShot title={title} link={getShotLink()} annotations={activeFrame.annotations}
+        makeDiagram={makeDiagram} onClose={() => setPanel(null)} onSave={() => openDrawer('saved')} />}
+
+      {panel === 'menu' && <ThumbWheel title="Tangent" pointer={wheelPointer.current}
+        onClose={() => setPanel(null)} items={[
+          { label:'My shots', icon:<Library />, color:'#fcb949', select:() => openDrawer('saved') },
+          { label:'Drills', icon:<Target />, color:'#63bcff', select:() => openDrawer('drills') },
+          { label:'Live drill', icon:<Camera />, color:'#60deb4', select:() => { setPanel(null); handleLaunchAr('drill'); } },
+          { label:'Project', icon:<Projector />, color:'#be9aff', select:() => setPanel('project') },
+          { label:'Table style', icon:<Palette />, color:'#ff8095', select:() => openDrawer('table') },
+          { label:'Add shot', icon:<Layers />, color:'#ff9955', select:() => { setPanel(null); handleAddShotFromHere(); } },
+          { label:'Grid', icon:<Grid3X3 />, color:'#96e6cf', active:prefs.showDiamondGrid,
+            select:() => { setPanel(null); setPrefs(p => ({...p, showDiamondGrid: !p.showDiamondGrid})); } },
+          { label:'Rotate', icon:<RotateCw />, color:'#9dc5ff', select:() => { setPanel(null); setIsPortrait(v => !v); } },
+          { label:'More', icon:<Settings2 />, color:'#f3e6ce', select:() => setPanel('view') },
+        ]} />}
+      {panel === 'view' && <Sheet title="Table controls" onClose={() => setPanel(null)} onBack={() => openWheel('menu')}>
+        <ImportShotLink onLoad={shot => {
+          handleLoadDiagram({ ...shot, name:shot.title });
+          setPanel(null);
+        }} />
+        <div className="grid gap-1.5">
+          <Action icon={<EyeOff />} onClick={() => { setPanel(null); setHudHidden(true); }}>Hide tools</Action>
+          {fullscreen.available && <Action icon={fullscreen.active ? <Minimize /> : <Maximize />}
+            onClick={() => { setPanel(null); fullscreen.toggle(); }}>{fullscreen.active ? 'Exit full screen' : 'Full screen'}</Action>}
+          {installPrompt.canInstall && <Action icon={<Download />} onClick={() => { setPanel(null); installPrompt.install(); }}>Install app</Action>}
+          <Action icon={<Trash2 />} disabled={!hasTableContent && !scanOverlayUrl} onClick={() => {
+            setPanel(null); handleClearAll(); setPick(undefined); handleSelectTool('move');
+          }}>Clear table</Action>
+        </div>
+      </Sheet>}
 
       {/* Unified Library & Table Customization Drawer */}
       <StudioDrawer
@@ -3249,7 +2605,7 @@ export default function App() {
         drillProgress={drillProgress}
         onClose={() => setDrawerOpen(false)}
         onSelectDrill={handleSelectDrill}
-        onApplyRack={handleApplyRack}
+        onApplyRack={handleQuickRack}
         onRandomLayout={handleRandomLayout}
         onClearAll={handleClearAll}
         onSaveDiagram={handleSaveDiagram}
@@ -3270,18 +2626,21 @@ export default function App() {
       {/* Camera Photo -> Virtual Table Scanner Modal */}
       <TableScannerModal
         open={scannerOpen}
+        game={game}
         tableSizeId={effectiveTableSizeId}
         ballStyleId={prefs.ballStyleId}
         activeDrillName={activeDrill?.name ?? null}
         activeDrillStep={currentDrillStep}
         isDrillAfterShotMode={scannerDrillMode}
         onClose={() => setScannerOpen(false)}
+        onLiveCamera={() => { setScannerOpen(false); handleLaunchAr('capture'); }}
         onImport={handleScannerImport}
       />
 
       {/* Unified Full-Screen Live 3D AR Experience (WebXR 6-DoF + Camera Vision + Simulator) */}
       <ArSpotterModal
         ref={arSpotterRef}
+        game={game}
         balls={activeFrame.balls}
         annotations={
           currentDrillStep && showDrillGuide
@@ -3293,15 +2652,14 @@ export default function App() {
         activeDrill={activeDrill}
         activeDrillStepIndex={drillStepIndex}
         onImportSnapshot={handleArSnapshotImport}
+        onBack={intent => { if (intent === 'capture') openScanner(); }}
         onSelectDrillFromAr={handleSelectDrill}
         onSyncVirtualBalls={(nextBalls) => {
+          pushUndo();
           const sanitized = sanitizeAllBalls(nextBalls, effectiveTableSizeId);
           updateActiveFrame((f) => ({ ...f, balls: sanitized }));
         }}
-        onOpenPhotoScanner={() => {
-          setScannerDrillMode(false);
-          setScannerOpen(true);
-        }}
+        onOpenPhotoScanner={openScanner}
       />
 
       {appUpdate.updateAvailable && (
@@ -3310,6 +2668,7 @@ export default function App() {
           aria-modal="true"
           aria-label="New version available"
           data-testid="app-update-modal"
+          onClick={e => { if (e.target === e.currentTarget && !appUpdate.isUpdating) appUpdate.dismissUpdate(); }}
           className="fixed inset-0 z-[95] flex items-center justify-center bg-black/75 backdrop-blur-sm px-4"
         >
           <div className="w-full max-w-xs rounded-2xl bg-zinc-950 border border-felt-400/55 shadow-2xl p-5 text-center space-y-4">

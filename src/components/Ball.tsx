@@ -4,6 +4,7 @@ import type { BallStyleId, BallType } from '@/types/tangent';
 interface BallProps {
   ballType: BallType;
   radius: number;
+  groupOnly?: boolean;
   ballStyle?: BallStyleId;
   counterRotateDeg?: number;
   isDragging?: boolean;
@@ -53,6 +54,7 @@ const NUMBER_DISC_WHITE = '#FCFBF7';
 export default function Ball({
   ballType,
   radius,
+  groupOnly = false,
   ballStyle = 'classic',
   counterRotateDeg = 0,
   isDragging = false,
@@ -74,7 +76,7 @@ export default function Ball({
 
   const palette = ballStyle === 'tv-pro' ? TV_PRO_COLORS : CLASSIC_COLORS;
   const isMinimal = ballStyle === 'minimal';
-  const fillColor = isCue ? (isMinimal ? '#FFFFFF' : IVORY_BASE) : palette[normalizedType] || '#141416';
+  const fillColor = isCue ? (isMinimal ? '#FFFFFF' : IVORY_BASE) : groupOnly ? (isStripe ? '#1561b6' : '#d52e32') : palette[normalizedType] || '#141416';
 
   const numberDiscRadius = radius * (isMinimal ? 0.5 : 0.44);
   const stripeHalfHeight = radius * 0.62;
@@ -162,7 +164,7 @@ export default function Ball({
         )}
 
         {/* Pool numbered balls (Snooker balls are unnumbered pure solids) */}
-        {!isCue && !isSnookerBall && (
+        {!groupOnly && !isCue && !isSnookerBall && (
           <>
             <circle
               cx="0"

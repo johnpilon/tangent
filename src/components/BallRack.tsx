@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Dices, Trash2, X } from 'lucide-react';
-import type { BallStyleId, BallType } from '@/types/tangent';
+import type { BallStyleId, BallType, Game } from '@/types/tangent';
 import Ball from './Ball';
 
 export type QuickRackPreset = '8-ball' | '9-ball' | '10-ball' | 'snooker';
@@ -37,7 +37,7 @@ interface RackDragState {
 interface BallRackProps {
   activeBallTypes: readonly BallType[];
   ballStyleId: BallStyleId;
-  isSnooker?: boolean;
+  game: Game;
   isDraggingTableBall: boolean;
   isOverRemoveZone: boolean;
   floating?: boolean;
@@ -66,7 +66,7 @@ interface BallRackProps {
 export default function BallRack({
   activeBallTypes,
   ballStyleId,
-  isSnooker = false,
+  game,
   isDraggingTableBall,
   isOverRemoveZone,
   floating = false,
@@ -84,7 +84,8 @@ export default function BallRack({
 }: BallRackProps) {
   const activeSet = new Set(activeBallTypes);
   const redCountOnTable = activeBallTypes.filter((t) => t === 'red').length;
-  const rackBalls = isSnooker ? SNOOKER_BALLS : POOL_BALLS;
+  const rackBalls = game === 'snooker' ? SNOOKER_BALLS :
+    POOL_BALLS.slice(0, game === '9-ball' ? 10 : game === '10-ball' ? 11 : 16);
   const dragRef = useRef<RackDragState | null>(null);
   const [diceRolls, setDiceRolls] = useState(0);
   // The entrance flare plays once per open, never again when the tray re-renders
@@ -246,28 +247,6 @@ export default function BallRack({
                 closing ? 'tg-rack-out' : playIntro ? 'tg-rack-in' : ''
               }`}
             >
-              {/* One-shot entrance flare: emerald edge glow + a glass sheen sweeping across */}
-              {playIntro && (
-                <>
-                  <span
-                    aria-hidden="true"
-                    className="tg-glow-fade pointer-events-none absolute inset-0 z-10 rounded-2xl"
-                    style={{
-                      boxShadow:
-                        'inset 0 0 0 1px rgba(220,207,169,0.6), inset 0 0 26px rgba(220,207,169,0.24)',
-                    }}
-                  />
-                  <span
-                    aria-hidden="true"
-                    className="tg-sheen pointer-events-none absolute inset-y-0 left-0 z-10 w-1/3"
-                    style={{
-                      background:
-                        'linear-gradient(90deg, transparent, rgba(167,243,208,0.2), rgba(255,255,255,0.14), transparent)',
-                    }}
-                  />
-                </>
-              )}
-              {/* Inline Tray Bar: Prominent Random Dice + 1-Tap Quick Rack Chips + Clear + Close */}
               {(onRandomize || onQuickRack || onClearAll || onClose) && (
                 <div className="flex items-center justify-between gap-1.5 px-2 py-1.5 border-b border-white/10 bg-zinc-900/55">
                   <div className="flex items-center gap-1 min-w-0 flex-wrap">
@@ -287,7 +266,7 @@ export default function BallRack({
                           className="w-4 h-4 transition-transform duration-300 ease-out"
                           style={{ transform: `rotate(${diceRolls * 180}deg)` }}
                         />
-                        <span>Random</span>
+                        <span className="hidden sm:inline">Random</span>
                       </button>
                     )}
                     {onQuickRack &&
@@ -297,7 +276,7 @@ export default function BallRack({
                           type="button"
                           data-testid={`quick-rack-${item.id}`}
                           onClick={() => onQuickRack(item.id)}
-                          className="h-8 px-2 rounded-xl bg-zinc-900 hover:bg-emerald-500 hover:text-zinc-950 border border-white/10 text-[10.5px] font-bold text-zinc-200 whitespace-nowrap transition-colors"
+                          className="h-8 px-1.5 sm:px-2 rounded-xl bg-zinc-900 hover:bg-emerald-500 hover:text-zinc-950 border border-white/10 text-[10.5px] font-bold text-zinc-200 whitespace-nowrap transition-colors"
                         >
                           {item.label}
                         </button>

@@ -124,12 +124,45 @@ function onPopState(e: { state: unknown }) {
   if (histDepth > stack.length) scheduleSettle();
 }
 
+function dismissTop() {
+  unwindBackStackTo(stack.length - 1);
+  scheduleSettle();
+}
+
+// Browser tabs have their own edge navigation via popstate. Installed iOS
+// apps lack the browser chrome. Reserve only the leading edge of an open layer.
+function installStandaloneSwipe() {
+  if (!window.navigator || !(window.navigator as Navigator & { standalone?: boolean }).standalone) return;
+  let swipe: { pointer: number; x: number; y: number; top: BackEntry } | null = null;
+  window.addEventListener('pointerdown', e => {
+    if (e.pointerType !== 'touch' || !e.isPrimary || e.clientX > 18 || !stack.length) return;
+    swipe = { pointer: e.pointerId, x: e.clientX, y: e.clientY, top: stack[stack.length-1] };
+    e.stopPropagation();
+  }, true);
+  window.addEventListener('pointerup', e => {
+    if (swipe?.pointer !== e.pointerId) return;
+    const { x, y, top } = swipe;
+    swipe = null;
+    if (stack[stack.length-1] === top && e.clientX - x > Math.max(60, 2 * Math.abs(e.clientY - y))) {
+      e.preventDefault();
+      dismissTop();
+    }
+  }, true);
+  window.addEventListener('pointercancel', () => { swipe = null; });
+}
+
 function ensureListening() {
   if (listening || typeof window === 'undefined') return;
   listening = true;
   // After a reload the page can start on one of our old entries.
   histDepth = depthOfState(window.history.state);
+  installStandaloneSwipe();
   window.addEventListener('popstate', onPopState);
+  window.addEventListener('keydown', e => {
+    if (e.key !== 'Escape' || e.defaultPrevented || !stack.length) return;
+    e.preventDefault();
+    dismissTop();
+  });
   if (histDepth > 0) scheduleSettle();
 }
 

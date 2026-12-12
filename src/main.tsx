@@ -1,6 +1,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { display, Receiver } from './components/ProjectionLink';
 import '@fontsource/barlow/latin-400.css';
 import '@fontsource/barlow/latin-500.css';
 import '@fontsource/barlow/latin-600.css';
@@ -16,9 +17,9 @@ import railsPng from './assets/tables/brunswick-rails.png';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    {display ? <Receiver /> : <App />}
   </StrictMode>
 );
 
 dismissSplash([clothPng, railsPng]);
-registerOfflineWorker();
+if (!display && !new URLSearchParams(location.search).has('remote')) registerOfflineWorker();

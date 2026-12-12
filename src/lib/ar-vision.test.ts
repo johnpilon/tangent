@@ -1070,6 +1070,17 @@ describe('AR vision: a lone 15-ball and identity-aware homing', () => {
     }
   });
 
+  it('matches a quick solid to any low ball but rejects a stripe on that spot', () => {
+    const pixels = new Uint8ClampedArray(W * H * 4);
+    const targets: PlacedBall[] = [{ id: 'low', ballType: '1', groupOnly: true, u: 0.5, v: 0.5 }];
+    const check = (ballType: '7' | '15') =>
+      verifyTargetsByDetection(pixels, W, H, pose, targets, {
+        detections: [{ u: 0.5, v: 0.5, ballType }], requiredLockFrames: 1,
+      }).balls[0].status;
+    expect(check('7')).toBe('locked');
+    expect(check('15')).toBe('wrong-ball');
+  });
+
   it('accepts a 39 mm offset in relaxed mode and keeps guiding in league mode', () => {
     const targets: PlacedBall[] = [{ id: 'c', ballType: 'cue', u: 0.5, v: 0.5 }];
     const pixels = new Uint8ClampedArray(W * H * 4);

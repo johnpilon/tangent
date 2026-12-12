@@ -1,4 +1,5 @@
 import type { BallType, ClothColorId, FeltPoint, PlacedBall, TableSizeId } from '@/types/tangent';
+import { groupOf } from './game';
 import { BALL_META, getBallLabel, TABLE_SIZES } from './table-spec';
 import {
   projectBallAR,
@@ -2487,6 +2488,12 @@ export function getIdentityMismatch(det: ArDetectionLike, targetType: BallType):
   return 80;
 }
 
+function targetMismatch(det: ArDetectionLike, target: PlacedBall) {
+  if (target.groupOnly && det.ballType)
+    return groupOf(det.ballType) === groupOf(target.ballType) ? 0 : 80;
+  return getIdentityMismatch(det, target.ballType);
+}
+
 function isHardMismatch(cost: number): boolean {
   return cost >= AR_HARD_MISMATCH_COST;
 }
@@ -2539,7 +2546,7 @@ export function verifyTargetsByDetection(
   onSpot.sort((a, b) => a.mm - b.mm);
   for (const pr of onSpot) {
     if (detOfTarget[pr.t] >= 0 || usedDet.has(pr.d)) continue;
-    const mismatch = getIdentityMismatch(detections[pr.d], targetBalls[pr.t].ballType);
+    const mismatch = targetMismatch(detections[pr.d], targetBalls[pr.t]);
     if (isHardMismatch(mismatch)) {
       // Unless that ball's own spot is also right here (two targets overlapping), it's the
       // wrong ball on this spot
@@ -2547,7 +2554,7 @@ export function verifyTargetsByDetection(
         (other, ot) =>
           ot !== pr.t &&
           detOfTarget[ot] < 0 &&
-          !isHardMismatch(getIdentityMismatch(detections[pr.d], other.ballType)) &&
+          !isHardMismatch(targetMismatch(detections[pr.d], other)) &&
           mmBetween(detections[pr.d], other) <= onSpotMm
       );
       if (ownSpotHere) continue;
@@ -2567,12 +2574,12 @@ export function verifyTargetsByDetection(
       const mm = mmBetween(det, target);
       const rangeMm = (det.ballType ? AR_IDENTITY_HOMING_RANGE_M : AR_HOMING_RANGE_M) * 1000;
       if (mm > rangeMm) return;
-      const mismatch = getIdentityMismatch(det, target.ballType);
+      const mismatch = targetMismatch(det, target);
       const hard = isHardMismatch(mismatch);
       if (hard && mm > WRONG_BALL_REACH_MM) return;
       let score = mm;
       if (det.ballType) {
-        if (det.ballType === target.ballType) score -= 350;
+        if (mismatch === 0) score -= 350;
         else if (hard) score += 3000; // only when no compatible ball is anywhere
         else if (mismatch > 0) score += mismatch < AR_SOFT_MATCH_COST ? 150 : 300;
       }
@@ -2659,7 +2666,7 @@ export function verifyTargetsByDetection(
         status: 'wrong-ball',
         justLocked: false,
         nudgeText: null,
-        colorWarning: `Found ${found} · place ${getBallLabel(target.ballType)} here`,
+        colorWarning: `Found ${found} · place ${target.groupOnly ? groupOf(target.ballType) : getBallLabel(target.ballType)} here`,
         nextMemory: {
           locked: false,
           inRangeFrames: 0,
@@ -2683,7 +2690,7 @@ export function verifyTargetsByDetection(
       nudgeText: locked
         ? 'Locked ✓'
         : det.ballType
-          ? `${getBallLabel(target.ballType)} ${arrowText}`
+          ? `${target.groupOnly ? groupOf(target.ballType) : getBallLabel(target.ballType)} ${arrowText}`
           : arrowText,
       nextMemory: {
         locked,

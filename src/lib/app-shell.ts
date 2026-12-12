@@ -32,44 +32,8 @@ export function isStandaloneDisplay(): boolean {
   );
 }
 
-const FULLSCREEN_PREF_KEY = 'tangent.fullscreen';
-
-/** The user pressed "exit full screen" themselves: do not put them back in on the next visit */
-function fullscreenOptedOut(): boolean {
-  try {
-    return window.localStorage.getItem(FULLSCREEN_PREF_KEY) === 'off';
-  } catch {
-    return false;
-  }
-}
-
-function rememberFullscreenChoice(wanted: boolean): void {
-  try {
-    if (wanted) window.localStorage.removeItem(FULLSCREEN_PREF_KEY);
-    else window.localStorage.setItem(FULLSCREEN_PREF_KEY, 'off');
-  } catch {
-    /* private mode: the choice just lasts for this visit */
-  }
-}
-
-/** A phone or tablet: the finger is the pointer */
-function isTouchFirstDevice(): boolean {
-  return (
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(pointer: coarse)').matches
-  );
-}
-
-/**
- * Browser full screen (hides the address bar and system bars on Android).
- * `available` is false where the browser cannot do it (iPhone Safari) or when
- * the app already runs without browser bars from the home screen.
- *
- * On a phone it is the default: browsers only allow full screen in answer to a
- * touch, so the app goes full screen on the first tap. Leaving it with the
- * button is remembered, and the app then stays out until the button is used again.
- */
+// Fullscreen requires an explicit choice so the first tap keeps its intended
+// effect, including browser navigation and permission to launch immersive AR.
 export function useFullscreen(): {
   available: boolean;
   active: boolean;
@@ -92,36 +56,10 @@ export function useFullscreen(): {
     return () => document.removeEventListener('fullscreenchange', onChange);
   }, []);
 
-  // Full screen by default on phones: enter on the first touch of this visit
-  useEffect(() => {
-    if (!available || !isTouchFirstDevice() || fullscreenOptedOut()) return;
-    let triesLeft = 3;
-    const stop = () => window.removeEventListener('pointerup', onFirstTouch, true);
-    const onFirstTouch = (e: Event) => {
-      // A first touch on the full screen button itself is the button's to handle
-      const onButton =
-        e.target instanceof Element && e.target.closest('[data-testid="fullscreen-button"]');
-      if (onButton || document.fullscreenElement || fullscreenOptedOut()) {
-        stop();
-        return;
-      }
-      triesLeft -= 1;
-      if (triesLeft <= 0) stop();
-      void document.documentElement
-        .requestFullscreen({ navigationUI: 'hide' })
-        .then(stop)
-        .catch(() => {});
-    };
-    window.addEventListener('pointerup', onFirstTouch, true);
-    return stop;
-  }, [available]);
-
   const toggle = useCallback(() => {
     if (document.fullscreenElement) {
-      rememberFullscreenChoice(false);
       void document.exitFullscreen().catch(() => {});
     } else {
-      rememberFullscreenChoice(true);
       void document.documentElement
         .requestFullscreen({ navigationUI: 'hide' })
         .catch(() => {});

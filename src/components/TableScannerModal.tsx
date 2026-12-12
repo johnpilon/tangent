@@ -1,5 +1,8 @@
+import { groupOf, reviewScan } from '@/lib/game';
+import type { Game } from '@/types/tangent';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { BACK_PRIORITY, useBackDismiss } from '@/lib/back-stack';
+import { isStandaloneDisplay } from '@/lib/app-shell';
 import {
   AlertTriangle,
   Camera,
@@ -65,6 +68,7 @@ export interface ScanImportPayload {
 }
 
 interface TableScannerModalProps {
+  game: Game;
   open: boolean;
   tableSizeId: TableSizeId;
   ballStyleId: BallStyleId;
@@ -72,6 +76,7 @@ interface TableScannerModalProps {
   activeDrillStep?: DrillStep | null;
   isDrillAfterShotMode?: boolean;
   onClose: () => void;
+  onLiveCamera: () => void;
   onImport: (payload: ScanImportPayload) => void;
 }
 
@@ -107,6 +112,36 @@ function CaptureGuide() {
 type PhotoQualityTier = 'good' | 'fair' | 'poor';
 
 type PhotoPickerPlatform = 'ios' | 'android-samsung' | 'android' | 'desktop';
+
+// Use an image-only input without capture. The browser chooses which native
+// library options to offer. The actual file control receives the user's tap.
+function PhotoPicker({ label, onPick, className, initial = false }: {
+  label: string; onPick: (file: File) => void; className: string; initial?: boolean;
+}) {
+  return (
+    <label data-testid={initial ? 'scanner-gallery-btn' : 'scanner-choose-different-btn'}
+      className={'relative overflow-hidden cursor-pointer focus-within:ring-2 focus-within:ring-emerald-300 ' + className}>
+      <ImageIcon className={initial ? 'w-5 h-5' : 'w-4 h-4'} /> {label}
+      <input type="file" accept="image/*" aria-label={label}
+        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+        onChange={e => {
+          const file = e.currentTarget.files?.[0];
+          e.currentTarget.value = '';
+          if (file) onPick(file);
+        }} />
+    </label>
+  );
+}
+
+async function takeSharedPhoto(token: string) {
+  if (!/^[a-f0-9-]{36}$/.test(token)) return null;
+  const inbox = await caches.open('tangent-shared-photos');
+  const key = new URL('./shared-photo/' + token, document.baseURI);
+  const entry = await inbox.match(key);
+  if (!entry) return null;
+  await inbox.delete(key);
+  return entry.blob();
+}
 
 function detectPhotoPickerPlatform(): PhotoPickerPlatform {
   if (typeof navigator === 'undefined') return 'desktop';
@@ -158,6 +193,7 @@ function assessPhotoQuality(
 }
 
 export default function TableScannerModal({
+  game,
   open,
   tableSizeId,
   ballStyleId,
@@ -165,6 +201,7 @@ export default function TableScannerModal({
   activeDrillStep,
   isDrillAfterShotMode = false,
   onClose,
+  onLiveCamera,
   onImport,
 }: TableScannerModalProps) {
   const [phase, setPhase] = useState<StepPhase>('capture');
@@ -187,12 +224,13 @@ export default function TableScannerModal({
   const [syncClothColor, setSyncClothColor] = useState(true);
   const [autoCornerConfidence, setAutoCornerConfidence] = useState<number>(0);
   const [editingBallId, setEditingBallId] = useState<string | null>(null);
+  const settingsRef = useRef<HTMLDetailsElement>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [overlayOpacity, setOverlayOpacity] = useState(0.9);
   const [isProcessing, setIsProcessing] = useState(false);
   const [imageError, setImageError] = useState<string | null>(null);
 
   const cameraInputRef = useRef<HTMLInputElement>(null);
-  const galleryInputRef = useRef<HTMLInputElement>(null);
   const alignContainerRef = useRef<HTMLDivElement>(null);
   const loupeCanvasRef = useRef<HTMLCanvasElement>(null);
   const sourceCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -203,7 +241,8 @@ export default function TableScannerModal({
   const photoPoseRef = useRef<TableCameraPose | null>(null);
 
   const isSnooker = TABLE_SIZES[tableSizeId].isSnooker;
-  const selectableBallTypes = isSnooker ? SNOOKER_TYPES : POOL_TYPES;
+  const selectableBallTypes = isSnooker ? SNOOKER_TYPES : POOL_TYPES.slice(0,
+    game === '9-ball' ? 10 : game === '10-ball' ? 11 : POOL_TYPES.length);
 
   // Reset modal cleanly when reopened
   useEffect(() => {
@@ -277,20 +316,23 @@ export default function TableScannerModal({
       setWarpedPixels(warped);
       setWarpedDataUrl(wCanvas.toDataURL('image/jpeg', 0.92));
 
-      setDetectedBalls(detected);
+      setDetectedBalls(reviewScan(detected, game));
       setEditingBallId(null);
       return true;
     },
-    [tableSizeId]
+    [tableSizeId, game]
   );
 
-  // Load any photo URL/File onto an offscreen canvas -> AUTO-DETECT 4 corners -> AUTO-FLATTEN & DETECT BALLS!
-  const loadPhotoFromUrl = useCallback(
-    (url: string) => {
+  // Camera, picker and Gallery shares all go through the same scan and review.
+  const loadPhoto = useCallback(
+    (source: Blob | string) => {
       setImageError(null);
       setIsProcessing(true);
+      const url = typeof source === 'string' ? source : URL.createObjectURL(source);
       const img = new Image();
       img.onload = () => {
+        if (typeof source !== 'string') URL.revokeObjectURL(url);
+        isDemoPhotoRef.current = typeof source === 'string';
         const maxSide = 2048;
         const scale = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight));
         const w = Math.max(200, Math.round(img.naturalWidth * scale));
@@ -335,7 +377,8 @@ export default function TableScannerModal({
         setIsProcessing(false);
       };
       img.onerror = () => {
-        setImageError('Could not read that image file. Try a standard JPG/PNG/HEIC photo from your camera roll.');
+        if (typeof source !== 'string') URL.revokeObjectURL(url);
+        setImageError('Could not open this photo. Try a JPEG or PNG.');
         setIsProcessing(false);
       };
       img.src = url;
@@ -343,30 +386,25 @@ export default function TableScannerModal({
     [runWarpAndDetectOn, sensitivity, tableSizeId]
   );
 
-  const handleFileSelected = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setImageError(null);
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
-        isDemoPhotoRef.current = false;
-        loadPhotoFromUrl(reader.result);
+  useEffect(() => {
+    if (!open || !location.hash.startsWith('#photo=')) return;
+    const token = location.hash.slice(7);
+    // Consume once before registering any scanner history entries.
+    history.replaceState(history.state, '', location.pathname + location.search);
+    setIsProcessing(true);
+    takeSharedPhoto(token).catch(() => null).then(photo => {
+      if (photo) loadPhoto(photo);
+      else {
+        setIsProcessing(false);
+        setImageError('Could not open the shared photo. Choose it below or share again.');
       }
-    };
-    reader.onerror = () => {
-      setImageError('Could not read that image file. Try a standard JPG/PNG/HEIC photo from your camera roll.');
-      setIsProcessing(false);
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
-  };
+    });
+  }, [open, loadPhoto]);
 
   const handleTryDemoPhoto = () => {
     // Runs genuine automatic 4-corner detection on the skewed demo photo (no hardcoded corners!)
     const demo = createDemoSkewedTablePhoto();
-    isDemoPhotoRef.current = true;
-    loadPhotoFromUrl(demo.dataUrl);
+    loadPhoto(demo.dataUrl);
   };
 
   // Draw live 2.5x magnifying loupe while dragging a corner handle on mobile!
@@ -523,7 +561,7 @@ export default function TableScannerModal({
         nextVal
       );
     }
-    setDetectedBalls(detected);
+    setDetectedBalls(reviewScan(detected, game));
     setEditingBallId(null);
   };
 
@@ -540,7 +578,8 @@ export default function TableScannerModal({
       ? !used.has('cue')
         ? 'cue'
         : 'red'
-      : selectableBallTypes.find((t) => !used.has(t)) ?? '1';
+      : selectableBallTypes.find((t) => !used.has(t));
+    if (!nextType) return;
 
     const added: DetectedBall = {
       id: `manual-${nextType}-${Date.now()}`,
@@ -566,7 +605,7 @@ export default function TableScannerModal({
           : undefined;
       return prev.map((b) =>
         b.id === ballId
-          ? { ...b, ballType: nextType, needsReview: false, alternatives: [] }
+          ? { ...b, ballType: nextType, groupOnly: false, needsReview: false, alternatives: [] }
           : holder && b.id === holder.id
           ? { ...b, ballType: current.ballType, needsReview: true, alternatives: [] }
           : b
@@ -584,6 +623,7 @@ export default function TableScannerModal({
     if (!warpedDataUrl) return;
     const balls: PlacedBall[] = detectedBalls.map((b) => ({
       id: b.id,
+      groupOnly: b.groupOnly,
       ballType: b.ballType,
       u: b.u,
       v: b.v,
@@ -646,6 +686,14 @@ export default function TableScannerModal({
     BACK_PRIORITY.fullViewPanel + 2
   );
 
+  useBackDismiss(open && phase === 'verify' && settingsOpen, () => {
+    if (settingsRef.current) settingsRef.current.open = false;
+    setSettingsOpen(false);
+  }, BACK_PRIORITY.fullViewPanel + 1);
+  useEffect(() => {
+    if (!open || phase !== 'verify') setSettingsOpen(false);
+  }, [open, phase]);
+
   if (!open) return null;
 
   const editingBall = detectedBalls.find((b) => b.id === editingBallId) ?? null;
@@ -661,8 +709,19 @@ export default function TableScannerModal({
   return (
     <div
       className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 backdrop-blur-sm p-2 sm:p-4"
+      onClickCapture={e => {
+        const target = e.target as Element;
+        if (settingsRef.current?.open && !settingsRef.current.contains(target)) {
+          settingsRef.current.open = false;
+          setSettingsOpen(false);
+          e.stopPropagation();
+        } else if (editingBallId && !target.closest('[data-ball-editor]') && !target.closest('[aria-label="Back step"]')) {
+          setEditingBallId(null);
+          e.stopPropagation();
+        }
+      }}
       onClick={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (e.target === e.currentTarget) editingBallId ? setEditingBallId(null) : onClose();
       }}
     >
       <div
@@ -706,8 +765,7 @@ export default function TableScannerModal({
           </button>
         </div>
 
-        {/* Hidden Native Camera & Gallery Inputs (accept="image/*" without capture opens
-            Photo Library on iOS and Android's native Photo Picker in Chrome) */}
+        {/* Only the dedicated camera action requests capture. */}
         <input
           ref={cameraInputRef}
           type="file"
@@ -716,32 +774,24 @@ export default function TableScannerModal({
           tabIndex={-1}
           aria-hidden="true"
           className="sr-only"
-          onChange={handleFileSelected}
-        />
-        <input
-          ref={galleryInputRef}
-          type="file"
-          accept="image/*"
-          tabIndex={-1}
-          aria-hidden="true"
-          className="sr-only"
-          onChange={handleFileSelected}
+          onChange={e => {
+            const file = e.currentTarget.files?.[0];
+            e.currentTarget.value = '';
+            if (file) loadPhoto(file);
+          }}
         />
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 space-y-3">
-          {/* STEP 1: CAPTURE / UPLOAD */}
+          {imageError && (
+            <div role="alert" data-testid="scanner-image-error"
+              className="rounded-2xl bg-rose-500/15 border border-rose-400/40 p-3 flex items-start gap-2.5 text-xs text-rose-100">
+              <AlertTriangle className="w-4 h-4 text-rose-300 flex-shrink-0 mt-0.5" />
+              <span>{imageError}</span>
+            </div>
+          )}
           {phase === 'capture' && (
             <div className="space-y-3">
-              {imageError && (
-                <div
-                  data-testid="scanner-image-error"
-                  className="rounded-2xl bg-rose-500/15 border border-rose-400/40 p-3 flex items-start gap-2.5 text-xs text-rose-100"
-                >
-                  <AlertTriangle className="w-4 h-4 text-rose-300 flex-shrink-0 mt-0.5" />
-                  <span>{imageError}</span>
-                </div>
-              )}
 
               {isDrillAfterShotMode && activeDrillStep && (
                 <div className="rounded-2xl bg-emerald-950/35 border border-emerald-500/30 p-3 text-xs text-emerald-100">
@@ -751,25 +801,34 @@ export default function TableScannerModal({
 
               <div className="grid gap-4 landscape:sm:grid-cols-2 items-center">
                 <CaptureGuide />
+                {isProcessing ? <p role="status" className="py-6 text-center text-emerald-200">Reading photo…</p> :
                 <div className="space-y-2">
-                  <button type="button" data-testid="scanner-camera-btn"
-                    onClick={() => cameraInputRef.current?.click()}
-                    className="flex w-full items-center justify-center gap-2 h-12 rounded-xl bg-emerald-500 text-zinc-950 text-sm font-bold">
-                    <Camera className="h-5 w-5" /> Take photo
-                  </button>
-                  <button type="button" data-testid="scanner-gallery-btn"
-                    onClick={() => galleryInputRef.current?.click()}
-                    className="flex w-full items-center justify-center gap-2 h-12 rounded-xl bg-white/10 text-sm font-semibold text-white">
-                    <ImageIcon className="w-5 h-5" /> Choose photo
-                  </button>
-                  {pickerPlatform === 'android-samsung' && (
-                    <p className="text-xs text-zinc-400 leading-relaxed">
-                      For 0.6×, use Samsung Camera first. Choose the photo in Files.
+                  {!isDrillAfterShotMode && (
+                    <button type="button" onClick={onLiveCamera}
+                      className="flex w-full items-center justify-center gap-2 h-12 rounded-xl bg-emerald-500 text-zinc-950 text-sm font-bold">
+                      <ScanLine className="w-5 h-5" /> Live camera
+                    </button>
+                  )}
+                  <div className="grid grid-cols-2 gap-2">
+                    <button type="button" data-testid="scanner-camera-btn"
+                      onClick={() => cameraInputRef.current?.click()}
+                      className="flex items-center justify-center gap-2 h-12 rounded-xl bg-white/10 text-sm font-semibold">
+                      <Camera className="h-5 w-5" /> Take photo
+                    </button>
+                    <PhotoPicker initial label="Choose photo" onPick={loadPhoto}
+                      className="flex items-center justify-center gap-2 h-12 rounded-xl bg-sky-400/15 text-sm font-semibold text-sky-100" />
+                  </div>
+                  {pickerPlatform !== 'desktop' && (
+                    <p className="text-xs text-zinc-400 leading-relaxed text-center">
+                      {pickerPlatform === 'ios' ? 'Choose Photo Library when prompted.' :
+                        isStandaloneDisplay() ? 'Or open a photo in your gallery and tap Share → Tangent.' :
+                        pickerPlatform === 'android-samsung' ? 'For 0.6×, use Samsung Camera. Install Tangent in Chrome to share directly from Gallery.' :
+                        'Install Tangent in Chrome to share directly from your gallery.'}
                     </p>
                   )}
                   <button type="button" data-testid="scanner-demo-btn" onClick={handleTryDemoPhoto}
                     className="w-full h-9 text-sm font-semibold text-emerald-300">Try a sample</button>
-                </div>
+                </div>}
               </div>
             </div>
           )}
@@ -803,14 +862,8 @@ export default function TableScannerModal({
                     <div className="text-[11px] opacity-85 leading-snug">{photoQuality.hint}</div>
                   </div>
                 </div>
-                <button
-                  type="button"
-                  data-testid="scanner-choose-different-btn"
-                  onClick={() => galleryInputRef.current?.click()}
-                  className="h-7 px-2.5 rounded-lg bg-white/10 hover:bg-white/20 border border-white/15 text-[11px] font-semibold text-white whitespace-nowrap"
-                >
-                  Choose Different Photo
-                </button>
+                <PhotoPicker label="Change photo" onPick={loadPhoto}
+                  className="flex items-center gap-1.5 h-9 px-2 rounded-lg bg-white/10 text-xs font-semibold whitespace-nowrap" />
               </div>
 
               <div className="relative flex justify-center">
@@ -953,11 +1006,8 @@ export default function TableScannerModal({
                   className="flex items-center gap-1.5 h-9 font-semibold text-emerald-300">
                   <Crop className="w-4 h-4" /> {photoQuality.tier === 'good' ? 'Adjust corners' : 'Check corners'}
                 </button>
-                <button type="button" data-testid="scanner-choose-different-btn"
-                  onClick={() => galleryInputRef.current?.click()}
-                  className="flex items-center gap-1.5 h-9 text-zinc-300 font-semibold">
-                  <ImageIcon className="w-4 h-4" /> Change photo
-                </button>
+                <PhotoPicker label="Change photo" onPick={loadPhoto}
+                  className="flex items-center gap-1.5 h-9 text-zinc-300 font-semibold" />
               </div>
 
               <div className="relative rounded-2xl overflow-hidden border border-white/15 bg-black">
@@ -999,7 +1049,7 @@ export default function TableScannerModal({
                           strokeDasharray={isEditing || b.needsReview ? undefined : '4 3'}
                         />
                         <g opacity={overlayOpacity}>
-                          <Ball ballType={b.ballType} radius={verifyBallR}
+                          <Ball ballType={b.ballType} groupOnly={b.groupOnly} radius={verifyBallR}
                             ballStyle={b.poolSet === 'tv' ? 'tv-pro' : ballStyleId} showShadow={false} />
                         </g>
                       </g>
@@ -1013,10 +1063,10 @@ export default function TableScannerModal({
                   {[...detectedBalls].sort((a,b) => Number(!!b.needsReview) - Number(!!a.needsReview) ||
                     (Number(a.ballType) || 0) - (Number(b.ballType) || 0)).map(b => (
                     <button type="button" key={b.id} onClick={() => setEditingBallId(b.id)}
-                      aria-label={`Edit ${getBallLabel(b.ballType)}${b.needsReview ? ', check identity' : ''}`}
+                      aria-label={`Edit ${b.groupOnly ? groupOf(b.ballType) : getBallLabel(b.ballType)}${b.needsReview ? ', check identity' : ''}`}
                       className={`grid place-items-center h-10 w-10 rounded-full ${b.needsReview ? 'ring-2 ring-amber-300 bg-amber-300/10' : 'active:bg-white/15'}`}>
                       <svg width="32" height="32" viewBox="-16 -16 32 32" aria-hidden="true">
-                        <Ball ballType={b.ballType} radius={15} ballStyle={b.poolSet === 'tv' ? 'tv-pro' : ballStyleId} showShadow={false} />
+                        <Ball ballType={b.ballType} groupOnly={b.groupOnly} radius={15} ballStyle={b.poolSet === 'tv' ? 'tv-pro' : ballStyleId} showShadow={false} />
                       </svg>
                     </button>
                   ))}
@@ -1025,10 +1075,10 @@ export default function TableScannerModal({
 
               {/* 1-Tap Ball Number Switcher / Deleter */}
               {editingBall ? (
-                <div className="rounded-2xl bg-zinc-900 border border-sky-400/40 p-2.5 space-y-2">
+                <div data-ball-editor className="rounded-2xl bg-zinc-900 border border-sky-400/40 p-2.5 space-y-2">
                   <div className="flex items-center justify-between">
                     <span className="text-xs font-semibold text-sky-200">
-                      Change {editingBall.ballType === 'cue' ? 'cue ball' : getBallLabel(editingBall.ballType)}
+                      Change {editingBall.groupOnly ? groupOf(editingBall.ballType) : editingBall.ballType === 'cue' ? 'cue ball' : getBallLabel(editingBall.ballType)}
                     </span>
                     <button
                       type="button"
@@ -1038,6 +1088,7 @@ export default function TableScannerModal({
                       <Trash2 className="w-3.5 h-3.5" />
                       Remove
                     </button>
+                    <button type="button" className="p-2" aria-label="Close ball editor" onClick={() => setEditingBallId(null)}><X size={18} /></button>
                   </div>
                   <div className="flex items-center gap-1 flex-wrap">
                     {selectableBallTypes.map((bt) => (
@@ -1059,7 +1110,7 @@ export default function TableScannerModal({
                   </div>
                 </div>
               ) : (
-                <details className="border-t border-white/10 text-zinc-300">
+                <details ref={settingsRef} onToggle={e => setSettingsOpen(e.currentTarget.open)} className="border-t border-white/10 text-zinc-300">
                   <summary className="flex items-center gap-2 cursor-pointer text-xs font-semibold py-3">
                     <SlidersHorizontal className="w-4 h-4"/> Scan settings
                     <span className="ml-auto text-amber-300">{detectedBalls.some(b => b.needsReview) && 'Check amber rings'}</span>
@@ -1175,7 +1226,7 @@ export default function TableScannerModal({
                   className="h-11 px-3 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-zinc-100 text-sm font-bold flex items-center justify-center gap-1.5 transition-all"
                 >
                   <Check className="w-4 h-4 stroke-[2.5]" />
-                  <span>Import Diagram</span>
+                  <span>Open layout</span>
                 </button>
                 <button
                   type="button"
@@ -1184,7 +1235,7 @@ export default function TableScannerModal({
                   className="h-11 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-sm font-extrabold flex items-center justify-center gap-1.5 shadow-lg transition-all"
                 >
                   <CueIcon className="w-4 h-4 stroke-[2.5]" />
-                  <span>Map &amp; Shoot</span>
+                  <span>Try shot</span>
                 </button>
               </div>
             )}

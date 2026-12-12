@@ -7,11 +7,11 @@ import type { BallType } from '@/types/tangent';
 export function drawSpot(
   ctx: CanvasRenderingContext2D, type: BallType, target: ImagePoint, radius: number,
   status: BallSpotStatus, observed: ImagePoint | null, errorMm: number | null,
-  tolerance: ArToleranceId, guide: boolean
+  tolerance: ArToleranceId, guide: boolean, groupOnly = false
 ) {
   const color = spotColor(status, errorMm, tolerance);
   const done = status === 'locked';
-  const ball = BALL_META[type];
+  const ball = BALL_META[groupOnly ? (+type > 8 ? '10' : '3') : type];
   const r = Math.max(8, radius);
   const center = done && observed ? observed : target;
   const circle = (pt: ImagePoint, size: number) => {
@@ -60,7 +60,7 @@ export function drawSpot(
     ctx.fillStyle = shading;
     ctx.fillRect(-r, -r, 2 * r, 2 * r);
     ctx.restore();
-    if (!ball.isCue) {
+    if (!ball.isCue && !groupOnly) {
       circle(target, Math.max(7, r * 0.5));
       ctx.fillStyle = '#fff9eb';
       ctx.fill();

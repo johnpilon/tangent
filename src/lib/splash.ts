@@ -3,7 +3,7 @@
  * even been fetched. This takes it away again: once the app has mounted, the table artwork has
  * decoded (so the table never appears half painted) and the splash has had a moment to be seen.
  */
-const MIN_VISIBLE_MS = 1000;
+const MIN_VISIBLE_MS = 300;
 const MAX_WAIT_MS = 2600;
 const FADE_MS = 300;
 
@@ -25,6 +25,7 @@ export function dismissSplash(artSrcs: readonly string[]): void {
   const seen = wait(Math.max(0, MIN_VISIBLE_MS - shownFor));
   const ready = Promise.race([Promise.all(artSrcs.map(decoded)), wait(MAX_WAIT_MS)]);
   void Promise.all([seen, ready]).then(() => {
+    splash.style.pointerEvents = 'none';
     splash.classList.add('is-leaving');
     window.setTimeout(() => splash.remove(), FADE_MS + 60);
   });

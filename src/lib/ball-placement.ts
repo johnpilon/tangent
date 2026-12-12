@@ -624,7 +624,7 @@ export function scatterBalls(tableSizeId: TableSizeId, ballTypes: readonly BallT
 }
 
 /** A fresh random practice layout: the cue ball plus `count - 1` object balls picked at random */
-export function generateRandomLayout(tableSizeId: TableSizeId, count: number = 8): PlacedBall[] {
+export function generateRandomLayout(tableSizeId: TableSizeId, count: number = 8, highestBall = 15): PlacedBall[] {
   const pick = <T,>(list: readonly T[], k: number): T[] => {
     const pool = [...list];
     for (let i = pool.length - 1; i > 0; i--) {
@@ -643,5 +643,5 @@ export function generateRandomLayout(tableSizeId: TableSizeId, count: number = 8
     '1', '2', '3', '4', '5', '6', '7', '8',
     '9', '10', '11', '12', '13', '14', '15',
   ];
-  return scatterBalls(tableSizeId, ['cue', ...pick(objects, count - 1)]);
+  return scatterBalls(tableSizeId, ['cue', ...pick(objects.slice(0, highestBall), count - 1)]);
 }

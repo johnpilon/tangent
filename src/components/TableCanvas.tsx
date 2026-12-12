@@ -1,3 +1,4 @@
+import { useBackDismiss } from '@/lib/back-stack';
 import {
   forwardRef,
   useCallback,
@@ -107,6 +108,8 @@ interface TableCanvasProps {
   onBallMove: (ballId: string, felt: FeltPoint) => void;
   onBallDragMoveClient: (clientX: number, clientY: number) => void;
   onBallDragEndClient: (ballId: string, clientX: number, clientY: number) => void;
+  onBallTap?: (id: string) => void;
+  onPlaceTap?: (pt: FeltPoint) => void;
   onBallRemove: (ballId: string) => void;
   onAddAnnotation: (ann: Annotation) => void;
   onUpdateAnnotation: (id: string, updater: (ann: Annotation) => Annotation, recordUndo?: boolean) => void;
@@ -310,6 +313,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     onBallMove,
     onBallDragMoveClient,
     onBallDragEndClient,
+    onBallTap,
+    onPlaceTap,
     onBallRemove,
     onAddAnnotation,
     onUpdateAnnotation,
@@ -338,6 +343,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const [cueChainCursor, setCueChainCursor] = useState<FeltPoint | null>(null);
   const [eraserCursorPx, setEraserCursorPx] = useState<TablePoint | null>(null);
 
+  useBackDismiss(cueChainPoints.length > 0, () => {
+    setCueChainPoints([]);
+    setCueChainCursor(null);
+  });
   const ballsRef = useRef(balls);
   ballsRef.current = balls;
   const annotationsRef = useRef(annotations);
@@ -347,6 +356,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const panRef = useRef(pan);
   panRef.current = pan;
 
+  const tappedBall = useRef<string | null>(null);
   const ballDragRef = useRef<BallDragState | null>(null);
   /** Invisible rect over the cloth: its client box tells a drag where the near cushion is */
   const feltBoxRef = useRef<SVGRectElement>(null);
@@ -392,6 +402,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const eraserDraggingRef = useRef<number | null>(null);
   const erasedIdsThisStrokeRef = useRef<Set<string>>(new Set());
 
+  const placeTap = useRef<{ pointer: number; x: number; y: number } | null>(null);
   const activeTouchPointers = useRef<Map<number, { x: number; y: number }>>(new Map());
   const pinchStartRef = useRef<{
     dist: number;
@@ -564,6 +575,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         setDragStagePos({ x: e.clientX - stageRect.left, y: e.clientY - stageRect.top });
       }
 
+      tappedBall.current = null;
       ballDragRef.current = {
         ballId: ball.id,
         pointerId: e.pointerId,
@@ -573,11 +585,13 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         startClient: { x: e.clientX, y: e.clientY },
         maxTravel: 0,
       };
-      setDraggedBallId(ball.id);
-      onInteractingChange?.(true);
-      onBallDragStart();
+      if (!onBallTap) {
+        setDraggedBallId(ball.id);
+        onInteractingChange?.(true);
+        onBallDragStart();
+      }
     },
-    [allowDirectBallDrag, clientToTablePx, onBallDragStart, onBallRemove, onInteractingChange, onSelectAnnotation, replaySimulation, toolMode]
+    [allowDirectBallDrag, clientToTablePx, onBallTap, onBallDragStart, onBallRemove, onInteractingChange, onSelectAnnotation, replaySimulation, toolMode]
   );
 
   /** Shared by the ball's own drag (Move mode) and a long-press lift handled by the stage */
@@ -613,9 +627,17 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       e.preventDefault();
       e.stopPropagation();
+      if (onBallTap && drag.startClient && !drag.maxTravel) {
+        const distance = Math.hypot(e.clientX - drag.startClient.x, e.clientY - drag.startClient.y);
+        if (distance < 5) return;
+        drag.maxTravel = distance;
+        setDraggedBallId(ballId);
+        onInteractingChange?.(true);
+        onBallDragStart();
+      }
       applyBallDragMove(drag, e.clientX, e.clientY);
     },
-    [applyBallDragMove]
+    [applyBallDragMove, onBallDragStart, onBallTap, onInteractingChange]
   );
 
   const finishBallDrag = useCallback(
@@ -637,9 +659,15 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       setDraggedBallId(null);
       setDragStagePos(null);
       onInteractingChange?.(false);
+      if (onBallTap && !drag.maxTravel) {
+        // Wait for click. Opening a dialog on pointerup lets the synthetic
+        // touch click fall through onto its backdrop or a different ball.
+        if (e.type === 'pointerup') tappedBall.current = ballId;
+        return;
+      }
       onBallDragEndClient(ballId, e.clientX, e.clientY);
     },
-    [onBallDragEndClient, onInteractingChange]
+    [onBallDragEndClient, onBallTap, onInteractingChange]
   );
 
   // ---------- Long-Press Lift (any mode) + Markup Handles ----------
@@ -944,6 +972,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       if (e.pointerType === 'touch') {
         activeTouchPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (activeTouchPointers.current.size === 2) {
+          placeTap.current = null;
           cancelHold();
           drawGestureRef.current = null;
           singlePanRef.current = null;
@@ -1087,6 +1116,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           onSelectAnnotation(hit.id);
           return;
         }
+        if (onPlaceTap && !selectedAnnotationId && e.isPrimary) {
+          placeTap.current = { pointer: e.pointerId, x: e.clientX, y: e.clientY };
+          e.currentTarget.setPointerCapture(e.pointerId);
+        }
         onSelectAnnotation(null);
         if (zoomRef.current > 1.01) {
           singlePanRef.current = {
@@ -1152,6 +1185,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       onInteractingChange?.(true);
     },
     [
+      onPlaceTap,
       allowDirectBallDrag,
       armHold,
       cancelHold,
@@ -1184,6 +1218,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
   const handleStagePointerMove = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
+      const tap = placeTap.current;
+      if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 9) placeTap.current = null;
       if (e.pointerType === 'touch' && activeTouchPointers.current.has(e.pointerId)) {
         activeTouchPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (activeTouchPointers.current.size === 2 && pinchStartRef.current) {
@@ -1439,6 +1475,13 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       if (holdRef.current?.pointerId === e.pointerId) cancelHold();
 
+      const tap = placeTap.current;
+      placeTap.current = null;
+      if (tap?.pointer === e.pointerId && toolMode === 'move' && onPlaceTap) {
+        const pt = tablePxToFelt(clientToTablePx(tap.x, tap.y));
+        if (pt.u >= 0 && pt.u <= 1 && pt.v >= 0 && pt.v <= 1) onPlaceTap(pt);
+      }
+
       const releaseStageCapture = () => {
         try {
           if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -1667,6 +1710,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       onEditTextAnnotation,
       onInteractingChange,
       onRequestTextInput,
+      onPlaceTap,
       onSelectAnnotation,
       selectedAnnotationId,
       snapEnabled,
@@ -1677,6 +1721,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
   const handleStagePointerCancel = useCallback(
     (e: React.PointerEvent<HTMLDivElement>) => {
+      placeTap.current = null;
       if (e.pointerType === 'touch') {
         activeTouchPointers.current.delete(e.pointerId);
         if (activeTouchPointers.current.size < 2) pinchStartRef.current = null;
@@ -1749,7 +1794,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const visualScale = isPortrait ? 1.42 : 1.0;
 
   const renderedBalls: readonly RenderedBall[] = useMemo(
-    () => (replaySimulation ? sampleReplayBalls(replaySimulation, replayTime) : balls),
+    () => (replaySimulation ? sampleReplayBalls(replaySimulation, replayTime).map(b => ({
+      ...b, groupOnly: balls.find(orig => orig.id === b.id)?.groupOnly,
+    })) : balls),
     [balls, replaySimulation, replayTime]
   );
 
@@ -2491,15 +2538,17 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                       opacity: fadeRemove ? 0.36 : photoFade,
                       transition: 'opacity 120ms ease',
                     }}
+                    onClick={e => {
+                      if (tappedBall.current === ball.id) {
+                        tappedBall.current = null;
+                        e.stopPropagation();
+                        onBallTap?.(ball.id);
+                      }
+                    }}
                     onPointerDown={(e) => handleBallPointerDown(e, ball)}
                     onPointerMove={(e) => handleBallPointerMove(e, ball.id)}
                     onPointerUp={(e) => finishBallDrag(e, ball.id)}
                     onPointerCancel={(e) => finishBallDrag(e, ball.id)}
-                    onDoubleClick={(e) => {
-                      if (toolMode !== 'move' || replaySimulation) return;
-                      e.stopPropagation();
-                      onBallRemove(ball.id);
-                    }}
                   >
                     <circle cx="0" cy="0" r={hitRadius} fill="transparent" />
                     {isDragging && !isOverRemoveZone && (
@@ -2517,6 +2566,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     )}
                     <Ball
                       ballType={ball.ballType}
+                      groupOnly={ball.groupOnly}
                       radius={ballRadiusPx}
                       ballStyle={ballStyleId}
                       counterRotateDeg={counterRotateDeg}
@@ -2853,6 +2903,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                       />
                       <Ball
                         ballType={ball.ballType}
+                        groupOnly={balls.find(b => b.id === ball.id)?.groupOnly}
                         radius={ballRadiusPx}
                         ballStyle={ballStyleId}
                         counterRotateDeg={counterRotateDeg}
@@ -3331,6 +3382,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     <g key={b.id} transform={`translate(${bp.x}, ${bp.y})`}>
                       <Ball
                         ballType={b.ballType}
+                        groupOnly={b.groupOnly}
                         radius={ballRadiusPx}
                         ballStyle={ballStyleId}
                         counterRotateDeg={counterRotateDeg}

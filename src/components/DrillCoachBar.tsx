@@ -102,7 +102,7 @@ export default function DrillCoachBar({
       )}
 
       <div
-        className={`fixed top-[max(0.4rem,env(safe-area-inset-top))] md:top-[calc(max(0.4rem,env(safe-area-inset-top))+42px)] inset-x-0 px-2 sm:px-4 pointer-events-none flex flex-col items-center gap-1.5 transition-opacity duration-150 ${
+        className={`fixed top-[calc(env(safe-area-inset-top)+55px)] inset-x-0 px-2 sm:px-4 pointer-events-none flex flex-col items-center gap-1.5 transition-opacity duration-150 ${
           expanded ? 'z-50 opacity-100' : faded ? 'z-30 opacity-15' : 'z-30 opacity-100'
         }`}
       >

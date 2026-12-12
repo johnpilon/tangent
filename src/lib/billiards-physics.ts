@@ -1083,6 +1083,7 @@ export function simulateShot({
     .filter((b) => !b.pocketed)
     .map((b) => ({
       id: b.id,
+      ...(balls.find(original => original.id === b.id)?.groupOnly && { groupOnly: true }),
       ballType: b.ballType,
       u: Number((b.x / W).toFixed(5)),
       v: Number((b.y / H).toFixed(5)),

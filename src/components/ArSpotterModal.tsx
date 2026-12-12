@@ -1,3 +1,6 @@
+import DiamondGuide from './DiamondGuide';
+import { freeBall, groupOf, palette, reviewScan, type Pick as BallPick } from '@/lib/game';
+import type { Game } from '@/types/tangent';
 import {
   forwardRef,
   useCallback,
@@ -126,12 +129,14 @@ export interface ArSpotterHandle {
 }
 
 interface ArSpotterModalProps {
+  game: Game;
   balls: readonly PlacedBall[];
   annotations: readonly Annotation[];
   tableSizeId: TableSizeId;
   clothColorId: ClothColorId;
   activeDrill: Drill | null;
   activeDrillStepIndex?: number;
+  onBack: (intent: ArEntryIntent) => void;
   onImportSnapshot: (payload: ArSnapshotImport) => void;
   onSelectDrillFromAr?: (drill: Drill, stepIndex?: number) => void;
   onSyncVirtualBalls?: (balls: PlacedBall[]) => void;
@@ -283,19 +288,20 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   {
     balls,
     annotations,
+    game,
     tableSizeId,
     clothColorId,
     activeDrill,
     activeDrillStepIndex,
     onImportSnapshot,
+    onBack,
     onSelectDrillFromAr,
     onSyncVirtualBalls,
     onOpenPhotoScanner,
   },
   ref
 ) {
-  /** Every ball of the current set for "+ Ball" (all 16 pool balls, or the snooker colours) */
-  const quickPlaceBalls = TABLE_SIZES[tableSizeId].isSnooker ? FIX_SNOOKER_TYPES : FIX_POOL_TYPES;
+  const quickPlaceBalls: BallPick[] = game === '8-ball' ? [...palette(game), ...FIX_POOL_TYPES.filter(t => t !== 'cue' && t !== '8')] : palette(game);
   const [open, setOpen] = useState(false);
   const [intent, setIntent] = useState<ArEntryIntent>('spot');
   const [engine, setEngine] = useState<ArEngine>('idle');
@@ -307,8 +313,9 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   const [arDrill, setArDrill] = useState<Drill | null>(null);
 
   const [toleranceId, setToleranceId] = useState<ArToleranceId>('easy');
+  const [showMap, setShowMap] = useState(false);
   const [showGuides, setShowGuides] = useState(true);
-  const [placingBallType, setPlacingBallType] = useState<BallType | null>(null);
+  const [placingBallType, setPlacingBallType] = useState<BallPick | null>(null);
   const [drillPickerOpen, setDrillPickerOpen] = useState(false);
   /** Which shot of the loaded drill is being set up, and which drill the picker has unfolded */
   const [arDrillStep, setArDrillStep] = useState(0);
@@ -573,7 +580,17 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   );
 
   const startLiveCameraFallback = useCallback(
-    async (targets: PlacedBall[], deviceId?: string) => {
+    async (targets: PlacedBall[], deviceId?: string, capture = false) => {
+      const unavailable = () => {
+        if (capture && onOpenPhotoScanner) {
+          closeAll();
+          onOpenPhotoScanner();
+          return;
+        }
+        setStatusBanner('Camera unavailable · Practice preview');
+        startSimFallback(targets);
+        if (targets.length) setShowMap(true);
+      };
       stopCameraStream();
       setLensId('');
       setLenses([]);
@@ -598,7 +615,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       setTableStatus('searching');
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        startSimFallback(targets);
+        unavailable();
         return;
       }
 
@@ -647,11 +664,10 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         setEngine('camera');
       } catch {
         if (closeCountRef.current !== closesAtStart) return;
-        setStatusBanner('Camera unavailable — showing the practice simulator');
-        startSimFallback(targets);
+        unavailable();
       }
     },
-    [flashStatus, startSimFallback, stopCameraStream]
+    [closeAll, flashStatus, onOpenPhotoScanner, startSimFallback, stopCameraStream]
   );
 
   // Place targets in a world coordinate system. Only a camera scan needs the lens controls.
@@ -712,6 +728,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   // Prepare initial balls/annotations for chosen intent and launch BEST AR engine IMMEDIATELY!
   const launch = useCallback(
     (nextIntent: ArEntryIntent) => {
+      setShowMap(false);
       setIntent(nextIntent);
       setPendingSnapshot(null);
       setPlacingBallType(null);
@@ -756,7 +773,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       setOpen(true);
 
       if ((nextIntent === 'spot' || nextIntent === 'drill') && webXrSupportedRef.current) startWalkUp();
-      else void startLiveCameraFallback(initialTargets);
+      else void startLiveCameraFallback(initialTargets, undefined, nextIntent === 'capture' || nextIntent === 'simulate');
     },
     [activeDrill, activeDrillStepIndex, annotations, balls, onSelectDrillFromAr, startLiveCameraFallback, startWalkUp]
   );
@@ -764,10 +781,12 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   useImperativeHandle(ref, () => ({ launch }), [launch]);
 
   // Android Back: close the topmost AR panel first, then the AR view itself.
-  useBackDismiss(open, closeAll, BACK_PRIORITY.fullView);
+  useBackDismiss(open, () => { closeAll(); onBack(intent); }, BACK_PRIORITY.fullView);
   useBackDismiss(open && drillPickerOpen, () => setDrillPickerOpen(false), BACK_PRIORITY.fullViewPanel);
   useBackDismiss(open && camPanelOpen, () => setCamPanelOpen(false), BACK_PRIORITY.fullViewPanel);
-  useBackDismiss(open && fixBallId !== null, () => setFixBallId(null), BACK_PRIORITY.fullViewPanel);
+  useBackDismiss(open && fixBallId !== null, () => setFixBallId(null), BACK_PRIORITY.fullViewPanel + 3);
+  useBackDismiss(open && !!placingBallType && (engine !== 'webxr' || xrState.phase === 'locked') && !frozen && !pendingSnapshot, () => setPlacingBallType(null), BACK_PRIORITY.fullView + 1);
+  useBackDismiss(open && showMap, () => setShowMap(false), BACK_PRIORITY.fullViewPanel + 2);
 
   // Keep WebXR config synced
   useEffect(() => {
@@ -816,7 +835,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   function syncTargets(next: PlacedBall[]) {
     arTargetsRef.current = next;
     setArTargets(next);
-    onSyncVirtualBalls?.(next);
+    if (engine !== 'sim') onSyncVirtualBalls?.(next);
   }
 
   // Both engines intersect the finger ray with the ball-centre plane. The sphere
@@ -881,15 +900,17 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     if (original || gesture.moved || e.type !== 'pointerup' || !placingBallType) return;
     const pt = targetAt(e);
     if (!pt || pt.u < 0 || pt.u > 1 || pt.v < 0 || pt.v > 1) return;
-    const other = current.filter(b => placingBallType === 'red' || b.ballType !== placingBallType);
+    const grouped = placingBallType === 'solid' || placingBallType === 'stripe';
+    const type = grouped || placingBallType === 'red' ? freeBall(placingBallType, current) : placingBallType;
+    if (!type) return;
+    const other = current.filter(b => type === 'red' || b.ballType !== type);
     const pos = resolveBallPlaceFelt(pt, other, tableSizeId);
     if (!pos) return;
-    const next = [...other, { id: `ar-v-${Date.now()}`, ballType: placingBallType, ...pos }];
+    const next = [...other, { id: `ar-v-${Date.now()}`, ballType: type, groupOnly: grouped, ...pos }];
     syncTargets(next);
-    if (placingBallType !== 'red') {
-      const idx = quickPlaceBalls.indexOf(placingBallType);
-      const order = [...quickPlaceBalls.slice(idx + 1), ...quickPlaceBalls.slice(0, idx)];
-      setPlacingBallType(order.find(type => !next.some(ball => ball.ballType === type)) ?? null);
+    if (!freeBall(placingBallType, next)) {
+      const order = palette(game);
+      setPlacingBallType(order.find(t => freeBall(t, next)) ?? null);
     }
   }
 
@@ -911,8 +932,8 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       flashStatus('Drag the corners onto the pockets');
       return;
     }
-    setPendingSnapshot(snap);
-  }, [flashStatus, tableSizeId]);
+    setPendingSnapshot({ ...snap, balls: reviewScan(snap.balls, game) });
+  }, [flashStatus, game, tableSizeId]);
 
   const unfreeze = useCallback(() => {
     frozenRef.current = null;
@@ -928,6 +949,15 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     consecutiveJumpsRef.current = 0;
     lostTicksRef.current = 0;
   }, []);
+
+  useBackDismiss(open && (frozen || !!pendingSnapshot), () => {
+    if (frozen) unfreeze();
+    else setPendingSnapshot(null);
+  }, BACK_PRIORITY.fullView + 2);
+  useBackDismiss(open && adjustingCorners && (!frozen || !!pendingSnapshot), () => {
+    setAdjustingCorners(false);
+    setCornersLocked(false);
+  }, BACK_PRIORITY.fullViewPanel + 1);
 
   /**
    * Snapshot = freeze the current camera frame at full resolution, find the table and every
@@ -1021,7 +1051,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     if (engine === 'webxr') {
       const snap = xrSessionRef.current?.captureTableSnapshot() ?? null;
       if (snap && snap.balls.length > 0) {
-        setPendingSnapshot(snap);
+        setPendingSnapshot({ ...snap, balls: reviewScan(snap.balls, game) });
         playArLockChime();
         return;
       }
@@ -1054,10 +1084,10 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         flashStatus('Could not read the table');
         return;
       }
-      setPendingSnapshot(snap);
+      setPendingSnapshot({ ...snap, balls: reviewScan(snap.balls, game) });
       playArLockChime();
     }
-  }, [engine, flashStatus, freezeAndSnapshot, leaveWalkUp, tableSizeId, unfreeze]);
+  }, [engine, flashStatus, freezeAndSnapshot, game, leaveWalkUp, tableSizeId, unfreeze]);
 
   const handleCommitSnapshot = useCallback(
     (mode: 'replace' | 'append-frame' | 'grade-drill' | 'simulate') => {
@@ -1065,7 +1095,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       onImportSnapshot({
         warpedPhotoUrl: pendingSnapshot.warpedPhotoUrl,
         detectedClothColor: pendingSnapshot.detectedClothColor,
-        balls: pendingSnapshot.balls.map(({ id, ballType, u, v }) => ({ id, ballType, u, v })),
+        balls: pendingSnapshot.balls.map(({ id, ballType, groupOnly, u, v }) => ({ id, ballType, groupOnly, u, v })),
         mode,
         drill: arDrill,
       });
@@ -1084,7 +1114,8 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
 
   // ---------- Fix-ups on a frozen snapshot: rename, remove or add a ball ----------
 
-  const fixTypes = TABLE_SIZES[tableSizeId].isSnooker ? FIX_SNOOKER_TYPES : FIX_POOL_TYPES;
+  const fixTypes = TABLE_SIZES[tableSizeId].isSnooker ? FIX_SNOOKER_TYPES :
+    FIX_POOL_TYPES.slice(0, game === '9-ball' ? 10 : game === '10-ball' ? 11 : FIX_POOL_TYPES.length);
 
   const handleFixBallType = useCallback(
     (nextType: BallType) => {
@@ -1098,7 +1129,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         return {
           ...prev,
           balls: prev.balls.map((b) => {
-            if (b.id === id) return { ...b, ballType: nextType, alternatives: [], needsReview: false };
+            if (b.id === id) return { ...b, groupOnly: false, ballType: nextType, alternatives: [], needsReview: false };
             // Each numbered ball exists once: hand the old name to whoever had this one
             if (!repeats && b.ballType === nextType && nextType !== target.ballType) {
               return { ...b, ballType: target.ballType, alternatives: [], needsReview: true };
@@ -1334,7 +1365,8 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         const { sphereCenter, radiusPx } = item.projection;
         if (!sphereCenter.visible) continue;
         drawSpot(ctx, item.ballType, sphereCenter, radiusPx, item.status, item.detectedPx,
-          item.errorMm, toleranceRef.current, homingRef.current.activeId === item.ballId);
+          item.errorMm, toleranceRef.current, homingRef.current.activeId === item.ballId,
+          arTargetsRef.current.find(t => t.id === item.ballId)?.groupOnly);
       }
 
       // 4. Balls read from a snapshot: ring + name on each one so the capture can be checked
@@ -1352,7 +1384,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
           ctx.lineWidth = picked ? 3.6 : 2.4;
           ctx.stroke();
           const meta = BALL_META[b.ballType];
-          const label = meta.isCue ? 'Cue' : getBallLabel(b.ballType);
+          const label = b.groupOnly ? groupOf(b.ballType) : meta.isCue ? 'Cue' : getBallLabel(b.ballType);
           ctx.font = '700 10px system-ui, -apple-system, sans-serif';
           const pw = Math.max(20, ctx.measureText(label).width + 10);
           const by = sc.y - rPx * 1.25 - 10;
@@ -2062,12 +2094,6 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     if (!gesture || gesture.pointerId !== e.pointerId) return;
     if (e.type === 'pointerup') {
       moveReviewGesture(e);
-      // Markers open on click, after the tap has fully ended. Opening on pointerup
-      // can deliver the same touch's click to a newly mounted picker button.
-      if (!gesture.moved && !gesture.ball) {
-        const pt = getCanvasPoint(e.clientX, e.clientY);
-        if (pt) addSnapshotBall(pt);
-      }
     } else if (gesture.moved && gesture.ball) {
       const original = gesture.ball;
       setPendingSnapshot((prev) => prev && ({
@@ -2298,6 +2324,11 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   const toReview = markers.filter(({ ball }) => ball.needsReview);
 
   // Shared minimal bottom magic action bar (renders identically inside WebXR & Camera/Sim!)
+  const mapGuide = open && showMap && arTargets.length > 0 && (
+    <DiamondGuide balls={arTargets} close={() => setShowMap(false)} locked={engine === 'sim' ? new Set() : new Set([
+      ...xrManualSpotted, ...activeVerif?.balls.filter(b => b.status === 'locked').map(b => b.ballId) ?? [],
+    ])} />
+  );
   const renderLockedActionBar = () => (
     <div className="w-full max-w-md mx-auto space-y-2 pointer-events-auto">
       {placingBallType && !pendingSnapshot && (
@@ -2306,15 +2337,18 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
             <div className="flex-1 min-w-0 flex overflow-x-auto no-scrollbar gap-1 py-1">
               {quickPlaceBalls.map(bt => {
                 const active = placingBallType === bt;
-                const used = bt !== 'red' && arTargets.some(b => b.ballType === bt);
+                const used = !freeBall(bt, arTargets);
+                const grouped = bt === 'solid' || bt === 'stripe';
+                const type = bt === 'solid' ? '3' : bt === 'stripe' ? '10' : bt;
                 return (
                   <button key={bt} type="button" onClick={() => setPlacingBallType(bt)}
                     ref={active ? activeBallRef : undefined}
-                    aria-label={`${used ? 'Move' : 'Place'} ${bt === 'cue' ? 'cue' : getBallLabel(bt)}`}
+                    disabled={used && (grouped || bt === 'red')}
+                    aria-label={`${used ? 'Move' : 'Place'} ${grouped || bt === 'cue' ? bt : getBallLabel(type)}`}
                     aria-pressed={active}
                     className={`shrink-0 grid place-items-center w-10 h-10 rounded-full ${active ? 'ring-2 ring-inset ring-emerald-300 bg-white/15' : used ? 'opacity-45' : ''}`}>
                     <svg width="32" height="32" viewBox="-16 -16 32 32" aria-hidden="true">
-                      <Ball ballType={bt} radius={15} showShadow={false} />
+                      <Ball ballType={type} groupOnly={grouped} radius={15} showShadow={false} />
                     </svg>
                   </button>
                 );
@@ -2476,7 +2510,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
             className="flex-1 h-11 rounded-xl bg-emerald-500 text-zinc-950 text-xs font-extrabold flex items-center justify-center gap-1.5 shadow-lg"
           >
             <CueIcon className="w-4 h-4" />
-            <span>Shoot It</span>
+            <span>Try shot</span>
           </button>
           {arDrill && (
             <button
@@ -2645,8 +2679,10 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
           className="flex-1 h-10 rounded-xl text-xs font-bold flex items-center justify-center gap-1.5 transition-colors bg-sky-500/20 border border-sky-400/40 text-sky-200 hover:bg-sky-500/30"
         >
           <Camera className="w-4 h-4" />
-          <span>Snapshot</span>
+          <span>Scan</span>
         </button>
+        {arTargets.length > 0 && <button type="button" className="px-2 h-10 text-xs font-bold text-amber-200"
+          onClick={() => setShowMap(true)}>Diamonds</button>}
 
         <button
           type="button"
@@ -2676,7 +2712,10 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       {/* EAGERLY MOUNTED WEBXR DOM OVERLAY ROOT (hidden until engine === 'webxr' so requestSession starts on 1st click!) */}
       <div
         ref={xrOverlayRootRef}
-        onPointerDown={beginTarget}
+        onPointerDown={e => {
+          if (drillPickerOpen) setDrillPickerOpen(false);
+          else beginTarget(e);
+        }}
         onPointerMove={moveTarget}
         onPointerUp={endTarget}
         onPointerCancel={endTarget}
@@ -2689,6 +2728,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
           className="absolute inset-0 w-full h-full touch-none"
         />
 
+        {engine === 'webxr' && mapGuide}
         {/* Minimal Floating Top Pill */}
         <div
           onPointerDown={(e) => e.stopPropagation()}
@@ -2700,7 +2740,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
               {xrState.phase === 'scanning'
                 ? xrState.autoLockCandidate
                   ? 'Hold steady'
-                  : 'Aim at the felt'
+                  : 'Frame the table or pin a far corner'
                 : xrState.phase === 'anchor-2'
                 ? 'Aim along the rail to the next corner'
                 : totalTargets > 0
@@ -2819,7 +2859,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                             : 'bg-zinc-950/85 text-white border-white/15'
                         }`}
                       >
-                        <span>{meta.isCue ? 'Cue' : getBallLabel(b.ballType)}</span>
+                        <span>{b.groupOnly ? groupOf(b.ballType) : meta.isCue ? 'Cue' : getBallLabel(b.ballType)}</span>
                         {done && <CheckCircle2 className="w-3 h-3" />}
                       </button>
                     );
@@ -2848,11 +2888,17 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
               onPointerMove={reviewPose ? moveReviewGesture : handleStagePointerMove}
               onPointerUp={reviewPose ? endReviewGesture : handleStagePointerUp}
               onPointerCancel={reviewPose ? endReviewGesture : handleStagePointerUp}
+              onClick={reviewPose ? e => {
+                // Let the tap finish before mounting the editor under the finger.
+                if (draggedMarker.current) return;
+                const point = getCanvasPoint(e.clientX, e.clientY);
+                if (point) addSnapshotBall(point);
+              } : undefined}
               className="absolute inset-0 w-full h-full touch-none"
             />
             {stage && markers.map(({ ball, p, radius }, index) => (
               <button key={ball.id} type="button"
-                aria-label={`${ball.ballType === 'cue' ? 'Cue' : getBallLabel(ball.ballType)} ball${ball.needsReview ? ', check identity' : ''}`}
+                aria-label={`${ball.groupOnly ? groupOf(ball.ballType) : ball.ballType === 'cue' ? 'Cue' : getBallLabel(ball.ballType)} ball${ball.needsReview ? ', check identity' : ''}`}
                 aria-haspopup="dialog"
                 onPointerDown={(e) => startReviewGesture(e, ball)}
                 onPointerMove={moveReviewGesture}
@@ -2866,7 +2912,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                 }}
                 className={`absolute aspect-square -translate-x-1/2 -translate-y-1/2 touch-none rounded-full border-2 bg-transparent cursor-grab active:cursor-grabbing ${ball.needsReview ? 'border-amber-300' : 'border-felt-300/80'}`}>
                 <span style={badgeOffsets[index]} className={`absolute top-1/2 left-1/2 rounded-full min-w-4 px-1 text-[10px] leading-4 shadow-md font-bold whitespace-nowrap ${ball.needsReview ? 'bg-amber-300 text-zinc-950' : 'bg-zinc-950/85 text-white'}`}>
-                  {ball.ballType === 'cue' ? 'Cue' : getBallLabel(ball.ballType)}{ball.needsReview && '?'}
+                  {ball.groupOnly ? groupOf(ball.ballType) : ball.ballType === 'cue' ? 'Cue' : getBallLabel(ball.ballType)}{ball.needsReview && '?'}
                 </span>
               </button>
             ))}
@@ -2894,7 +2940,9 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
             <div className="pointer-events-auto px-3 py-1.5 rounded-2xl bg-zinc-950/80 border border-white/15 backdrop-blur-xl flex items-center gap-2 text-xs font-bold text-white shadow-xl">
               <ScanEye className="w-4 h-4 text-emerald-400" />
               <span>
-                {frozen
+                {engine === 'sim' && !pendingSnapshot
+                  ? 'Practice preview'
+                  : frozen
                   ? adjustingCorners || !pendingSnapshot
                     ? 'Set the corners'
                     : toReview.length ? (
@@ -3195,6 +3243,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
             </div>
           )}
 
+          {mapGuide}
           {/* Bottom Magic Action Bar */}
           <div className="relative z-10 mt-auto px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] pointer-events-none">
             {renderLockedActionBar()}

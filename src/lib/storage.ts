@@ -1,4 +1,5 @@
 import type {
+  Game,
   BallStyleId,
   ClothColorId,
   ClothSpeedId,
@@ -14,6 +15,7 @@ const PROGRESS_KEY = 'tangent:drill-progress:v1';
 const PREFS_KEY = 'tangent:prefs:v1';
 
 export interface UserPrefs {
+  game?: Game;
   tableSizeId: TableSizeId;
   tableBrandId: TableBrandId;
   clothColorId: ClothColorId;
@@ -175,6 +177,7 @@ export function saveDrillProgress(map: Record<string, DrillProgress>): void {
 }
 
 export interface SharePayload {
+  game?: Game;
   title: string;
   frames: ShotFrame[];
   tableSizeId: TableSizeId;
@@ -182,6 +185,26 @@ export interface SharePayload {
   clothColorId: ClothColorId;
   clothSpeedId?: ClothSpeedId;
   ballStyleId: BallStyleId;
+}
+
+const DRAFT = 'tangent:draft:v1';
+type Draft = SharePayload & { index: number };
+
+export function loadDraft(): Draft | null {
+  try {
+    const draft = JSON.parse(localStorage.getItem(DRAFT) || 'null') as Draft | null;
+    return draft && Array.isArray(draft.frames) && draft.frames[draft.index] ? draft : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveDraft(draft: Draft) {
+  try {
+    localStorage.setItem(DRAFT, JSON.stringify(draft));
+  } catch {
+    // Storage may be unavailable in private browsing.
+  }
 }
 
 /** Encode a diagram into a compact URL-safe hash string for instant sharing with friends */

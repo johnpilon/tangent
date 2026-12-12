@@ -26,7 +26,7 @@ export const CURVE_BEND_PRESETS: ReadonlyArray<{
   { id: 'masse', label: 'Heavy Massé', factor: 1.05 },
 ];
 
-const COLORS = [
+export const COLORS = [
   { hex: '#fbbf24', label: 'Gold (Object)' },
   { hex: '#38bdf8', label: 'Cyan (Cue)' },
   { hex: '#f8fafc', label: 'Chalk White' },
@@ -35,7 +35,7 @@ const COLORS = [
   { hex: '#fb923c', label: 'Amber (Bank)' },
 ] as const;
 
-const TOOLS: Array<{
+export const TOOLS: Array<{
   id: ToolMode;
   label: string;
   short: string;

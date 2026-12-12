@@ -12,6 +12,8 @@ function loadImage(src: string): Promise<HTMLImageElement> {
   });
 }
 
+export const DIAGRAM_OFFSET = { padX: 48, padTop: 58 };
+
 export interface ExportDiagramOptions {
   svgElement: SVGSVGElement;
   clothSrc: string;
@@ -25,7 +27,7 @@ export interface ExportDiagramOptions {
   cueTip?: CueTipState;
 }
 
-export async function exportDiagramToPng({
+export async function renderDiagram({
   svgElement,
   clothSrc,
   railsSrc,
@@ -35,9 +37,8 @@ export async function exportDiagramToPng({
   title,
   frameLabel,
   cueTip,
-}: ExportDiagramOptions): Promise<void> {
-  const padX = 48;
-  const padTop = 58;
+}: ExportDiagramOptions): Promise<HTMLCanvasElement> {
+  const { padX, padTop } = DIAGRAM_OFFSET;
   const padBottom = 64;
   const width = TABLE_ARTWORK.width + padX * 2;
   const height = TABLE_ARTWORK.height + padTop + padBottom;
@@ -167,14 +168,22 @@ export async function exportDiagramToPng({
     ctx.fillText('Pool Shot Diagram  ·  Created with Tangent', padX + 8, footerY);
   }
 
+  return canvas;
+}
+
+export async function diagramPng(canvas: HTMLCanvasElement, title: string) {
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   if (!blob) throw new Error('Failed to encode PNG');
 
   const filename = `${title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'tangent-shot'}.png`;
-  const url = URL.createObjectURL(blob);
+  return new File([blob], filename, { type: 'image/png' });
+}
+
+export function downloadFile(file: File) {
+  const url = URL.createObjectURL(file);
   const a = document.createElement('a');
   a.href = url;
-  a.download = filename;
+  a.download = file.name;
   document.body.appendChild(a);
   a.click();
   a.remove();
