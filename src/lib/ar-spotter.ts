@@ -1581,9 +1581,12 @@ export function detectBallsInCameraFrame(
     radius: number,
     area: number,
     expArea: number,
-    fromGlossSeed = false
+    fromGlossSeed = false,
+    railSampleY?: number
   ) => {
-    const uv = unprojectPixelToHeight(pose, cx, cy, R);
+    // A low camera can see a ball above the far edge of the projected bed. Keep the
+    // placement on the cushion, but read the colour at the centre of the visible ball.
+    const uv = unprojectPixelToHeight(pose, cx, railSampleY ?? cy, R);
     if (!uv) return;
     if (uv.u < -0.012 || uv.u > 1.012 || uv.v < -0.02 || uv.v > 1.02) return;
     const tu = Math.min(tilesU - 1, Math.max(0, Math.floor(uv.u * tilesU)));
@@ -1622,6 +1625,7 @@ export function detectBallsInCameraFrame(
         else if (isBallPixelVsCloth(pr, pg, pb, cRef, rgbThresh, hueThresh)) nBall++;
       }
     }
+    if (railSampleY !== undefined && nBall < nAll * 0.8) return;
     found.push({
       cand,
       u: Math.max(R / bedW, Math.min(1 - R / bedW, uv.u)),
@@ -1760,6 +1764,15 @@ export function detectBallsInCameraFrame(
       const bh = by1 - by0 + 1;
       const aspect = Math.max(bw, bh) / Math.max(1, Math.min(bw, bh));
 
+      // When the mask cuts through a rail ball, only its lower arc survives. Check
+      // the full disc in the original image before accepting a ball-width fragment.
+      const edge = Math.min(exp.u * bedW, (1 - exp.u) * bedW, exp.v * bedH, (1 - exp.v) * bedH);
+      if (edge < R && bw >= expR * 1.4 && bw <= expR * 2.6 && bh < expR * 1.45 &&
+          litCount > area * 0.8) {
+        pushCandidate(centX, by1 + y0 - expR, expR, area, expArea, false, centY);
+        continue;
+      }
+
       /** Best-filled discs of one pixel class (0 = any) peeled off this blob, one ball each */
       const peel = (cls: 0 | 1 | 2, minFill: number, maxPeaks: number, avoidFrom = -1) => {
         const cluster = new Uint8Array(bw * bh);
@@ -1822,7 +1835,20 @@ export function detectBallsInCameraFrame(
             if (d < expR * 1.5) underABall = true;
           }
           if (!underABall && spannedAxes >= (elongated ? 4 : 2)) {
-            pushCandidate(bestX + bx0 + x0, bestY + by0 + y0, expR, expArea * bestFill, expArea);
+            // Several windows can be full. The first one clips the upper left of the ball,
+            // so centre the colour sample on the local foreground, away from the seam.
+            let dxSum = 0, dySum = 0, count = 0;
+            if (elongated) {
+              const r = Math.ceil(expR * 1.25);
+              for (let dy = -r; dy <= r; dy++) for (let dx = -r; dx <= r; dx++) {
+                if (dx * dx + dy * dy > r * r || !hasAt(dx, dy)) continue;
+                dxSum += dx;
+                dySum += dy;
+                count++;
+              }
+            }
+            pushCandidate(bestX + bx0 + x0 + dxSum / Math.max(1, count),
+              bestY + by0 + y0 + dySum / Math.max(1, count), expR, expArea * bestFill, expArea);
           }
           const clearR = Math.ceil(expR * 1.3);
           for (let dy = -clearR; dy <= clearR; dy++) {
@@ -1839,8 +1865,8 @@ export function detectBallsInCameraFrame(
       if (elongated) {
         // A far cushion can join a ball into one very long component. Limit the rescue
         // to seams, where a disc must stand out from the thin rail on both sides.
-        const edge = Math.min(exp.u * bedW, (1 - exp.u) * bedW, exp.v * bedH, (1 - exp.v) * bedH);
-        if (edge < R * 2) peel(1, 0.88, Math.min(16, Math.ceil(litCount / expArea)));
+        // The seam's centroid can sit well inside the cushion when several balls touch it.
+        if (edge < R * 3) peel(1, 0.88, Math.min(16, Math.ceil(litCount / expArea)));
         continue;
       }
 
@@ -1869,7 +1895,11 @@ export function detectBallsInCameraFrame(
           peel(1, 0.6, Math.min(16, Math.ceil(litCount / (expArea * 0.65))));
         }
         // A complete black disc in there is the 8-ball sitting against the others
-        if (blackCount >= expArea * 0.55) peel(2, 0.8, 2, firstHere);
+        if (blackCount >= expArea * 0.55) {
+          // A number patch can split the dark core of an 8 joined to a long rail.
+          if (aspect > 3 && found.length === firstHere) peel(0, 0.9, 2);
+          else peel(2, 0.8, 2, firstHere);
+        }
         continue;
       }
 

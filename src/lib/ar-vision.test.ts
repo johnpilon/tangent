@@ -30,7 +30,10 @@ import {
 } from './table-scanner';
 import {
   alignCornerLabels,
+  applyCameraSetting,
+  cameraStep,
   coverSourceRect,
+  readCameraCapabilities,
   scaleQuad,
   snapCornerToDetected,
 } from './ar-camera';
@@ -808,6 +811,27 @@ describe('AR: squared-up photo and exposure', () => {
 });
 
 describe('AR camera helpers', () => {
+  it('keeps ultra-wide zoom and white balance together, separate from video resolution', async () => {
+    let constraints: MediaTrackConstraints = { width: { ideal: 1920 } };
+    const track = {
+      getCapabilities: () => ({
+        zoom: { min: 0.6, max: 5, step: 0.1 },
+        whiteBalanceMode: ['manual', 'continuous'],
+        colorTemperature: { min: 2500, max: 8000, step: 100 },
+      }),
+      getConstraints: () => constraints,
+      applyConstraints: async (next: MediaTrackConstraints) => { constraints = next; },
+    } as unknown as MediaStreamTrack;
+    const { capabilities } = readCameraCapabilities(track);
+    expect(cameraStep(capabilities.zoom!, 0.32)).toBe(0.6);
+    expect(capabilities.temperature?.step).toBe(100);
+    await applyCameraSetting(track, 'zoom', 0.6);
+    await applyCameraSetting(track, 'temperature', 4500);
+    expect(constraints).toEqual({ advanced: [{ zoom: 0.6, whiteBalanceMode: 'manual', colorTemperature: 4500 }] });
+    await applyCameraSetting(track, 'temperature', null);
+    expect(constraints).toEqual({ advanced: [{ zoom: 0.6, whiteBalanceMode: 'continuous' }] });
+  });
+
   it('crops the video to fill the screen and zooms about the centre', () => {
     // 1920x1080 video in a tall phone view: full height, centre strip.
     const tall = coverSourceRect(1920, 1080, 400, 800);
@@ -1301,6 +1325,7 @@ describe('AR vision: pictures whose balls are not regulation size', () => {
       { expected: '9', u: 0.25, v: 0.76, rgb: warm([242, 198, 28]), capRgb: cream, axis: [0.35, 0.75, 0.55] },
       { expected: '4', u: 0.64, v: 0.22, rgb: warm([242, 126, 152]), numberDir: [0, 0.65, 0.76] },
       { expected: '12', u: 0.31, v: 0.16, rgb: warm([242, 126, 152]), capRgb: cream, axis: [0.5, 0.7, 0.5] },
+      { expected: '5', u: 0.21, v: pose.ballRadiusM / pose.bedHeightM, rgb: warm([238, 83, 28]) },
       { expected: '7', u: 0.84, v: 0.28, rgb: warm([178, 124, 68]), numberDir: [0, 0.65, 0.76] },
       { expected: '15', u: 0.74, v: 0.52, rgb: warm([178, 124, 68]), capRgb: cream, axis: [0.4, 0.75, 0.5] },
       { expected: '8', u: 0.53, v: 0.4, rgb: [18, 20, 22], numberDir: [0, 0.65, 0.76] },

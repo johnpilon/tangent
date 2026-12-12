@@ -2037,6 +2037,8 @@ function stripeScore(tone: BallTone, white: { s: number; hue: number } | null): 
   // A ball that is more than half white is a stripe whatever the lamp does.
   const glarePatch =
     byCaps === 0 &&
+    // A pale centre surrounded by a much more saturated rim is a stripe seen end-on.
+    !(tone.sMed < 0.28 && tone.sTop > tone.sHi + 0.14 && tone.rimColourFrac >= 0.1) &&
     whiteCount >= 6 &&
     longest <= 5 &&
     whiteFrac <= 0.52 &&
@@ -2632,8 +2634,10 @@ function namePoolBallsByTone(
       Math.max(0, darkness - 0.4) * 95 + Math.max(0, t.colourFrac - 0.2) * 60 + stripe[i] * 20;
     return raw;
   });
-  // Which balls need a second look, and what else each could be. A number another ball holds is
-  // only on offer at the price of the swap: what that ball loses by taking this one's name.
+  // A competing number can be freed by swapping OR by moving its holder to an
+  // unused number. Charging for a full swap alone makes forced guesses look certain.
+  const unused = labels.filter(({ type }) => !types.includes(type));
+  const nextFree = raws.map(raw => Math.min(...unused.map(({ type }) => raw[type]!)));
   tones.forEach((t, i) => {
     const given = types[i];
     if (!given) return;
@@ -2644,7 +2648,7 @@ function namePoolBallsByTone(
       .map(([type, c]): [BallType, number] => {
         const holder = types.indexOf(type);
         if (holder < 0) return [type, c];
-        const swap = (raws[holder][given] ?? Infinity) - (raws[holder][type] ?? 0);
+        const swap = Math.min(raws[holder][given] ?? Infinity, nextFree[holder]) - (raws[holder][type] ?? 0);
         return [type, c + Math.max(0, swap)];
       })
       .sort((x, y) => x[1] - y[1]);
@@ -2653,12 +2657,13 @@ function namePoolBallsByTone(
     const cleanCue =
       given === 'cue' && t.darkTopFrac < 0.05 && (t.sHi < 0.2 || (t.sMed < 0.14 && t.rimColourFrac < 0.1));
     const clearEight = i === eight && !eightByBody && eightRunnerUp - eightScore > 0.08;
-    // How close a call has to be to ask: every wrong name in the real photos won by under 2,
-    // every right one by 4.5 or more. Sooner when the stripe test itself could not tell (a
-    // blown-out patch that is a cap or the lamp), and solid against stripe rests on colour alone.
+    // Lamp glare can hide a cap. TV orange and tan also overlap in warm light.
     const stripeUndecided = given !== 'cue' && given !== '8' && stripe[i] > 0.3 && stripe[i] < 0.7;
+    const orangeTan = poolSet === 'tv' && (
+      (given === '5' && rivals[0][0] === '7') || (given === '7' && rivals[0][0] === '5')
+    );
     const uncertain =
-      !cleanCue && !clearEight && (gap < (stripeUndecided ? 8 : 5) || cost > 44 || t.px.total < 32);
+      !cleanCue && !clearEight && (gap < (stripeUndecided || orangeTan ? 8 : 5) || cost > 44 || t.px.total < 32);
     if (uncertain) {
       alternatives[i] = rivals
         .filter(([, c]) => c <= Math.max(cost, rivals[0][1]) + 13)

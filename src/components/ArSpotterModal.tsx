@@ -66,6 +66,7 @@ import {
 import {
   alignCornerLabels,
   applyCameraSetting,
+  cameraStep,
   coverSourceRect,
   DIGITAL_ZOOM_RANGE,
   NO_CAMERA_CAPABILITIES,
@@ -205,63 +206,62 @@ function stageLogicalSize(canvas: HTMLCanvasElement): { w: number; h: number } {
   return { w: canvas.width / scale, h: canvas.height / scale };
 }
 
-function SnapshotBallPicker({ ball, balls, types, poolSet, stage, center, onChoose, onClose, onRemove }: {
+function SnapshotBallPicker({ ball, balls, types, poolSet, frame, center, radius, onChoose, onClose, onRemove }: {
   ball: SnapshotBall;
   balls: SnapshotBall[];
   types: BallType[];
   poolSet: PendingSnapshot['poolSet'];
-  stage: HTMLCanvasElement;
+  frame: FrozenFrame;
   center: ImagePoint;
+  radius: number;
   onChoose: (type: BallType) => void;
   onClose: () => void;
   onRemove: () => void;
 }) {
-  const [showAll, setShowAll] = useState(false);
-  const panel = useRef<HTMLDivElement>(null);
-  const compact = !showAll && !!ball.alternatives?.length && ball.needsReview;
-  const choices = compact ? [...new Set([ball.ballType, ...ball.alternatives!])] : types;
+  const preview = useRef<HTMLCanvasElement>(null);
+  const x = center.x * frame.k;
+  const y = center.y * frame.k;
   useLayoutEffect(() => {
-    const position = () => {
-      if (!panel.current) return;
-      const rect = stage.getBoundingClientRect();
-      const size = stageLogicalSize(stage);
-      const x = rect.left + center.x * rect.width / size.w;
-      const y = rect.top + center.y * rect.height / size.h;
-      const { width, height } = panel.current.getBoundingClientRect();
-      panel.current.style.left = `${Math.max(8, Math.min(innerWidth - width - 8, x - width / 2))}px`;
-      const top = y + 22 + height < innerHeight - 8 ? y + 22 : y - 22 - height;
-      panel.current.style.top = `${Math.max(8, Math.min(innerHeight - height - 8, top))}px`;
-    };
-    position();
-    window.addEventListener('resize', position);
-    return () => window.removeEventListener('resize', position);
-  }, [center.x, center.y, stage, compact]);
+    const r = radius * frame.k * 1.45;
+    preview.current?.getContext('2d')?.drawImage(frame.canvas, x - r, y - r, 2 * r, 2 * r, 0, 0, 120, 120);
+  }, [frame, radius, x, y]);
+
+  // Keep the full grid opposite the chosen ball. Nothing moves under the user's finger.
   return (
-    <div ref={panel} role="dialog" aria-label="Edit ball" className="fixed z-20 w-max max-w-[calc(100vw-1rem)] max-h-[68dvh] overflow-y-auto rounded-2xl border border-white/30 bg-zinc-950/95 p-2 text-white shadow-2xl">
-      <div className="mb-1 flex items-center justify-between gap-2 pl-1">
-        <span className="text-xs font-bold">{ball.needsReview ? 'Which ball?' : 'Change ball'}</span>
-        <div className="flex">
-          <button type="button" onClick={onRemove} aria-label="Remove this ball" className="grid h-8 w-8 place-items-center text-rose-300"><Trash2 className="h-4 w-4" /></button>
-          <button type="button" onClick={onClose} aria-label="Close ball choices" className="grid h-8 w-8 place-items-center text-zinc-200"><X className="h-4 w-4" /></button>
+    <div className={`fixed inset-0 z-30 flex p-3 bg-black/25 portrait:justify-center landscape:items-center
+      ${x < frame.w / 2 ? 'landscape:justify-end' : 'landscape:justify-start'}
+      ${y < frame.h / 2 ? 'portrait:items-end' : 'portrait:items-start'}`}>
+      <button type="button" aria-label="Dismiss ball editor" className="absolute inset-0" onClick={onClose} />
+      <div role="dialog" aria-modal="true" aria-label="Edit ball"
+        className="relative max-h-full overflow-y-auto overscroll-contain rounded-2xl border border-white/25 bg-zinc-950/95 p-2.5 text-white shadow-2xl">
+        <div className="mb-2 flex items-center gap-2">
+          <canvas ref={preview} width={120} height={120} aria-label="Captured ball" className="w-12 h-12 rounded-xl" />
+          <div className="flex-1 text-sm font-bold">
+            {ball.needsReview ? 'Which ball?' : 'Change ball'}
+            <div className="text-[11px] font-medium text-zinc-300">↔ swaps labels</div>
+          </div>
+          <button type="button" onClick={onRemove} aria-label="Remove this ball" className="grid h-10 w-9 place-items-center text-rose-300"><Trash2 className="h-4 w-4" /></button>
+          <button type="button" onClick={onClose} aria-label="Close ball choices" className="grid h-10 w-9 place-items-center"><X className="h-5 w-5" /></button>
         </div>
-      </div>
-      <div className={compact ? 'flex items-center gap-1' : 'grid grid-cols-5 gap-1'}>
-        {choices.map((bt) => {
-          const swap = bt !== 'red' && balls.some((b) => b.id !== ball.id && b.ballType === bt);
-          const name = bt === 'cue' ? 'cue ball' : `${getBallLabel(bt)} ball`;
-          return (
-            <button key={bt} type="button" onClick={() => onChoose(bt)}
-              aria-label={swap ? `Swap labels with ${name}` : `Use ${name}`}
-              title={swap ? `Swap labels with ${name}` : `Use ${name}`}
-              aria-pressed={bt === ball.ballType}
-              className={`grid h-10 w-10 place-items-center rounded-xl border ${bt === ball.ballType ? 'border-white bg-white/20' : 'border-white/10 bg-white/5'}`}>
-              <svg width="32" height="32" viewBox="-16 -16 32 32" aria-hidden="true">
-                <Ball ballType={bt} radius={15} ballStyle={poolSet === 'tv' ? 'tv-pro' : 'classic'} showShadow={false} />
-              </svg>
-            </button>
-          );
-        })}
-        {compact && <button type="button" onClick={() => setShowAll(true)} className="h-10 px-2 text-xs font-bold">All balls</button>}
+        <div className="grid grid-cols-4 gap-1">
+          {types.map(bt => {
+            const swap = bt !== 'red' && balls.some(b => b.id !== ball.id && b.ballType === bt);
+            const name = bt === 'cue' ? 'cue ball' : `${getBallLabel(bt)} ball`;
+            const current = bt === ball.ballType;
+            const suggested = ball.alternatives?.includes(bt);
+            return (
+              <button key={bt} type="button" onClick={() => onChoose(bt)}
+                aria-label={swap ? `Swap labels with ${name}` : `Use ${name}`}
+                aria-pressed={current}
+                className={`relative grid h-12 min-w-12 place-items-center rounded-xl border active:bg-white/25 ${current ? 'border-white bg-white/20' : suggested ? 'border-amber-300 bg-amber-300/15' : 'border-white/10 bg-white/5'}`}>
+                <svg width="36" height="36" viewBox="-16 -16 32 32" aria-hidden="true">
+                  <Ball ballType={bt} radius={15} ballStyle={poolSet === 'tv' ? 'tv-pro' : 'classic'} showShadow={false} />
+                </svg>
+                {swap && <span aria-hidden="true" className="absolute right-0 bottom-0 rounded bg-zinc-950 px-0.5 text-[10px] leading-tight">↔</span>}
+              </button>
+            );
+          })}
+        </div>
       </div>
     </div>
   );
@@ -359,6 +359,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   /** Ball on the frozen snapshot currently being renamed / removed */
   const [fixBallId, setFixBallId] = useState<string | null>(null);
   const fixBallIdRef = useRef<string | null>(null);
+  const draggedMarker = useRef(false);
   fixBallIdRef.current = fixBallId;
   const reviewGesture = useRef<{
     pointerId: number;
@@ -369,10 +370,14 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     moved: boolean;
   } | null>(null);
   const [camPanelOpen, setCamPanelOpen] = useState(false);
+  const [lenses, setLenses] = useState<MediaDeviceInfo[]>([]);
+  const [lensId, setLensId] = useState('');
+  const [videoAspect, setVideoAspect] = useState<number | null>(null);
   const [camCaps, setCamCaps] = useState<CameraCapabilities>(NO_CAMERA_CAPABILITIES);
   const [camSettings, setCamSettings] = useState<CameraSettings>({
     zoom: 1,
     exposure: 0,
+    temperature: null,
     torch: false,
   });
   const [softBrightness, setSoftBrightness] = useState(1);
@@ -433,7 +438,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   const keepOpenOnXrEndRef = useRef(false);
   const autoLightRef = useRef(true);
   const camCapsRef = useRef<CameraCapabilities>(NO_CAMERA_CAPABILITIES);
-  const camSettingsRef = useRef<CameraSettings>({ zoom: 1, exposure: 0, torch: false });
+  const camSettingsRef = useRef<CameraSettings>(camSettings);
   const lastAutoLightAtRef = useRef(0);
   const lastFlipCheckRef = useRef(0);
   const cvCostMsRef = useRef(0);
@@ -604,7 +609,13 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   );
 
   const startLiveCameraFallback = useCallback(
-    async (targets: PlacedBall[]) => {
+    async (targets: PlacedBall[], deviceId?: string) => {
+      stopCameraStream();
+      setLensId('');
+      setLenses([]);
+      setVideoAspect(null);
+      lastCamFrameRef.current = null;
+      clothHintRef.current = null;
       memoryRef.current.clear();
       stableTracksRef.current = [];
       cornersRef.current = null;
@@ -630,24 +641,40 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       const closesAtStart = closeCountRef.current;
       try {
         // Full-HD stream: the live view tracks on a small copy, snapshots read the full frame
-        const stream = await navigator.mediaDevices.getUserMedia({
+        const connect = (id?: string) => navigator.mediaDevices.getUserMedia({
           video: {
-            facingMode: { ideal: 'environment' },
+            ...(id ? { deviceId: { exact: id } } : { facingMode: { ideal: 'environment' } }),
             width: { ideal: 1920 },
             height: { ideal: 1080 },
-          },
+            resizeMode: { ideal: 'none' },
+          } as MediaTrackConstraints & { resizeMode: ConstrainDOMString },
           audio: false,
+        });
+        const stream = await connect(deviceId).catch((error) => {
+          if (!deviceId || closeCountRef.current !== closesAtStart) throw error;
+          flashStatus('Lens unavailable. Using the default camera.');
+          return connect();
         });
         if (closeCountRef.current !== closesAtStart) {
           for (const t of stream.getTracks()) t.stop();
           return;
         }
         streamRef.current = stream;
+        if (videoRef.current) {
+          videoRef.current.srcObject = stream;
+          videoRef.current.play().catch(() => {});
+        }
+        const track = stream.getVideoTracks()[0];
+        setLensId(track.getSettings?.().deviceId ?? '');
+        // Some phones expose ultra-wide as a separate video input, even with a 1× zoom floor.
+        void navigator.mediaDevices.enumerateDevices?.().then(devices => {
+          if (streamRef.current === stream) setLenses(devices.filter(d => d.kind === 'videoinput' && d.deviceId));
+        }).catch(() => {});
         // The snapshot is read from the stream at full size, so ask this lens for its sharpest
         // picture. The live view starts at once and simply gets sharper when the camera switches.
         steppedDownRef.current = false;
-        void requestCameraResolution(stream.getVideoTracks()[0], 3840, 2160);
-        const { capabilities, settings } = readCameraCapabilities(stream.getVideoTracks()[0]);
+        void requestCameraResolution(track, 3840, 2160);
+        const { capabilities, settings } = readCameraCapabilities(track);
         setCamCaps(capabilities);
         setCamSettings(settings);
         digitalZoomRef.current = 1;
@@ -660,7 +687,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         startSimFallback(targets);
       }
     },
-    [startSimFallback]
+    [flashStatus, startSimFallback, stopCameraStream]
   );
 
   // Optional Android walk-up mode (ARCore world tracking). The camera-vision lock is the default
@@ -780,16 +807,6 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       xrSessionRef.current.updateConfig({ tableSizeId, toleranceId });
     }
   }, [engine, tableSizeId, toleranceId]);
-
-  // Attach MediaStream to <video> in live camera mode
-  useEffect(() => {
-    if (engine !== 'camera') return;
-    const video = videoRef.current;
-    const stream = streamRef.current;
-    if (!video || !stream) return;
-    video.srcObject = stream;
-    video.play().catch(() => {});
-  }, [engine]);
 
   // ---------- Unified Actions Once Table Is Mapped ----------
 
@@ -1125,31 +1142,33 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
 
   // ---------- Phone camera controls (zoom / exposure / torch) ----------
 
-  const handleZoomChange = useCallback(
-    (value: number) => {
-      setCamSettings((prev) => ({ ...prev, zoom: value }));
-      if (camCaps.zoom) {
-        void applyCameraSetting(streamRef.current?.getVideoTracks()[0], 'zoom', value);
-      } else {
-        digitalZoomRef.current = value;
-      }
-    },
-    [camCaps.zoom]
-  );
+  const changeCamera = useCallback(<K extends keyof CameraSettings,>(key: K, value: CameraSettings[K]) => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || camSettingsRef.current[key] === value) return;
+    camSettingsRef.current = { ...camSettingsRef.current, [key]: value };
+    setCamSettings(camSettingsRef.current);
+    if (key === 'zoom' && !camCapsRef.current.zoom) {
+      digitalZoomRef.current = Number(value);
+      return;
+    }
+    void applyCameraSetting(track, key, value).then(ok => {
+      if (ok || track !== streamRef.current?.getVideoTracks()[0] || camSettingsRef.current[key] !== value) return;
+      const { settings } = readCameraCapabilities(track);
+      setCamSettings(prev => ({ ...prev, [key]: settings[key] }));
+      if (key === 'exposure') setAutoLight(false);
+      flashStatus('This lens did not accept that setting.');
+    });
+  }, [flashStatus]);
+
+  const zoomRange = camCaps.zoom ?? DIGITAL_ZOOM_RANGE;
+  const handleZoomChange = (value: number) => changeCamera('zoom', cameraStep(zoomRange, value));
 
   const handleExposureChange = useCallback((value: number) => {
     setAutoLight(false);
-    setCamSettings((prev) => ({ ...prev, exposure: value }));
-    void applyCameraSetting(streamRef.current?.getVideoTracks()[0], 'exposure', value);
-  }, []);
+    changeCamera('exposure', value);
+  }, [changeCamera]);
 
-  const handleTorchToggle = useCallback(() => {
-    setCamSettings((prev) => {
-      const next = !prev.torch;
-      void applyCameraSetting(streamRef.current?.getVideoTracks()[0], 'torch', next);
-      return { ...prev, torch: next };
-    });
-  }, []);
+  const handleTorchToggle = () => changeCamera('torch', !camSettings.torch);
 
   const cycleTolerance = () => {
     setToleranceId((prev) => (prev === 'league' ? 'tight' : prev === 'tight' ? 'pro' : 'league'));
@@ -2166,15 +2185,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                     : tooDark
                     ? Math.min(range.max, cur + step)
                     : cur;
-                  if (next !== cur) {
-                    camSettingsRef.current = { ...camSettingsRef.current, exposure: next };
-                    setCamSettings((prev) => ({ ...prev, exposure: next }));
-                    void applyCameraSetting(
-                      streamRef.current?.getVideoTracks()[0],
-                      'exposure',
-                      next
-                    );
-                  }
+                  if (next !== cur) changeCamera('exposure', cameraStep(range, next));
                 } else {
                   const cur = softBrightnessRef.current;
                   const next = tooDark
@@ -2206,7 +2217,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [clothColorId, drawVisionOverlay, engine, open, tableSizeId]);
+  }, [changeCamera, clothColorId, drawVisionOverlay, engine, open, tableSizeId]);
 
   // ---------- Stage Pointer Handlers (Tap to Place Virtual Balls / Drag Corners / Sim Balls) ----------
 
@@ -2224,6 +2235,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
 
   const startReviewGesture = (e: React.PointerEvent<HTMLElement>, ball: SnapshotBall | null) => {
     if (!e.isPrimary || e.button !== 0 || reviewGesture.current) return;
+    draggedMarker.current = false;
     const pt = getCanvasPoint(e.clientX, e.clientY);
     const pose = poseRef.current;
     if (!pt || !pose) return;
@@ -2238,8 +2250,9 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   const moveReviewGesture = (e: React.PointerEvent<HTMLElement>) => {
     const gesture = reviewGesture.current;
     if (!gesture || gesture.pointerId !== e.pointerId) return;
-    if (!gesture.moved && Math.hypot(e.clientX - gesture.startX, e.clientY - gesture.startY) < 5) return;
+    if (!gesture.moved && Math.hypot(e.clientX - gesture.startX, e.clientY - gesture.startY) < 8) return;
     gesture.moved = true;
+    draggedMarker.current = true;
     const pose = poseRef.current;
     const pt = getCanvasPoint(e.clientX, e.clientY);
     if (!gesture.ball || !pose || !pt) return;
@@ -2260,12 +2273,11 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     if (!gesture || gesture.pointerId !== e.pointerId) return;
     if (e.type === 'pointerup') {
       moveReviewGesture(e);
-      if (!gesture.moved) {
-        if (gesture.ball) setFixBallId(gesture.ball.id);
-        else {
-          const pt = getCanvasPoint(e.clientX, e.clientY);
-          if (pt) addSnapshotBall(pt);
-        }
+      // Markers open on click, after the tap has fully ended. Opening on pointerup
+      // can deliver the same touch's click to a newly mounted picker button.
+      if (!gesture.moved && !gesture.ball) {
+        const pt = getCanvasPoint(e.clientX, e.clientY);
+        if (pt) addSnapshotBall(pt);
       }
     } else if (gesture.moved && gesture.ball) {
       const original = gesture.ball;
@@ -2351,16 +2363,11 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     const pinch = pinchRef.current;
     if (pinch && pointersRef.current.size >= 2) {
       const [a, b] = [...pointersRef.current.values()];
-      const range = camCaps.zoom ?? DIGITAL_ZOOM_RANGE;
       const ratio = Math.hypot(a.x - b.x, a.y - b.y) / pinch.startDist;
-      const zoom = Math.max(
-        Math.max(1, range.min),
-        Math.min(Math.min(8, range.max), pinch.startZoom * ratio)
-      );
       const t = performance.now();
       if (t - pinch.lastAt > 50) {
         pinch.lastAt = t;
-        handleZoomChange(Number(zoom.toFixed(2)));
+        handleZoomChange(pinch.startZoom * ratio);
       }
       return;
     }
@@ -2491,8 +2498,8 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     return [{ ball, p, radius }];
   }) : [];
   const selected = markers.find(({ ball }) => ball.id === fixBallId);
-  const reviewCount = markers.filter(({ ball }) => ball.needsReview).length;
-  const stillAspect = frozen && stage ? stageSize.w / stageSize.h : null;
+  const toReview = markers.filter(({ ball }) => ball.needsReview);
+  const stageAspect = frozen && stage ? stageSize.w / stageSize.h : engine === 'camera' ? videoAspect : null;
 
   // Shared minimal bottom magic action bar (renders identically inside WebXR & Camera/Sim!)
   const renderLockedActionBar = () => (
@@ -2884,7 +2891,10 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   return (
     <>
       {/* Eagerly mounted hidden video for instant iOS/Camera fallback */}
-      <video ref={videoRef} playsInline muted className="hidden" />
+      <video ref={videoRef} playsInline muted className="hidden" onResize={e => {
+        const { videoWidth, videoHeight } = e.currentTarget;
+        if (videoWidth && videoHeight) setVideoAspect(videoWidth / videoHeight);
+      }} />
 
       {/* EAGERLY MOUNTED WEBXR DOM OVERLAY ROOT (hidden until engine === 'webxr' so requestSession starts on 1st click!) */}
       <div
@@ -3050,10 +3060,10 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
           aria-modal="true"
           aria-label="Live AR Table"
         >
-          {/* Full-Bleed Edge-to-Edge Live Camera Canvas! */}
-          <div className="absolute inset-0 m-auto" style={stillAspect ? {
-            width: `min(100%, ${100 * stillAspect}dvh)`,
-            height: `min(100%, ${100 / stillAspect}vw)`,
+          {/* Fit the whole sensor frame so the preview and the scan keep all four corners. */}
+          <div className="absolute inset-0 m-auto" style={stageAspect ? {
+            width: `min(100%, ${100 * stageAspect}dvh)`,
+            height: `min(100%, ${100 / stageAspect}vw)`,
           } : undefined}>
             <canvas
               ref={stageCanvasRef}
@@ -3072,21 +3082,22 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                 onPointerUp={endReviewGesture}
                 onPointerCancel={endReviewGesture}
                 onLostPointerCapture={endReviewGesture}
-                onClick={(e) => { if (e.detail === 0) setFixBallId(ball.id); }}
+                onClick={(e) => { if (!draggedMarker.current || e.detail === 0) setFixBallId(ball.id); }}
                 style={{
                   left: `${100 * p.x / stageSize.w}%`, top: `${100 * p.y / stageSize.h}%`,
-                  width: `max(16px, ${230 * radius / stageSize.w}%)`,
+                  width: `max(21px, ${230 * radius / stageSize.w}%)`,
                 }}
                 className={`absolute aspect-square -translate-x-1/2 -translate-y-1/2 touch-none rounded-full border-2 bg-transparent cursor-grab active:cursor-grabbing ${ball.needsReview ? 'border-amber-300' : 'border-felt-300/80'}`}>
-                <span className={`absolute bottom-full left-1/2 -translate-x-1/2 mb-0.5 rounded-full px-1.5 text-[10px] font-bold whitespace-nowrap ${ball.needsReview ? 'bg-amber-300 text-zinc-950' : 'bg-zinc-950/75 text-white'}`}>
+                <span className={`absolute bottom-full left-1/2 -translate-x-1/2 mb-0.5 rounded-full min-w-5 px-1.5 text-[11px] leading-5 shadow-md font-bold whitespace-nowrap ${ball.needsReview ? 'bg-amber-300 text-zinc-950' : 'bg-zinc-950/85 text-white'}`}>
                   {ball.ballType === 'cue' ? 'Cue' : getBallLabel(ball.ballType)}{ball.needsReview && ' ?'}
                 </span>
               </button>
             ))}
           </div>
-          {stage && selected && pendingSnapshot && (
+          {selected && pendingSnapshot && frozenRef.current && (
             <SnapshotBallPicker key={selected.ball.id} ball={selected.ball}
-              balls={pendingSnapshot.balls} types={fixTypes} poolSet={pendingSnapshot.poolSet} stage={stage} center={selected.p}
+              balls={pendingSnapshot.balls} types={fixTypes} poolSet={pendingSnapshot.poolSet}
+              frame={frozenRef.current} center={selected.p} radius={selected.radius}
               onChoose={handleFixBallType} onClose={() => setFixBallId(null)} onRemove={handleFixBallRemove} />
           )}
 
@@ -3109,7 +3120,12 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                 {frozen
                   ? adjustingCorners || !pendingSnapshot
                     ? 'Set the corners'
-                    : reviewCount ? `Check ${reviewCount} amber ${reviewCount === 1 ? 'ball' : 'balls'} · drag to move`
+                    : toReview.length ? (
+                      <button type="button" className="text-amber-300 min-h-6"
+                        onClick={() => setFixBallId(toReview[0].ball.id)}>
+                        Review {toReview.length} {toReview.length === 1 ? 'ball' : 'balls'} →
+                      </button>
+                    )
                     : 'Tap to edit · drag to move'
                   : !isLocked
                   ? engine === 'camera' && tableStatus === 'clipped'
@@ -3120,7 +3136,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                     ? `All ${totalTargets} in place ✓`
                     : `${lockedCount}/${totalTargets} in place`
                   : engine === 'camera' && tableStatus === 'clipped'
-                  ? 'Step back to fit the table'
+                  ? zoomRange.min < camSettings.zoom ? 'Zoom out to fit the table' : 'Raise the phone to fit the table'
                   : engine === 'camera' && tableStatus === 'low-angle'
                   ? 'Raise the phone for a clearer view'
                   : engine === 'sim'
@@ -3245,6 +3261,12 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                 <ZoomIn className={`w-4 h-4 ${camPanelOpen ? '' : 'text-sky-300'}`} />
                 <span>{camSettings.zoom.toFixed(1)}×</span>
               </button>
+              {zoomRange.min < 1 && !camPanelOpen && camSettings.zoom > zoomRange.min && (
+                <button type="button" onClick={() => handleZoomChange(zoomRange.min)}
+                  className="h-9 rounded-2xl border border-sky-300/50 bg-zinc-950/80 px-3 text-xs font-bold text-sky-200">
+                  Wide {zoomRange.min}×
+                </button>
+              )}
               {camCaps.torch && (
                 <button
                   type="button"
@@ -3266,10 +3288,10 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
             <div
               data-testid="ar-camera-panel"
               onPointerDown={(e) => e.stopPropagation()}
-              className="relative z-10 mt-2 ml-3 self-start w-[min(20.5rem,calc(100%-1.5rem))] p-3 rounded-2xl bg-zinc-950/92 border border-white/15 backdrop-blur-xl shadow-2xl space-y-3"
+              className="absolute z-20 top-[calc(6rem+env(safe-area-inset-top))] left-3 max-h-[calc(100dvh-7rem-env(safe-area-inset-top))] overflow-y-auto overscroll-contain w-[min(20.5rem,calc(100%-1.5rem))] p-3 rounded-2xl bg-zinc-950/95 border border-white/15 backdrop-blur-xl shadow-2xl space-y-3"
             >
               <div className="flex items-center justify-between gap-2 text-[11px] font-bold uppercase tracking-wider text-zinc-400">
-                <span>Camera Light &amp; Zoom</span>
+                <span>Camera controls</span>
                 <button
                   type="button"
                   onClick={() => setCamPanelOpen(false)}
@@ -3279,6 +3301,16 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                   <X className="w-3.5 h-3.5" />
                 </button>
               </div>
+              {lenses.length > 1 && (
+                <select value={lensId} aria-label="Camera lens"
+                  className="w-full rounded-lg border border-white/20 bg-zinc-900 px-2 py-2 text-xs text-white"
+                  onChange={e => void startLiveCameraFallback(arTargetsRef.current, e.target.value)}>
+                  {!lensId && <option value="" disabled>Choose lens</option>}
+                  {lenses.map((lens, i) => <option key={lens.deviceId} value={lens.deviceId}>
+                    {lens.label || `Camera ${i + 1}`}
+                  </option>)}
+                </select>
+              )}
               <div className="flex items-center gap-2 text-zinc-200">
                 <Sun className="w-4 h-4 flex-shrink-0 text-amber-300" />
                 <button
@@ -3319,16 +3351,34 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                     className="flex-1 min-w-0 accent-amber-400"
                   />
                 )}
+                <span className="text-[11px] text-amber-200 tabular-nums">
+                  {camCaps.exposure ? `${camSettings.exposure.toFixed(1)} EV` : `View ${Math.round(softBrightness * 100)}%`}
+                </span>
               </div>
+              {camCaps.temperature && (
+                <div className="space-y-1">
+                  <div className="flex justify-between items-center text-xs font-semibold text-zinc-200">
+                    <span>White balance {camSettings.temperature !== null && `· ${camSettings.temperature} K`}</span>
+                    <button type="button" aria-pressed={camSettings.temperature === null}
+                      onClick={() => changeCamera('temperature', null)}
+                      className="rounded-lg px-2.5 h-7 bg-white/10 aria-pressed:bg-sky-400 aria-pressed:text-zinc-950">Auto</button>
+                  </div>
+                  <input type="range" aria-label="White balance in kelvin"
+                    min={camCaps.temperature.min} max={camCaps.temperature.max} step={camCaps.temperature.step}
+                    value={camSettings.temperature ?? cameraStep(camCaps.temperature, 5000)}
+                    onChange={e => changeCamera('temperature', Number(e.target.value))}
+                    className="w-full accent-sky-300" />
+                </div>
+              )}
               <div className="space-y-2">
                 <div className="flex items-center gap-2 text-zinc-200">
                   <ZoomIn className="w-4 h-4 flex-shrink-0 text-sky-300" />
                   <input
                     type="range"
                     aria-label="Zoom"
-                    min={Math.max(1, (camCaps.zoom ?? DIGITAL_ZOOM_RANGE).min)}
-                    max={Math.min(8, (camCaps.zoom ?? DIGITAL_ZOOM_RANGE).max)}
-                    step={(camCaps.zoom ?? DIGITAL_ZOOM_RANGE).step}
+                    min={zoomRange.min}
+                    max={zoomRange.max}
+                    step={zoomRange.step}
                     value={camSettings.zoom}
                     onChange={(e) => handleZoomChange(Number(e.target.value))}
                     className="flex-1 min-w-0 accent-sky-400"
@@ -3338,8 +3388,8 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                   </span>
                 </div>
                 <div className="flex items-center gap-1.5 pl-6">
-                  {[1, 1.5, 2, 3]
-                    .filter((z) => z <= (camCaps.zoom ?? DIGITAL_ZOOM_RANGE).max)
+                  {[...new Set([zoomRange.min, 0.6, 1, 2, 3].filter(z => z >= zoomRange.min && z <= zoomRange.max)
+                    .map(z => cameraStep(zoomRange, z)))]
                     .map((preset) => {
                       const active = Math.abs(camSettings.zoom - preset) < 0.08;
                       return (
@@ -3359,6 +3409,11 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
                     })}
                 </div>
               </div>
+              {(zoomRange.min >= 1 || !camCaps.temperature) && (
+                <p className="text-[11px] leading-snug text-zinc-300">
+                  Missing a lens or white balance? Use your phone’s Camera app, then import with Photo.
+                </p>
+              )}
             </div>
           )}
 

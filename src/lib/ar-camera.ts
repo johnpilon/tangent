@@ -20,6 +20,8 @@ export interface CameraCapabilities {
   zoom: CameraRange | null;
   /** Exposure compensation in EV stops */
   exposure: CameraRange | null;
+  /** Manual colour temperature in kelvin, with a way back to auto */
+  temperature: CameraRange | null;
   torch: boolean;
 }
 
@@ -27,17 +29,24 @@ export interface CameraSettings {
   /** Hardware zoom when supported, otherwise the digital crop factor (>= 1) */
   zoom: number;
   exposure: number;
+  temperature: number | null;
   torch: boolean;
 }
 
 export const NO_CAMERA_CAPABILITIES: CameraCapabilities = {
   zoom: null,
   exposure: null,
+  temperature: null,
   torch: false,
 };
 
 /** Digital zoom range used when the lens cannot zoom itself */
 export const DIGITAL_ZOOM_RANGE: CameraRange = { min: 1, max: 3, step: 0.05 };
+
+export function cameraStep(range: CameraRange, value: number): number {
+  const steps = Math.round((value - range.min) / range.step);
+  return Number(Math.max(range.min, Math.min(range.max, range.min + steps * range.step)).toFixed(4));
+}
 
 interface RawRange {
   min?: number;
@@ -59,7 +68,7 @@ export function readCameraCapabilities(track: MediaStreamTrack | null | undefine
 } {
   const fallback = {
     capabilities: NO_CAMERA_CAPABILITIES,
-    settings: { zoom: 1, exposure: 0, torch: false },
+    settings: { zoom: 1, exposure: 0, torch: false, temperature: null },
   };
   if (!track || typeof track.getCapabilities !== 'function') return fallback;
   try {
@@ -67,9 +76,12 @@ export function readCameraCapabilities(track: MediaStreamTrack | null | undefine
     const current = (track.getSettings?.() ?? {}) as Record<string, unknown>;
     const zoom = toRange(caps.zoom);
     const exposure = toRange(caps.exposureCompensation);
+    const modes = caps.whiteBalanceMode;
+    const temperature = Array.isArray(modes) && modes.includes('manual') && modes.includes('continuous')
+      ? toRange(caps.colorTemperature) : null;
     const torch = caps.torch === true || (Array.isArray(caps.torch) && caps.torch.includes(true));
     return {
-      capabilities: { zoom, exposure, torch },
+      capabilities: { zoom, exposure, torch, temperature },
       settings: {
         zoom: zoom && typeof current.zoom === 'number' ? current.zoom : 1,
         exposure:
@@ -77,6 +89,8 @@ export function readCameraCapabilities(track: MediaStreamTrack | null | undefine
             ? current.exposureCompensation
             : 0,
         torch: current.torch === true,
+        temperature: temperature && current.whiteBalanceMode === 'manual' &&
+          typeof current.colorTemperature === 'number' ? current.colorTemperature : null,
       },
     };
   } catch {
@@ -87,19 +101,28 @@ export function readCameraCapabilities(track: MediaStreamTrack | null | undefine
 /** Push one hardware setting to the camera. Resolves false when the device refuses it. */
 export async function applyCameraSetting(
   track: MediaStreamTrack | null | undefined,
-  setting: 'zoom' | 'exposure' | 'torch',
-  value: number | boolean
+  setting: keyof CameraSettings,
+  value: number | boolean | null
 ): Promise<boolean> {
   if (!track || typeof track.applyConstraints !== 'function') return false;
-  const advanced: Record<string, unknown> =
-    setting === 'zoom'
-      ? { zoom: value }
-      : setting === 'exposure'
-        ? { exposureMode: 'continuous', exposureCompensation: value }
-        : { torch: value };
   try {
-    await track.applyConstraints({ advanced: [advanced] } as unknown as MediaTrackConstraints);
-    return true;
+    const key = setting === 'exposure' ? 'exposureCompensation' :
+      setting === 'temperature' ? 'colorTemperature' : setting;
+    const controls: Record<string, unknown> = { [key]: value };
+    if (setting === 'temperature') {
+      controls.whiteBalanceMode = value === null ? 'continuous' : 'manual';
+    }
+    // Chromium rejects image controls mixed with stream dimensions. Keep lens
+    // controls together so automatic exposure doesn't undo a pinch or manual WB.
+    const advanced = Object.assign({}, ...(track.getConstraints?.().advanced ?? []), controls);
+    if (setting === 'temperature' && value === null) delete advanced.colorTemperature;
+    await track.applyConstraints({ advanced: [advanced] });
+    // Advanced constraints can be silently ignored.
+    const actual = (track.getSettings?.() ?? {}) as Record<string, unknown>;
+    if (setting === 'temperature' && actual.whiteBalanceMode && actual.whiteBalanceMode !== controls.whiteBalanceMode) return false;
+    const observed = actual[key];
+    return observed === undefined || value === null || observed === value ||
+      (typeof observed === 'number' && typeof value === 'number' && Math.abs(observed - value) < 0.001);
   } catch {
     return false;
   }

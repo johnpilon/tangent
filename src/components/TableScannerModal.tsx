@@ -541,9 +541,9 @@ export default function TableScannerModal({
           : undefined;
       return prev.map((b) =>
         b.id === ballId
-          ? { ...b, ballType: nextType }
+          ? { ...b, ballType: nextType, needsReview: false, alternatives: [] }
           : holder && b.id === holder.id
-          ? { ...b, ballType: current.ballType }
+          ? { ...b, ballType: current.ballType, needsReview: true, alternatives: [] }
           : b
       );
     });
@@ -784,11 +784,8 @@ export default function TableScannerModal({
 
               {pickerPlatform === 'android-samsung' && (
                 <div className="rounded-xl bg-sky-500/10 border border-sky-400/25 px-3 py-2 text-[11px] text-sky-100/90 leading-snug">
-                  <strong className="text-sky-200">Samsung Internet tip:</strong> In Android&apos;s
-                  action sheet, tap <strong className="text-white">Files</strong> (blue folder icon)
-                  to browse recent photos visually — or open Tangent in{' '}
-                  <strong className="text-white">Chrome</strong> for Android&apos;s direct Photo
-                  Picker.
+                  For a wider shot, take a 0.6× photo in Samsung Camera first. Choose Gallery above
+                  and tap the blue <strong className="text-white">Files</strong> icon.
                 </div>
               )}
 
@@ -1005,9 +1002,6 @@ export default function TableScannerModal({
                     />
                   )}
                   <span className="font-semibold truncate">{photoQuality.label}</span>
-                  <span className="px-1.5 py-0.5 rounded-full bg-black/25 border border-white/10 text-[10.5px] font-semibold whitespace-nowrap flex-shrink-0">
-                    {Math.round(autoCornerConfidence * 100)}%
-                  </span>
                 </div>
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <button
@@ -1056,7 +1050,6 @@ export default function TableScannerModal({
                       <g
                         key={b.id}
                         transform={`translate(${cx}, ${cy})`}
-                        opacity={overlayOpacity}
                         style={{ cursor: 'pointer' }}
                         onClick={(e) => {
                           e.stopPropagation();
@@ -1068,16 +1061,15 @@ export default function TableScannerModal({
                           cy="0"
                           r={verifyBallR + 6}
                           fill="transparent"
-                          stroke={isEditing ? '#38bdf8' : 'rgba(52, 211, 153, 0.75)'}
-                          strokeWidth={isEditing ? 3 : 1.8}
-                          strokeDasharray={isEditing ? undefined : '4 3'}
+                          stroke={isEditing ? '#38bdf8' : b.needsReview ? '#fcd34d' : 'rgba(52, 211, 153, 0.75)'}
+                          opacity={isEditing || b.needsReview ? 1 : overlayOpacity}
+                          strokeWidth={isEditing || b.needsReview ? 4 : 1.8}
+                          strokeDasharray={isEditing || b.needsReview ? undefined : '4 3'}
                         />
-                        <Ball
-                          ballType={b.ballType}
-                          radius={verifyBallR}
-                          ballStyle={ballStyleId}
-                          showShadow={false}
-                        />
+                        <g opacity={overlayOpacity}>
+                          <Ball ballType={b.ballType} radius={verifyBallR}
+                            ballStyle={b.poolSet === 'tv' ? 'tv-pro' : ballStyleId} showShadow={false} />
+                        </g>
                       </g>
                     );
                   })}
@@ -1087,7 +1079,10 @@ export default function TableScannerModal({
               {/* Tap-balls helper directly under the warped preview so it is never clipped behind the footer */}
               <div className="text-[11px] text-zinc-300/90 flex items-start gap-1.5 leading-snug px-0.5">
                 <Plus className="w-3.5 h-3.5 text-emerald-400 flex-shrink-0 mt-0.5" />
-                <span>Tap any ball to rename or remove · Tap empty felt to add a missed ball</span>
+                <span>
+                  {detectedBalls.some(b => b.needsReview) && <strong className="text-amber-300">Check the amber rings. </strong>}
+                  Tap a ball to edit or empty felt to add.
+                </span>
               </div>
 
               {/* 1-Tap Ball Number Switcher / Deleter */}
@@ -1119,7 +1114,7 @@ export default function TableScannerModal({
                         }`}
                       >
                         <svg width="28" height="28" viewBox="-15 -15 30 30">
-                          <Ball ballType={bt} radius={13} ballStyle={ballStyleId} showShadow={false} />
+                          <Ball ballType={bt} radius={13} ballStyle={editingBall.poolSet === 'tv' ? 'tv-pro' : ballStyleId} showShadow={false} />
                         </svg>
                       </button>
                     ))}
