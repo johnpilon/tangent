@@ -390,7 +390,8 @@ async function runSession(session: XrSessionLike, gl: WebGLRenderingContext, opt
   let toleranceId = opts.toleranceId;
   let flipSideOverride: boolean | undefined = undefined;
 
-  let phase: WebXrPhase = 'scanning';
+  // A session can end during startup, before the first tracked frame arrives.
+  let phase: WebXrPhase = 'idle';
   let hasCameraAccess = false;
   let latestReticle: Vec3 | null = null;
   let anchor1: Vec3 | null = null;
@@ -480,6 +481,10 @@ async function runSession(session: XrSessionLike, gl: WebGLRenderingContext, opt
 
     const viewerPose = frame.getViewerPose(localSpace);
     if (!viewerPose || viewerPose.views.length === 0) return;
+    if (phase === 'idle') {
+      phase = 'scanning';
+      emitState();
+    }
 
     const view = viewerPose.views[0];
     const viewMat = view.transform.matrix;

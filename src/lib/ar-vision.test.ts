@@ -34,6 +34,7 @@ import {
   cameraStep,
   coverSourceRect,
   readCameraCapabilities,
+  requestCameraResolution,
   scaleQuad,
   snapCornerToDetected,
 } from './ar-camera';
@@ -811,6 +812,22 @@ describe('AR: squared-up photo and exposure', () => {
 });
 
 describe('AR camera helpers', () => {
+  it('keeps resolution requests on the same sensor axes when phone settings rotate', async () => {
+    let size = { width: 1080, height: 1920 };
+    const requests: MediaTrackConstraints[] = [];
+    const track = {
+      getSettings: () => size,
+      applyConstraints: async (c: MediaTrackConstraints) => { requests.push(c); },
+    } as unknown as MediaStreamTrack;
+    await requestCameraResolution(track, 3840, 2160);
+    size = { width: 3840, height: 2160 };
+    await requestCameraResolution(track, 1920, 1080);
+    expect(requests).toMatchObject([
+      { width: { ideal: 3840 }, height: { ideal: 2160 }, resizeMode: { ideal: 'none' } },
+      { width: { ideal: 1920 }, height: { ideal: 1080 }, resizeMode: { ideal: 'none' } },
+    ]);
+  });
+
   it('keeps ultra-wide zoom and white balance together, separate from video resolution', async () => {
     let constraints: MediaTrackConstraints = { width: { ideal: 1920 } };
     const track = {

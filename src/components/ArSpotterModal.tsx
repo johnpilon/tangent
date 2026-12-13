@@ -71,6 +71,7 @@ import {
 import {
   alignCornerLabels,
   applyCameraSetting,
+  cameraResolution,
   cameraStep,
   coverSourceRect,
   DIGITAL_ZOOM_RANGE,
@@ -305,6 +306,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
   const [open, setOpen] = useState(false);
   const [intent, setIntent] = useState<ArEntryIntent>('spot');
   const [engine, setEngine] = useState<ArEngine>('idle');
+  const [cameraError, setCameraError] = useState<string | null>(null);
   const [webXrSupported, setWebXrSupported] = useState(false);
 
   // Target virtual balls being projected onto the real table (can be edited live via + Ball or Drill!)
@@ -506,12 +508,11 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     }
   }, []);
 
-  // Bumped on every close, so a camera that finishes starting after the view was closed is
-  // switched straight off again instead of being left running with nothing on screen.
-  const closeCountRef = useRef(0);
+  // Only the latest launch may attach a stream or change the visible view.
+  const attemptRef = useRef(0);
 
   const closeAll = useCallback(() => {
-    closeCountRef.current++;
+    attemptRef.current++;
     stopCameraStream();
     if (xrSessionRef.current) {
       xrSessionRef.current.stop();
@@ -519,6 +520,13 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     }
     setOpen(false);
     setEngine('idle');
+    setCameraError(null);
+    setStatusBanner(null);
+    setShowMap(false);
+    pointersRef.current.clear();
+    pinchRef.current = null;
+    targetGesture.current = null;
+    setActiveCornerIdx(null);
     setPlacingBallType(null);
     setDrillPickerOpen(false);
     setPendingSnapshot(null);
@@ -543,6 +551,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
 
   useEffect(() => {
     return () => {
+      attemptRef.current++;
       stopCameraStream();
       xrSessionRef.current?.stop();
     };
@@ -550,6 +559,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
 
   const startSimFallback = useCallback(
     (targets: PlacedBall[]) => {
+      attemptRef.current++;
       stopCameraStream();
       memoryRef.current.clear();
       setVerification(null);
@@ -579,18 +589,12 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     [stopCameraStream, tableSizeId]
   );
 
-  const startLiveCameraFallback = useCallback(
-    async (targets: PlacedBall[], deviceId?: string, capture = false) => {
-      const unavailable = () => {
-        if (capture && onOpenPhotoScanner) {
-          closeAll();
-          onOpenPhotoScanner();
-          return;
-        }
-        setStatusBanner('Camera unavailable · Practice preview');
-        startSimFallback(targets);
-        if (targets.length) setShowMap(true);
-      };
+  const startCamera = useCallback(
+    async (deviceId?: string) => {
+      const id = ++attemptRef.current;
+      setEngine('idle');
+      setCameraError(null);
+      setCamPanelOpen(false);
       stopCameraStream();
       setLensId('');
       setLenses([]);
@@ -615,37 +619,49 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       setTableStatus('searching');
 
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        unavailable();
+        setCameraError('Live camera access is unavailable in this browser.');
         return;
       }
 
-      const closesAtStart = closeCountRef.current;
       try {
         // Full-HD stream: the live view tracks on a small copy, snapshots read the full frame
         const connect = (id?: string) => navigator.mediaDevices.getUserMedia({
           video: {
             ...(id ? { deviceId: { exact: id } } : { facingMode: { ideal: 'environment' } }),
-            width: { ideal: 1920 },
-            height: { ideal: 1080 },
-            resizeMode: { ideal: 'none' },
-          } as MediaTrackConstraints & { resizeMode: ConstrainDOMString },
+            ...cameraResolution(1920, 1080),
+          },
           audio: false,
         });
-        const stream = await connect(deviceId).catch((error) => {
-          if (!deviceId || closeCountRef.current !== closesAtStart) throw error;
+        const stream = await connect(deviceId).catch(async (error) => {
+          if (attemptRef.current !== id) throw error;
+          // A just-closed camera or AR session can still be releasing the lens.
+          if (error.name === 'NotReadableError' || error.name === 'AbortError') {
+            await new Promise(resolve => setTimeout(resolve, 350));
+            if (attemptRef.current !== id) throw error;
+            return connect(deviceId);
+          }
+          if (!deviceId || error.name === 'NotAllowedError') throw error;
           flashStatus('Lens unavailable. Using the default camera.');
           return connect();
         });
-        if (closeCountRef.current !== closesAtStart) {
+        if (attemptRef.current !== id) {
           for (const t of stream.getTracks()) t.stop();
           return;
         }
         streamRef.current = stream;
-        if (videoRef.current) {
-          videoRef.current.srcObject = stream;
-          videoRef.current.play().catch(() => {});
-        }
         const track = stream.getVideoTracks()[0];
+        const video = videoRef.current;
+        if (!video || !track || track.readyState === 'ended') throw new Error('No camera track');
+        track.addEventListener('ended', () => {
+          if (streamRef.current !== stream || frozenRef.current) return;
+          attemptRef.current++;
+          stopCameraStream();
+          setEngine('idle');
+          setCameraError('The camera disconnected. Try reconnecting.');
+        }, { once: true });
+        video.srcObject = stream;
+        await video.play();
+        if (attemptRef.current !== id) return;
         setLensId(track.getSettings?.().deviceId ?? '');
         // Some phones expose ultra-wide as a separate video input, even with a 1× zoom floor.
         void navigator.mediaDevices.enumerateDevices?.().then(devices => {
@@ -662,18 +678,28 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
         setSoftBrightness(1);
         setAutoLight(true);
         setEngine('camera');
-      } catch {
-        if (closeCountRef.current !== closesAtStart) return;
-        unavailable();
+      } catch (error) {
+        if (attemptRef.current !== id) return;
+        stopCameraStream();
+        const name = error instanceof Error ? error.name : '';
+        setCameraError(name === 'NotAllowedError'
+          ? 'Allow camera access for Tangent in your browser settings, then try again.'
+          : name === 'NotReadableError'
+          ? 'The camera is busy. Close any other app using it and try again.'
+          : 'The camera couldn’t start. Try again or use another option below.');
       }
     },
-    [closeAll, flashStatus, onOpenPhotoScanner, startSimFallback, stopCameraStream]
+    [flashStatus, stopCameraStream]
   );
 
   // Place targets in a world coordinate system. Only a camera scan needs the lens controls.
   const startWalkUp = useCallback(() => {
-    if (!xrOverlayRootRef.current || !xrOverlayCanvasRef.current) return;
-    const launchId = closeCountRef.current;
+    if (!xrOverlayRootRef.current || !xrOverlayCanvasRef.current) {
+      void startCamera();
+      return;
+    }
+    const launchId = ++attemptRef.current;
+    let sawFrame = false;
     stopCameraStream();
     frozenRef.current = null;
     setFrozen(false);
@@ -681,7 +707,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     setCamPanelOpen(false);
     setEngine('webxr');
     setXrState({
-      phase: 'scanning', hasReticleHit: false, hasCameraAccess: false, autoLockCandidate: false,
+      phase: 'idle', hasReticleHit: false, hasCameraAccess: false, autoLockCandidate: false,
       anchor1: null, anchor2: null, tableFrame: null, verification: null, error: null,
     });
     startWebXrArSession({
@@ -694,40 +720,43 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       getShowGuides: () => showGuidesRef.current,
       getManualSpottedIds: () => xrManualSpottedRef.current,
       onStateChange: (next) => {
-        if (closeCountRef.current === launchId) setXrState(next);
+        if (attemptRef.current !== launchId) return;
+        if (next.phase !== 'idle') sawFrame = true;
+        setXrState(next);
       },
       onSessionEnd: () => {
-        if (closeCountRef.current !== launchId) return;
+        if (attemptRef.current !== launchId) return;
         xrSessionRef.current = null;
-        setOpen(false);
-        setEngine('idle');
+        if (sawFrame) closeAll();
+        else void startCamera();
       },
     })
       .then((handle) => {
-        if (closeCountRef.current !== launchId) void handle.stop();
+        if (attemptRef.current !== launchId) void handle.stop();
         else xrSessionRef.current = handle;
       })
       .catch(() => {
-        if (closeCountRef.current !== launchId) return;
-        startLiveCameraFallback(arTargetsRef.current);
+        if (attemptRef.current === launchId) void startCamera();
       });
-  }, [startLiveCameraFallback, stopCameraStream, tableSizeId]);
+  }, [closeAll, startCamera, stopCameraStream, tableSizeId]);
 
   const leaveWalkUp = useCallback(async () => {
     const session = xrSessionRef.current;
-    const switchId = ++closeCountRef.current;
+    const switchId = ++attemptRef.current;
+    setEngine('idle');
     xrSessionRef.current = null;
     try {
       await session?.stop();
     } catch {
       // already ended
     }
-    if (closeCountRef.current === switchId) await startLiveCameraFallback(arTargetsRef.current);
-  }, [startLiveCameraFallback]);
+    if (attemptRef.current === switchId) await startCamera();
+  }, [startCamera]);
 
   // Prepare initial balls/annotations for chosen intent and launch BEST AR engine IMMEDIATELY!
   const launch = useCallback(
     (nextIntent: ArEntryIntent) => {
+      if (open) return;
       setShowMap(false);
       setIntent(nextIntent);
       setPendingSnapshot(null);
@@ -773,19 +802,20 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
       setOpen(true);
 
       if ((nextIntent === 'spot' || nextIntent === 'drill') && webXrSupportedRef.current) startWalkUp();
-      else void startLiveCameraFallback(initialTargets, undefined, nextIntent === 'capture' || nextIntent === 'simulate');
+      else void startCamera();
     },
-    [activeDrill, activeDrillStepIndex, annotations, balls, onSelectDrillFromAr, startLiveCameraFallback, startWalkUp]
+    [open, activeDrill, activeDrillStepIndex, annotations, balls, onSelectDrillFromAr, startCamera, startWalkUp]
   );
 
   useImperativeHandle(ref, () => ({ launch }), [launch]);
 
   // Android Back: close the topmost AR panel first, then the AR view itself.
   useBackDismiss(open, () => { closeAll(); onBack(intent); }, BACK_PRIORITY.fullView);
-  useBackDismiss(open && drillPickerOpen, () => setDrillPickerOpen(false), BACK_PRIORITY.fullViewPanel);
+  const toolsVisible = open && engine !== 'idle' && (engine !== 'webxr' || xrState.phase === 'locked');
+  useBackDismiss(toolsVisible && drillPickerOpen, () => setDrillPickerOpen(false), BACK_PRIORITY.fullViewPanel);
   useBackDismiss(open && camPanelOpen, () => setCamPanelOpen(false), BACK_PRIORITY.fullViewPanel);
   useBackDismiss(open && fixBallId !== null, () => setFixBallId(null), BACK_PRIORITY.fullViewPanel + 3);
-  useBackDismiss(open && !!placingBallType && (engine !== 'webxr' || xrState.phase === 'locked') && !frozen && !pendingSnapshot, () => setPlacingBallType(null), BACK_PRIORITY.fullView + 1);
+  useBackDismiss(toolsVisible && !!placingBallType && !frozen && !pendingSnapshot, () => setPlacingBallType(null), BACK_PRIORITY.fullView + 1);
   useBackDismiss(open && showMap, () => setShowMap(false), BACK_PRIORITY.fullViewPanel + 2);
 
   // Keep WebXR config synced
@@ -2701,13 +2731,41 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
     </div>
   );
 
+  const startingXr = engine === 'webxr' && xrState.phase === 'idle';
+  const startup = (
+    <div role="dialog" aria-modal="true" aria-label="Camera startup"
+      onPointerDown={e => e.stopPropagation()}
+      className="fixed inset-0 z-[80] grid place-items-center overflow-y-auto bg-black/85 p-5 backdrop-blur-md">
+      <div className="flex w-full max-w-xs flex-col items-center gap-3 text-center text-white">
+        <ScanEye className="h-9 w-9 text-emerald-300 motion-safe:animate-pulse" />
+        {cameraError ? <>
+          <h2 className="text-xl font-semibold">Camera unavailable</h2>
+          <p role="alert" className="text-sm text-zinc-300">{cameraError}</p>
+          <button className="w-full rounded-xl bg-emerald-300 p-3 font-bold text-zinc-950"
+            onClick={() => void startCamera()}>Try again</button>
+          {arTargets.length > 0 && <button className="w-full rounded-xl bg-white/10 p-3"
+            onClick={() => setShowMap(true)}>Diamond guide</button>}
+          {intent === 'spot' || intent === 'drill' ?
+            <button className="p-2" onClick={() => startSimFallback(arTargets)}>Practice preview</button> :
+            <button className="p-2" onClick={() => { closeAll(); onOpenPhotoScanner?.(); }}>Use a photo</button>}
+        </> : <>
+          <p role="status" className="text-lg font-semibold">{startingXr ? 'Opening AR…' : 'Opening camera…'}</p>
+          {startingXr && <button onClick={() => void leaveWalkUp()} className="rounded-xl bg-white/10 p-3">Use camera</button>}
+        </>}
+        <button className="px-6 py-3 text-zinc-300" onClick={() => { closeAll(); onBack(intent); }}>Cancel</button>
+      </div>
+      {mapGuide}
+    </div>
+  );
+
   // Guard unused feature flag constant cleanly
   void ENABLE_CARD_SCALE_CHECK;
 
   return (
     <>
       {/* Eagerly mounted hidden video for instant iOS/Camera fallback */}
-      <video ref={videoRef} playsInline muted className="hidden" />
+      <video ref={videoRef} playsInline muted className="fixed top-0 left-0 h-px w-px opacity-0 pointer-events-none" />
+      {open && engine === 'idle' && startup}
 
       {/* EAGERLY MOUNTED WEBXR DOM OVERLAY ROOT (hidden until engine === 'webxr' so requestSession starts on 1st click!) */}
       <div
@@ -2728,7 +2786,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
           className="absolute inset-0 w-full h-full touch-none"
         />
 
-        {engine === 'webxr' && mapGuide}
+        {startingXr ? startup : engine === 'webxr' && mapGuide}
         {/* Minimal Floating Top Pill */}
         <div
           onPointerDown={(e) => e.stopPropagation()}
@@ -3124,7 +3182,7 @@ const ArSpotterModal = forwardRef<ArSpotterHandle, ArSpotterModalProps>(function
               {lenses.length > 1 && (
                 <select value={lensId} aria-label="Camera lens"
                   className="w-full rounded-lg border border-white/20 bg-zinc-900 px-2 py-2 text-xs text-white"
-                  onChange={e => void startLiveCameraFallback(arTargetsRef.current, e.target.value)}>
+                  onChange={e => void startCamera(e.target.value)}>
                   {!lensId && <option value="" disabled>Choose lens</option>}
                   {lenses.map((lens, i) => <option key={lens.deviceId} value={lens.deviceId}>
                     {lens.label || `Camera ${i + 1}`}

@@ -128,6 +128,17 @@ export async function applyCameraSetting(
   }
 }
 
+// Constraints use the camera's primary axes. getSettings() and videoWidth/Height
+// may already be rotated for a portrait phone. Swapping the request to match
+// them would crop the sensor in the opposite direction until the next restart.
+export function cameraResolution(width: number, height: number) {
+  return {
+    width: { ideal: width },
+    height: { ideal: height },
+    resizeMode: { ideal: 'none' },
+  };
+}
+
 /**
  * Ask a camera that is already running for a different picture size, on the lens it is using.
  * (Asking for 4K when the stream is opened can make the browser pick another lens that happens
@@ -142,15 +153,10 @@ export async function requestCameraResolution(
   try {
     const caps = (track.getCapabilities?.() ?? {}) as { width?: { max?: number } };
     const current = track.getSettings?.() ?? {};
-    const landscape = (current.width ?? width) >= (current.height ?? height);
+    const longSide = Math.max(current.width ?? 0, current.height ?? 0);
     // Nothing sharper to be had than what is already streaming
-    if (width > (current.width ?? 0) && typeof caps.width?.max === 'number') {
-      if (caps.width.max <= Math.max(current.width ?? 0, current.height ?? 0)) return false;
-    }
-    await track.applyConstraints({
-      width: { ideal: landscape ? width : height },
-      height: { ideal: landscape ? height : width },
-    });
+    if (width > longSide && typeof caps.width?.max === 'number' && caps.width.max <= longSide) return false;
+    await track.applyConstraints(cameraResolution(width, height));
     return true;
   } catch {
     return false;
