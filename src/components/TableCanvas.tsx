@@ -41,6 +41,7 @@ import {
 } from '@/lib/table-spec';
 import { resolveDraggedBallPx } from '@/lib/ball-placement';
 import { usePocketOverlay } from '@/lib/pocket-art';
+import { stopFling } from '@/lib/game';
 import { getSpeedColor, hitTestAnnotation, snapTablePoint } from '@/lib/geometry';
 import type { DrillScanGrade } from '@/lib/table-scanner';
 import Ball from './Ball';
@@ -83,8 +84,6 @@ interface TableCanvasProps {
   curveBendFactor?: number;
   selectedAnnotationId: string | null;
   isOverRemoveZone: boolean;
-  /** When true (e.g. Ball Tray is open), allow instant 1-touch ball dragging even in Shoot mode */
-  allowDirectBallDrag?: boolean;
   /** Shot Lab physics props */
   aimTargetFelt: FeltPoint | null;
   cueTip: CueTipState;
@@ -294,7 +293,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     curveBendFactor = 0.24,
     selectedAnnotationId,
     isOverRemoveZone,
-    allowDirectBallDrag = false,
     aimTargetFelt,
     cueTip,
     liveSimPreview,
@@ -327,6 +325,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   ref
 ) {
   const stageRef = useRef<HTMLDivElement>(null);
+  useEffect(() => stopFling(stageRef.current), []);
   const tableRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const feltClipId = `tangent-felt-clip-${useId()}`;
@@ -399,6 +398,14 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const [activeNode, setActiveNode] = useState<AnnotationNode | null>(null);
   const [nodeSnap, setNodeSnap] = useState<{ px: TablePoint; kind: 'ball' | 'pocket' } | null>(null);
   const [liftPulse, setLiftPulse] = useState<{ px: TablePoint; key: number } | null>(null);
+  /** A ball under a finger or the mouse button: it reads as picked up before it has moved */
+  const [heldBallId, setHeldBallId] = useState<string | null>(null);
+  /** A still press on a ball or markup item that is on its way to lifting it */
+  const [holdCue, setHoldCue] = useState<{ px: TablePoint; ms: number; key: number } | null>(null);
+  /** The markup item being carried across the cloth */
+  const [liftedAnnId, setLiftedAnnId] = useState<string | null>(null);
+  /** Mouse only: the pointer rests on markup that a press would pick up */
+  const [hoverMovable, setHoverMovable] = useState(false);
   const eraserDraggingRef = useRef<number | null>(null);
   const erasedIdsThisStrokeRef = useRef<Set<string>>(new Set());
 
@@ -551,11 +558,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         return;
       }
 
-      // Allow dragging any ball in Hand/Move mode or while Ball Tray is open, plus cue ball in Shoot mode
+      // Any ball drags in Balls mode, and the cue ball in Shoot mode
       const canDragBall =
-        toolMode === 'move' ||
-        allowDirectBallDrag ||
-        (toolMode === 'shoot' && ball.ballType === 'cue');
+        toolMode === 'move' || (toolMode === 'shoot' && ball.ballType === 'cue');
       if (!canDragBall) return;
 
       e.preventDefault();
@@ -585,13 +590,14 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         startClient: { x: e.clientX, y: e.clientY },
         maxTravel: 0,
       };
+      setHeldBallId(ball.id);
       if (!onBallTap) {
         setDraggedBallId(ball.id);
         onInteractingChange?.(true);
         onBallDragStart();
       }
     },
-    [allowDirectBallDrag, clientToTablePx, onBallTap, onBallDragStart, onBallRemove, onInteractingChange, onSelectAnnotation, replaySimulation, toolMode]
+    [clientToTablePx, onBallTap, onBallDragStart, onBallRemove, onInteractingChange, onSelectAnnotation, replaySimulation, toolMode]
   );
 
   /** Shared by the ball's own drag (Move mode) and a long-press lift handled by the stage */
@@ -656,6 +662,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       }
 
       ballDragRef.current = null;
+      setHeldBallId(null);
       setDraggedBallId(null);
       setDragStagePos(null);
       onInteractingChange?.(false);
@@ -673,6 +680,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   // ---------- Long-Press Lift (any mode) + Markup Handles ----------
 
   const cancelHold = useCallback(() => {
+    setHoldCue((cue) => (cue ? null : cue));
     const hold = holdRef.current;
     if (!hold) return;
     clearTimeout(hold.timer);
@@ -684,6 +692,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     const hold = holdRef.current;
     if (!hold) return;
     holdRef.current = null;
+    setHoldCue(null);
 
     const { x: clientX, y: clientY } = hold.lastClient;
     const pointerPx = clientToTablePx(clientX, clientY);
@@ -714,11 +723,11 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     } catch {
       // ignore
     }
-    setLiftPulse({ px: pointerPx, key: Date.now() });
     onInteractingChange?.(true);
 
     if (liftBall) {
       const ballPx = feltToTablePx({ u: liftBall.u, v: liftBall.v });
+      setLiftPulse({ px: ballPx, key: Date.now() });
       const stageRect = stageRef.current?.getBoundingClientRect();
       if (stageRect) {
         setDragStagePos({ x: clientX - stageRect.left, y: clientY - stageRect.top });
@@ -740,6 +749,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     }
 
     if (liftAnn) {
+      setLiftPulse({ px: pointerPx, key: Date.now() });
+      setLiftedAnnId(liftAnn.id);
       annDragRef.current = {
         id: liftAnn.id,
         pointerId: hold.pointerId,
@@ -763,6 +774,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       cancelHold();
       const reach = getBallRadiusPx(tableSizeId) * 1.5;
       let target: HoldState['target'] | null = null;
+      let cuePx = rawPx;
       let best = reach;
       for (const b of ballsRef.current) {
         const p = feltToTablePx({ u: b.u, v: b.v });
@@ -770,6 +782,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         if (d <= best) {
           best = d;
           target = { kind: 'ball', ballId: b.id };
+          cuePx = p;
         }
       }
       if (!target) {
@@ -777,6 +790,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         if (hit) target = { kind: 'annotation', id: hit.id };
       }
       if (!target) return;
+      setHoldCue({ px: cuePx, ms: holdMs, key: Date.now() });
       holdRef.current = {
         pointerId: e.pointerId,
         timer: setTimeout(() => fireHoldRef.current(), holdMs),
@@ -993,9 +1007,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       const rawPx = clientToTablePx(e.clientX, e.clientY);
 
       // Shoot Mode: continuous silky-smooth aiming anywhere on the table!
-      // (While the Ball Tray is open, tapping empty cloth closes the tray instead of moving the aim.)
       if (toolMode === 'shoot') {
-        if (replaySimulation || allowDirectBallDrag) return;
+        if (replaySimulation) return;
         aimDraggingRef.current = e.pointerId;
         onInteractingChange?.(true);
         try {
@@ -1114,6 +1127,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           }
           onInteractingChange?.(true);
           onSelectAnnotation(hit.id);
+          setLiftedAnnId(hit.id);
           return;
         }
         if (onPlaceTap && !selectedAnnotationId && e.isPrimary) {
@@ -1135,6 +1149,31 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           }
         }
         return;
+      }
+
+      // The selected markup item is already in hand: drag it by its body, no hold needed
+      if (selectedAnnotationId && cueChainPoints.length === 0) {
+        const selected = annotationsRef.current.find((a) => a.id === selectedAnnotationId);
+        if (selected && hitTestAnnotation(rawPx, [selected], tableSizeId, 34)) {
+          annDragRef.current = {
+            id: selected.id,
+            pointerId: e.pointerId,
+            startPx: rawPx,
+            startClient: { x: e.clientX, y: e.clientY },
+            original: selected,
+            moved: false,
+            wasAlreadySelected: true,
+            lifted: false,
+          };
+          try {
+            e.currentTarget.setPointerCapture(e.pointerId);
+          } catch {
+            // ignore
+          }
+          onInteractingChange?.(true);
+          setLiftedAnnId(selected.id);
+          return;
+        }
       }
 
       // Every draw tool: rest a finger on a ball or markup item to pick it up and move it
@@ -1186,7 +1225,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     },
     [
       onPlaceTap,
-      allowDirectBallDrag,
       armHold,
       cancelHold,
       clientToTablePx,
@@ -1220,6 +1258,19 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     (e: React.PointerEvent<HTMLDivElement>) => {
       const tap = placeTap.current;
       if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 9) placeTap.current = null;
+      if (e.pointerType === 'mouse' && e.buttons === 0) {
+        // In Balls mode any markup item moves; with a draw tool, the selected one does
+        const candidates =
+          toolMode === 'move'
+            ? annotationsRef.current
+            : toolMode !== 'shoot' && toolMode !== 'eraser'
+              ? annotationsRef.current.filter((a) => a.id === selectedAnnotationId)
+              : [];
+        setHoverMovable(
+          candidates.length > 0 &&
+            hitTestAnnotation(clientToTablePx(e.clientX, e.clientY), candidates, tableSizeId, 34) !== null
+        );
+      }
       if (e.pointerType === 'touch' && activeTouchPointers.current.has(e.pointerId)) {
         activeTouchPointers.current.set(e.pointerId, { x: e.clientX, y: e.clientY });
         if (activeTouchPointers.current.size === 2 && pinchStartRef.current) {
@@ -1460,6 +1511,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       recordAim,
       onDeleteAnnotation,
       onUpdateAnnotation,
+      selectedAnnotationId,
       snapEnabled,
       tableSizeId,
       toolMode,
@@ -1515,6 +1567,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       if (annDragRef.current?.pointerId === e.pointerId) {
         const ad = annDragRef.current;
         annDragRef.current = null;
+        setLiftedAnnId(null);
         onInteractingChange?.(false);
         releaseStageCapture();
         if (ad.lifted) {
@@ -1758,6 +1811,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       }
       if (annDragRef.current?.pointerId === e.pointerId) {
         annDragRef.current = null;
+        setLiftedAnnId(null);
         onInteractingChange?.(false);
       }
       if (singlePanRef.current?.pointerId === e.pointerId) {
@@ -1790,6 +1844,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const tableSpec = TABLE_SIZES[tableSizeId];
   const ballRadiusPx = getBallRadiusPx(tableSizeId);
   const counterRotateDeg = isPortrait ? 90 : 0;
+  // Feedback drawn around a pressed spot has to show past the fingertip covering it
+  const tableUnitsPerCssPx = TABLE_ARTWORK.width / Math.max(1, tableCssWidth * zoom);
+  const touchRingR = Math.max(ballRadiusPx * 2.1, 30 * tableUnitsPerCssPx);
   // Boost diagram typography & stroke readability on narrow mobile portrait viewports
   const visualScale = isPortrait ? 1.42 : 1.0;
 
@@ -1820,7 +1877,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
   const cueBall = useMemo(() => balls.find((b) => b.ballType === 'cue') ?? null, [balls]);
 
   const cursorClass =
-    toolMode === 'eraser'
+    liftedAnnId || hoverMovable
+      ? 'cursor-move'
+      : toolMode === 'eraser'
       ? 'cursor-crosshair'
       : toolMode === 'move'
         ? zoom > 1.01
@@ -1995,6 +2054,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       onPointerCancel={handleStagePointerCancel}
       onPointerLeave={() => {
         if (eraserDraggingRef.current === null) setEraserCursorPx(null);
+        setHoverMovable(false);
       }}
     >
       {/* Multi-bounce cue path finish / cancel bar (anchored near bottom dock so header & drill pill stay clear) */}
@@ -2269,6 +2329,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               annotations={combinedAnnotations}
               draft={draftPreview}
               selectedId={selectedAnnotationId}
+              liftedId={liftedAnnId}
               tableSizeId={tableSizeId}
               counterRotateDeg={counterRotateDeg}
               visualScale={visualScale}
@@ -2503,6 +2564,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               {groundedBalls.map((ball) => {
                 const px = feltToTablePx({ u: ball.u, v: ball.v });
                 const isDragging = draggedBallId === ball.id;
+                // Picked up: being dragged, or pressed and about to be
+                const isHeld = isDragging || heldBallId === ball.id;
                 const fadeRemove = isDragging && isOverRemoveZone;
                 const photoFade =
                   scanOverlayUrl && scanOverlayOpacity > 0.2
@@ -2512,7 +2575,6 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 const ballPointerEvents =
                   !replaySimulation &&
                   (toolMode === 'move' ||
-                    allowDirectBallDrag ||
                     toolMode === 'eraser' ||
                     canInteractInShoot)
                     ? 'all'
@@ -2530,7 +2592,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                       cursor:
                         toolMode === 'eraser'
                           ? 'pointer'
-                          : isDragging
+                          : isHeld
                             ? 'grabbing'
                             : 'grab',
                       pointerEvents: ballPointerEvents,
@@ -2551,7 +2613,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     onPointerCancel={(e) => finishBallDrag(e, ball.id)}
                   >
                     <circle cx="0" cy="0" r={hitRadius} fill="transparent" />
-                    {isDragging && !isOverRemoveZone && (
+                    {isHeld && !isOverRemoveZone && (
                       <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
                         <circle
                           cx="0"
@@ -2564,14 +2626,16 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                         />
                       </g>
                     )}
-                    <Ball
-                      ballType={ball.ballType}
-                      groupOnly={ball.groupOnly}
-                      radius={ballRadiusPx}
-                      ballStyle={ballStyleId}
-                      counterRotateDeg={counterRotateDeg}
-                      isDragging={isDragging}
-                    />
+                    <g className={isHeld ? 'tg-ball-held' : undefined}>
+                      <Ball
+                        ballType={ball.ballType}
+                        groupOnly={ball.groupOnly}
+                        radius={ballRadiusPx}
+                        ballStyle={ballStyleId}
+                        counterRotateDeg={counterRotateDeg}
+                        isDragging={isHeld}
+                      />
+                    </g>
                   </g>
                 );
               })}
@@ -2591,18 +2655,41 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               />
             )}
 
-            {/* Soft ripple where a long press picks something up */}
+            {/* A resting press fills this ring; when it closes, the item under it lifts */}
+            {holdCue && (
+              <g
+                key={holdCue.key}
+                data-export-ignore="true"
+                data-testid="hold-ring"
+                className="tg-hold-ring"
+                transform={`translate(${holdCue.px.x}, ${holdCue.px.y})`}
+                style={{ pointerEvents: 'none', '--hold-ms': `${holdCue.ms}ms` } as React.CSSProperties}
+              >
+                <circle r={touchRingR} fill="none" stroke="rgba(14, 13, 11, 0.55)" strokeWidth={6 * tableUnitsPerCssPx} />
+                <circle
+                  r={touchRingR}
+                  pathLength={100}
+                  fill="none"
+                  stroke="#7dd3fc"
+                  strokeWidth={3.4 * tableUnitsPerCssPx}
+                  strokeLinecap="round"
+                />
+              </g>
+            )}
+
+            {/* Ripple where a long press picks something up */}
             {liftPulse && (
               <circle
                 key={liftPulse.key}
                 className="tg-lift-pulse"
                 data-export-ignore="true"
+                data-testid="lift-pulse"
                 cx={liftPulse.px.x}
                 cy={liftPulse.px.y}
-                r={ballRadiusPx * 1.9}
-                fill="none"
-                stroke="#38bdf8"
-                strokeWidth={5}
+                r={touchRingR}
+                fill="rgba(125, 211, 252, 0.14)"
+                stroke="#7dd3fc"
+                strokeWidth={3.4 * tableUnitsPerCssPx}
                 style={{ pointerEvents: 'none' }}
               />
             )}

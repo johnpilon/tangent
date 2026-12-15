@@ -140,6 +140,27 @@ export function cameraResolution(width: number, height: number) {
 }
 
 /**
+ * The browser already presents the scene upright, even when its frame shape lags
+ * behind a phone rotation. Keep the whole frame when it agrees with the screen.
+ * Otherwise use a centred crop in the screen's orientation, never rotate the pixels.
+ */
+export function cameraViewAspect(videoAspect: number, viewWidth: number, viewHeight: number): number {
+  const opposite = (videoAspect - 1) * (viewWidth - viewHeight) < 0;
+  return opposite ? 1 / videoAspect : videoAspect;
+}
+
+/** Release a stuck sensor crop without switching lenses or asking for a new stream. */
+export async function requestNativeCameraFrame(track: MediaStreamTrack): Promise<void> {
+  try {
+    // No height or aspect constraint. Let the camera choose a native mode.
+    const native = { width: { ideal: 1920 }, resizeMode: { exact: 'none' } };
+    await track.applyConstraints(native);
+  } catch {
+    // Some cameras only expose cropped modes. The centred view still works.
+  }
+}
+
+/**
  * Ask a camera that is already running for a different picture size, on the lens it is using.
  * (Asking for 4K when the stream is opened can make the browser pick another lens that happens
  * to offer it.) The camera settles on the nearest size it has. Resolves false if it refuses.

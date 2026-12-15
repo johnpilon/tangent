@@ -6,13 +6,15 @@ Sketch a pool shot from memory, share it with a teammate and set it up again on 
 
 ## At the table
 
-- **Balls** starts with the cue ball. Tap the felt to place it, then sketch solids and stripes in 8-ball. Tap a ball to give it a number or remove it. Drag it to move it. The game selector at the top also offers 9-ball, 10-ball, snooker and a custom pool layout.
-- **Draw** brings back your last pen. Slide up from Draw to choose a tool in one motion, or tap Draw again for colours, paths and snapping.
+- **Balls** shows the rack for your selected game. Tap the felt to place the highlighted ball, starting with the cue ball. Tap another ball in the rack to place it next, or drag it straight onto the table. Drag a ball to move it, drag it back onto the rack to take it off, or tap it to change it. **Rack** sets up or clears the whole table.
+- **Draw** brings back your last pen. Slide up from Draw to choose a tool in one motion, or tap Draw again for colours, paths and snapping. Tap a line to select it, then drag it. To move a ball or a line without leaving Draw, press and hold until the ring closes.
+- **Undo** and **Redo** sit at the two ends of the tool row.
 - **Menu** opens the wheel. Tap a labelled ball or slide from the centre button and release to choose. Open My shots to save, or Add shot to keep building a sequence. Back closes the current layer. Tap outside a popup to dismiss it.
 - **Scan** offers Live camera, Take photo and Choose photo. Include all four corners and check the markings before importing. Camera and lens controls depend on what the device exposes to the browser.
   - On Android, install Tangent through Chrome to open an image directly from Gallery or Google Photos using **Share → Tangent**. This skips the browser's file picker.
   - On iPhone, tap **Choose photo → Photo Library** in Safari.
-- **Shoot** lets you try the shot with speed, spin and cue elevation. **Set up** helps you reproduce the layout on a real table. Use the diamond guide for one ball at a time when tracking is difficult. Changing table sizes preserves positions relative to the rail diamonds, subject to ball clearance.
+- **Shoot** lets you try the shot with speed, spin and cue elevation.
+- **Set up** guides you in reproducing a layout on a real table. Open **Ball** to tap or drag targets from the game rack, then tap **Done**. A green check means the ball is in place. If the camera sees a different ball at the right spot, tap **Confirm** to accept the one you selected. Use **Diamonds** for one ball at a time when tracking is difficult. Changing table sizes preserves positions relative to the rail diamonds, subject to ball clearance.
 - **Share** sends an image of the current shot or an editable link for the full sequence. Compatible browsers can also record a short video tracing drawn paths. Save edits to an incoming link in My shots if you want to keep them.
 
 ## Project onto a table

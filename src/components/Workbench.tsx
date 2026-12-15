@@ -1,8 +1,8 @@
 import { useEffect, useRef, type CSSProperties, type ReactNode } from 'react';
-import { Trash2, Check, ChevronDown, CircleDot, Crosshair, Grid2X2, PencilLine,
+import { Trash2, Check, ChevronDown, CircleDot, Crosshair, PencilLine,
   Redo2, ScanLine, Share2, SlidersHorizontal, Undo2, X } from 'lucide-react';
 import type { BallType, BallStyleId, Game, PlacedBall, StrokeStyle, TableSizeId, ToolMode } from '@/types/tangent';
-import { freeBall, games, groupOf, palette, pickLabel, tapFeedback, type Pick } from '@/lib/game';
+import { freeBall, games, pickLabel, rackBalls, tapFeedback } from '@/lib/game';
 import { TABLE_SIZES } from '@/lib/table-spec';
 import { useBackDismiss } from '@/lib/back-stack';
 import Ball from './Ball';
@@ -49,18 +49,16 @@ export function BallEditor({ ball, balls, game, style, onEdit, onRemove, onClose
   ball: PlacedBall; balls: PlacedBall[]; game: Game; style: BallStyleId;
   onEdit: (next: PlacedBall[]) => void; onRemove: () => void; onClose: () => void;
 }) {
-  const choices = game === '8-ball' ? palette('custom') : palette(game);
-  const select = (type: BallType, groupOnly = false) => {
+  const select = (type: BallType) => {
     onEdit(balls.map(b => {
-      if (b.id === ball.id) return { ...b, ballType:type, groupOnly };
+      if (b.id === ball.id) return { ...b, ballType:type, groupOnly:false };
       if (type !== 'red' && b.ballType === type) return { ...b, ballType:ball.ballType, groupOnly:ball.groupOnly };
       return b;
     }));
   };
   return <Sheet title="Change ball" onClose={onClose}>
     <div className="tg-ball-grid">
-      {choices.map(t => {
-        if (t === 'solid' || t === 'stripe') return null;
+      {rackBalls(game).map(t => {
         const used = balls.some(b => b.id !== ball.id && b.ballType === t);
         return <button key={t} onClick={() => select(t)} aria-label={'Use ' + pickLabel(t)}
           disabled={t === 'red' && !freeBall(t, balls)}
@@ -72,18 +70,13 @@ export function BallEditor({ ball, balls, game, style, onEdit, onRemove, onClose
         </button>;
       })}
     </div>
-    {game === '8-ball' && <div className="tg-switch">{(['solid','stripe'] as const).map(group => {
-      const t = groupOf(ball.ballType) === group ? ball.ballType : freeBall(group, balls);
-      return <button key={group} disabled={!t} aria-pressed={ball.groupOnly && groupOf(ball.ballType) === group}
-        onClick={() => t && select(t,true)}>{group}</button>;
-    })}</div>}
     {balls.length > 1 && <p>Choosing a dimmed ball swaps their positions.</p>}
     <Action icon={<Trash2 />} onClick={onRemove}>Remove ball</Action>
   </Sheet>;
 }
 
-export function TopBar({ game, size, onGame, undo, redo, onShare, onScan, faded }: {
-  game: Game; size: TableSizeId; onGame: () => void; undo?: () => void; redo?: () => void;
+export function TopBar({ game, size, onGame, onShare, onScan, faded }: {
+  game: Game; size: TableSizeId; onGame: () => void;
   onShare: () => void; onScan: () => void; faded: boolean;
 }) {
   return <header className="tg-top" data-faded={faded}>
@@ -93,36 +86,9 @@ export function TopBar({ game, size, onGame, undo, redo, onShare, onScan, faded 
       <ChevronDown size={15} />
     </button>
     <div className="flex-1" />
-    <button className="tg-icon" aria-label="Undo" disabled={!undo} onClick={undo}><Undo2 /></button>
-    <button className="tg-icon" aria-label="Redo" disabled={!redo} onClick={redo}><Redo2 /></button>
     <button className="tg-scan" onClick={onScan} aria-label="Scan"><ScanLine /><span>Scan</span></button>
     <button className="tg-share" onClick={onShare} aria-label="Share"><Share2 size={17} /><span>Share</span></button>
   </header>;
-}
-
-export function BallPicks({ game, balls, pick, onPick, style, onNumbers }: {
-  game: Game; balls: PlacedBall[]; pick: Pick | null; onPick: (p: Pick | null) => void;
-  style: BallStyleId; onNumbers: () => void;
-}) {
-  const active = useRef<HTMLButtonElement>(null);
-  useEffect(() => { active.current?.scrollIntoView({block: 'nearest', inline: 'nearest'}); }, [pick, game]);
-  return <div className="tg-tools" aria-label="Choose a ball">
-    <div className="tg-options no-scrollbar">
-      {palette(game).map(p => {
-        const ball = p === 'solid' ? '3' : p === 'stripe' ? '10' : p;
-        const label = pickLabel(p);
-        const isGroup = p === 'stripe' || p === 'solid';
-        return <button key={p} aria-pressed={pick === p} aria-label={'Place ' + label} ref={pick === p ? active : undefined}
-          disabled={!freeBall(p, balls)} onClick={() => { onPick(p === pick ? null : p); tapFeedback(); }}>
-          <svg width="29" height="29" viewBox="-16 -16 32 32" aria-hidden>
-            <Ball ballType={ball} groupOnly={isGroup} ballStyle={style} radius={15} />
-          </svg>
-          {(game === '8-ball' || game === 'snooker') && <span>{label}</span>}
-        </button>;
-      })}
-    </div>
-    <button aria-label="Numbers and racks" data-popover="rack" onClick={onNumbers}><Grid2X2 /><span>Rack</span></button>
-  </div>;
 }
 
 type ToolProps = {
@@ -181,13 +147,18 @@ export function InkSettings({ mode, onTool, color, onColor, stroke, onStroke, ar
   </ThumbWheel>;
 }
 
-export function Dock({ mode, onBalls, onDraw, onMenu, onInk, onShoot, onSetup }: {
+export function Dock({ mode, onBalls, onDraw, onMenu, onInk, onShoot, onSetup, undo, redo }: {
   mode: ToolMode; onBalls: () => void; onDraw: () => void; onMenu: OpenWheel; onInk: OpenWheel;
-  onShoot: () => void; onSetup: () => void;
+  onShoot: () => void; onSetup: () => void; undo?: () => void; redo?: () => void;
 }) {
   const orb = (color: string, icon: ReactNode) =>
     <i className="tg-orb" style={{'--accent':color} as CSSProperties}>{icon}</i>;
+  // Undo and redo flank the tools, one under each thumb, in every mode.
+  const history = (label: string, icon: ReactNode, run?: () => void) =>
+    <button className="tg-history" aria-label={label} disabled={!run}
+      onClick={() => { run?.(); tapFeedback(); }}><i>{icon}</i>{label}</button>;
   return <nav className="tg-dock" aria-label="Shot tools">
+    {history('Undo', <Undo2 />, undo)}
     <button aria-current={mode === 'move' || undefined} onClick={onBalls}>
       {orb('#ffbf36', <CircleDot />)}Balls
     </button>
@@ -203,5 +174,6 @@ export function Dock({ mode, onBalls, onDraw, onMenu, onInk, onShoot, onSetup }:
     <button onClick={onSetup}>
       {orb('#b68afc', <Crosshair />)}Set up
     </button>
+    {history('Redo', <Redo2 />, redo)}
   </nav>;
 }

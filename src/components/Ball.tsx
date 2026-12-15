@@ -1,9 +1,11 @@
 import { useId } from 'react';
+import { getBallColor } from '@/lib/table-spec';
 import type { BallStyleId, BallType } from '@/types/tangent';
 
 interface BallProps {
   ballType: BallType;
   radius: number;
+  /** Known to be a solid or a stripe, number unsure: drawn in its colour with a blank number disc */
   groupOnly?: boolean;
   ballStyle?: BallStyleId;
   counterRotateDeg?: number;
@@ -11,40 +13,6 @@ interface BallProps {
   isSelected?: boolean;
   showShadow?: boolean;
 }
-
-const CLASSIC_COLORS: Record<string, string> = {
-  '1': '#F5C400',
-  '2': '#0B4FA8',
-  '3': '#D61F1F',
-  '4': '#4B1E78',
-  '5': '#F25C19',
-  '6': '#0D6E38',
-  '7': '#7A141E',
-  '8': '#141416',
-  '9': '#F5C400',
-  '10': '#0B4FA8',
-  '11': '#D61F1F',
-  '12': '#4B1E78',
-  '13': '#F25C19',
-  '14': '#0D6E38',
-  '15': '#7A141E',
-  // Snooker solid balls
-  red: '#C81919',
-  yellow: '#F5C400',
-  green: '#0B6E38',
-  brown: '#7C421C',
-  blue: '#0D52B3',
-  pink: '#EB6FA4',
-  black: '#141416',
-};
-
-const TV_PRO_COLORS: Record<string, string> = {
-  ...CLASSIC_COLORS,
-  '4': '#E566A6',
-  '12': '#E566A6',
-  '7': '#9E6234',
-  '15': '#9E6234',
-};
 
 const SNOOKER_TYPES = new Set(['red', 'yellow', 'green', 'brown', 'blue', 'pink', 'black']);
 
@@ -74,9 +42,8 @@ export default function Ball({
   const isDoubleDigit = normalizedType.length > 1;
   const needsUnderline = normalizedType === '6' || normalizedType === '9';
 
-  const palette = ballStyle === 'tv-pro' ? TV_PRO_COLORS : CLASSIC_COLORS;
   const isMinimal = ballStyle === 'minimal';
-  const fillColor = isCue ? (isMinimal ? '#FFFFFF' : IVORY_BASE) : groupOnly ? (isStripe ? '#1561b6' : '#d52e32') : palette[normalizedType] || '#141416';
+  const fillColor = isCue && isMinimal ? '#FFFFFF' : getBallColor(ballType, ballStyle);
 
   const numberDiscRadius = radius * (isMinimal ? 0.5 : 0.44);
   const stripeHalfHeight = radius * 0.62;
@@ -164,7 +131,7 @@ export default function Ball({
         )}
 
         {/* Pool numbered balls (Snooker balls are unnumbered pure solids) */}
-        {!groupOnly && !isCue && !isSnookerBall && (
+        {!isCue && !isSnookerBall && (
           <>
             <circle
               cx="0"
@@ -174,7 +141,7 @@ export default function Ball({
               stroke="rgba(0, 0, 0, 0.15)"
               strokeWidth={radius * 0.025}
             />
-            <text
+            {!groupOnly && <text
               x="0"
               y={needsUnderline ? -radius * 0.06 : 0}
               dy="0.03em"
@@ -192,8 +159,8 @@ export default function Ball({
               }}
             >
               {normalizedType}
-            </text>
-            {needsUnderline && (
+            </text>}
+            {needsUnderline && !groupOnly && (
               <line
                 x1={-radius * 0.15}
                 y1={radius * 0.3}

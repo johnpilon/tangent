@@ -50,25 +50,11 @@
   }
 }
 
-/* ───────── Motion: ball tray flare + first-use corner-orb hints ───────── */
+/* ───────── Motion: sheet entrance + first-use corner-orb hints ───────── */
 @keyframes tg-rack-in {
   from {
     opacity: 0;
     transform: translateY(14px) scale(0.94);
-  }
-}
-
-@keyframes tg-rack-out {
-  to {
-    opacity: 0;
-    transform: translateY(8px) scale(0.97);
-  }
-}
-
-@keyframes tg-ball-pop {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.4);
   }
 }
 
@@ -117,21 +103,6 @@
   }
 }
 
-.tg-rack-in {
-  transform-origin: bottom center;
-  animation: tg-rack-in 320ms cubic-bezier(0.22, 1.35, 0.36, 1) backwards;
-}
-
-.tg-rack-out {
-  transform-origin: bottom center;
-  pointer-events: none;
-  animation: tg-rack-out 160ms ease-in forwards;
-}
-
-.tg-ball-pop {
-  animation: tg-ball-pop 260ms cubic-bezier(0.22, 1.35, 0.36, 1) backwards;
-}
-
 .tg-sheen {
   animation: tg-sheen 700ms ease-out 180ms both;
 }
@@ -151,7 +122,58 @@
 .tg-lift-pulse {
   transform-box: fill-box;
   transform-origin: center;
-  animation: tg-orb-ripple 480ms ease-out forwards;
+  animation: tg-orb-ripple 520ms ease-out forwards;
+}
+
+/* A resting press on a ball or markup item: the ring closes as the hold completes.
+   It waits a moment first, so a tap or the start of a stroke never flashes it. */
+.tg-hold-ring {
+  opacity: 0;
+  animation: tg-hold-show 90ms ease-out 130ms forwards;
+}
+
+@keyframes tg-hold-show {
+  to {
+    opacity: 1;
+  }
+}
+
+.tg-hold-ring circle:last-child {
+  stroke-dasharray: 100;
+  stroke-dashoffset: 100;
+  animation: tg-hold-fill calc(var(--hold-ms) - 130ms) linear 130ms forwards;
+}
+
+@keyframes tg-hold-fill {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* A ball in hand sits a little proud of the cloth */
+.tg-ball-held {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: tg-ball-lift 140ms cubic-bezier(0.22, 1.35, 0.36, 1) forwards;
+}
+
+@keyframes tg-ball-lift {
+  to {
+    transform: scale(1.14);
+  }
+}
+
+/* Markup leaving the cloth gives one short pop */
+.tg-lift-pop {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: tg-lift-pop 220ms ease-out;
+}
+
+@keyframes tg-lift-pop {
+  40% {
+    transform: scale(1.045);
+  }
 }
 
 .tg-chip-in {
@@ -163,18 +185,20 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .tg-rack-in,
   .tg-chip-in {
     animation: tg-fade-in 150ms ease-out backwards;
   }
 
-  .tg-rack-out {
-    animation: tg-fade-out 100ms ease-in forwards;
+  .tg-orb-breath,
+  .tg-ball-held,
+  .tg-lift-pop {
+    animation: none;
   }
 
-  .tg-ball-pop,
-  .tg-orb-breath {
+  /* The hold ring still appears and still reports progress, without the sweep */
+  .tg-hold-ring circle:last-child {
     animation: none;
+    stroke-dashoffset: 0;
   }
 
   .tg-sheen,

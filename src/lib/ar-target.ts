@@ -1,17 +1,18 @@
-import { BALL_META, getBallLabel } from './table-spec';
+import { BALL_META, getBallColor, getBallLabel } from './table-spec';
 import { spotColor, type ArToleranceId, type BallSpotStatus } from './ar-spotter';
 import type { ImagePoint } from './table-scanner';
-import type { BallType } from '@/types/tangent';
+import type { BallStyleId, BallType } from '@/types/tangent';
 
 /** Unplaced targets remain on the table. Once matched, the halo follows the real ball. */
 export function drawSpot(
   ctx: CanvasRenderingContext2D, type: BallType, target: ImagePoint, radius: number,
   status: BallSpotStatus, observed: ImagePoint | null, errorMm: number | null,
-  tolerance: ArToleranceId, guide: boolean, groupOnly = false
+  tolerance: ArToleranceId, guide: boolean, groupOnly = false, ballStyleId?: BallStyleId
 ) {
   const color = spotColor(status, errorMm, tolerance);
   const done = status === 'locked';
-  const ball = BALL_META[groupOnly ? (+type > 8 ? '10' : '3') : type];
+  const ball = BALL_META[type];
+  const paint = getBallColor(type, ballStyleId);
   const r = Math.max(8, radius);
   const center = done && observed ? observed : target;
   const circle = (pt: ImagePoint, size: number) => {
@@ -47,10 +48,10 @@ export function drawSpot(
     circle(target, r);
     ctx.clip();
     ctx.translate(target.x, target.y);
-    ctx.fillStyle = ball.isCue || ball.isStripe ? '#fff9e9' : ball.color;
+    ctx.fillStyle = ball.isCue || ball.isStripe ? '#fff9e9' : paint;
     ctx.fillRect(-r, -r, r * 2, r * 2);
     if (ball.isStripe) {
-      ctx.fillStyle = ball.color;
+      ctx.fillStyle = paint;
       ctx.fillRect(-r, -r * 0.55, r * 2, r * 1.1);
     }
     const shading = ctx.createRadialGradient(-r * 0.32, -r * 0.4, 0, 0, 0, r);
@@ -60,7 +61,7 @@ export function drawSpot(
     ctx.fillStyle = shading;
     ctx.fillRect(-r, -r, 2 * r, 2 * r);
     ctx.restore();
-    if (!ball.isCue && !groupOnly) {
+    if (!ball.isCue && Number.isFinite(Number(type))) {
       circle(target, Math.max(7, r * 0.5));
       ctx.fillStyle = '#fff9eb';
       ctx.fill();
@@ -68,7 +69,7 @@ export function drawSpot(
       ctx.fillStyle = '#161410';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(getBallLabel(type), target.x, target.y);
+      if (!groupOnly) ctx.fillText(getBallLabel(type), target.x, target.y);
     }
   }
   circle(center, Math.max(14, r * (done ? 1.4 : 1.28)));

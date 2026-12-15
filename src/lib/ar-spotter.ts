@@ -110,6 +110,8 @@ export interface BallSpotTrackMemory {
   inRangeFrames: number;
   missingFrames: number;
   lastDetectedFelt?: FeltPoint;
+  /** A user corrected the identity of the ball currently occupying this spot. */
+  confirmedByUser?: boolean;
 }
 
 export interface BallSpotVerification {
@@ -122,6 +124,7 @@ export interface BallSpotVerification {
   justLocked: boolean;
   /** True physical felt coordinates of the detected ball (parallax-corrected at Z = +R) */
   detectedFelt: FeltPoint | null;
+  detectedType?: BallType;
   /** Detected pixel center in the live camera frame */
   detectedPx: ImagePoint | null;
   /** Center-to-center physical error in millimeters */
@@ -2449,9 +2452,6 @@ export const AR_IDENTITY_HOMING_RANGE_M = 2.6;
 export const AR_HARD_MISMATCH_COST = 48;
 /** Identity costs below this are close enough to count as the same ball */
 export const AR_SOFT_MATCH_COST = 36;
-/** A clearly wrong ball is only ever linked to a spot when it sits this close to it (mm) */
-const WRONG_BALL_REACH_MM = 220;
-
 /** A detection as the AR check consumes it: position, plus identity when the detector knows it */
 export interface ArDetectionLike {
   u: number;
@@ -2459,6 +2459,47 @@ export interface ArDetectionLike {
   ballType?: BallType;
   confidence?: number;
   typeCosts?: Partial<Record<BallType, number>>;
+  isStripeLikelihood?: number;
+}
+
+export interface CameraBallTrack extends ArDetectionLike {
+  hits: number;
+  missed: number;
+}
+
+/** Pair each observation with at most one ball from the preceding frames, closest first. */
+export function trackCameraBalls(
+  previous: readonly CameraBallTrack[],
+  detections: readonly ArDetectionLike[],
+  pose: TableCameraPose
+): CameraBallTrack[] {
+  const pairs: { frame: number; prior: number; distance: number }[] = [];
+  detections.forEach((det, frame) => {
+    previous.forEach((track, prior) => {
+      const distance = Math.hypot(
+        (det.u - track.u) * pose.bedWidthM,
+        (det.v - track.v) * pose.bedHeightM
+      );
+      if (distance < pose.ballRadiusM * 2.2) pairs.push({ frame, prior, distance });
+    });
+  });
+  const next = detections.map(det => ({ ...det, hits: 1, missed: 0 }));
+  const used = new Set<number>();
+  for (const { frame, prior } of pairs.sort((a, b) => a.distance - b.distance)) {
+    if (used.has(prior) || next[frame].hits > 1) continue;
+    used.add(prior);
+    const last = previous[prior];
+    const current = next[frame];
+    current.u = last.u * 0.55 + current.u * 0.45;
+    current.v = last.v * 0.55 + current.v * 0.45;
+    current.hits = Math.min(8, last.hits + 1);
+  }
+  previous.forEach((track, index) => {
+    if (!used.has(index) && track.hits > 1 && track.missed < 2) {
+      next.push({ ...track, missed: track.missed + 1 });
+    }
+  });
+  return next;
 }
 
 /** Colour family of a ball: stripes share their solid's colour (1/9 yellow, 7/15 maroon ...) */
@@ -2489,9 +2530,16 @@ export function getIdentityMismatch(det: ArDetectionLike, targetType: BallType):
 }
 
 function targetMismatch(det: ArDetectionLike, target: PlacedBall) {
-  if (target.groupOnly && det.ballType)
-    return groupOf(det.ballType) === groupOf(target.ballType) ? 0 : 80;
-  return getIdentityMismatch(det, target.ballType);
+  if (!target.groupOnly || !det.ballType) return getIdentityMismatch(det, target.ballType);
+  const seen = groupOf(det.ballType);
+  const wanted = groupOf(target.ballType);
+  if (seen === wanted) return 0;
+  // A rail or a lamp can hide a cap. A close call between 2 and 10
+  // should be no stricter for a generic stripe than for the 10 itself.
+  const stripe = det.isStripeLikelihood;
+  const opposite = (seen === 'solid' && wanted === 'stripe') || (seen === 'stripe' && wanted === 'solid');
+  if (opposite && stripe !== undefined && stripe >= 0.3 && stripe <= 0.7) return 28;
+  return 80;
 }
 
 function isHardMismatch(cost: number): boolean {
@@ -2534,58 +2582,43 @@ export function verifyTargetsByDetection(
   const wrongOfTarget = new Array<boolean>(targetBalls.length).fill(false);
   const usedDet = new Set<number>();
 
-  // Stage 1: whatever sits right on a spot is judged on that spot
-  const onSpotMm = toleranceMm * 1.45;
-  const onSpot: Array<{ t: number; d: number; mm: number }> = [];
+  // A neighbouring ball must not claim an empty spot or block the one
+  // being placed. Resolve compatible occupants before reporting mismatches.
+  const onSpot: Array<{ t: number; d: number; mm: number; hard: boolean }> = [];
   targetBalls.forEach((target, t) => {
+    const limit = options.previousMemory?.get(target.id)?.locked ? toleranceMm * 1.2 : toleranceMm;
     detections.forEach((det, d) => {
       const mm = mmBetween(det, target);
-      if (mm <= onSpotMm) onSpot.push({ t, d, mm });
+      if (mm <= limit) onSpot.push({ t, d, mm, hard: isHardMismatch(targetMismatch(det, target)) });
     });
   });
-  onSpot.sort((a, b) => a.mm - b.mm);
+  onSpot.sort((a, b) => Number(a.hard) - Number(b.hard) || a.mm - b.mm);
   for (const pr of onSpot) {
     if (detOfTarget[pr.t] >= 0 || usedDet.has(pr.d)) continue;
-    const mismatch = targetMismatch(detections[pr.d], targetBalls[pr.t]);
-    if (isHardMismatch(mismatch)) {
-      // Unless that ball's own spot is also right here (two targets overlapping), it's the
-      // wrong ball on this spot
-      const ownSpotHere = targetBalls.some(
-        (other, ot) =>
-          ot !== pr.t &&
-          detOfTarget[ot] < 0 &&
-          !isHardMismatch(targetMismatch(detections[pr.d], other)) &&
-          mmBetween(detections[pr.d], other) <= onSpotMm
-      );
-      if (ownSpotHere) continue;
-      wrongOfTarget[pr.t] = true;
-    }
+    wrongOfTarget[pr.t] = pr.hard;
     detOfTarget[pr.t] = pr.d;
     mmOfTarget[pr.t] = pr.mm;
     usedDet.add(pr.d);
   }
 
   // Stage 2: full-table homing for the remaining targets
-  const homing: Array<{ t: number; d: number; mm: number; score: number; hard: boolean }> = [];
+  const homing: Array<{ t: number; d: number; mm: number; score: number }> = [];
   targetBalls.forEach((target, t) => {
     if (detOfTarget[t] >= 0) return;
     detections.forEach((det, d) => {
       if (usedDet.has(d)) return;
       const mm = mmBetween(det, target);
-      const rangeMm = (det.ballType ? AR_IDENTITY_HOMING_RANGE_M : AR_HOMING_RANGE_M) * 1000;
-      if (mm > rangeMm) return;
       const mismatch = targetMismatch(det, target);
-      const hard = isHardMismatch(mismatch);
-      if (hard && mm > WRONG_BALL_REACH_MM) return;
+      if (isHardMismatch(mismatch)) return;
+      // A group target has a placeholder number. Any member can be guided from across the table.
+      const identified = det.ballType && (target.groupOnly ? mismatch === 0 : det.ballType === target.ballType);
+      if (mm > (identified ? AR_IDENTITY_HOMING_RANGE_M : AR_HOMING_RANGE_M) * 1000) return;
       let score = mm;
       if (det.ballType) {
         if (mismatch === 0) score -= 350;
-        else if (hard) score += 3000; // only when no compatible ball is anywhere
         else if (mismatch > 0) score += mismatch < AR_SOFT_MATCH_COST ? 150 : 300;
       }
-      // A ball of unknown/other identity only drifts toward a spot from nearby
-      if (det.ballType !== target.ballType && mm > AR_HOMING_RANGE_M * 1000) return;
-      homing.push({ t, d, mm, score, hard });
+      homing.push({ t, d, mm, score });
     });
   });
   homing.sort((a, b) => a.score - b.score);
@@ -2593,7 +2626,6 @@ export function verifyTargetsByDetection(
     if (detOfTarget[pr.t] >= 0 || usedDet.has(pr.d)) continue;
     detOfTarget[pr.t] = pr.d;
     mmOfTarget[pr.t] = pr.mm;
-    wrongOfTarget[pr.t] = pr.hard;
     usedDet.add(pr.d);
   }
 
@@ -2651,6 +2683,7 @@ export function verifyTargetsByDetection(
     const common = {
       ...base,
       detectedFelt: { u: det.u, v: det.v },
+      detectedType: det.ballType,
       detectedPx: { x: detPx.x, y: detPx.y },
       errorMm,
       errorInches,
@@ -2659,7 +2692,13 @@ export function verifyTargetsByDetection(
       nudgeDyPx,
     };
 
-    if (wrongOfTarget[t]) {
+    // A correction belongs to this continuously observed occupant. It expires
+    // when the spot empties or the ball moves away, even for the same target ID.
+    const last = prev.lastDetectedFelt;
+    const sameOccupant = last && Math.hypot((last.u - det.u) * bedW, (last.v - det.v) * bedH) < pose.ballRadiusM;
+    const confirmedByUser = prev.confirmedByUser && sameOccupant && errorMm <= toleranceMm;
+    const transientMismatch = wrongOfTarget[t] && prev.locked && !prev.missingFrames && sameOccupant;
+    if (wrongOfTarget[t] && !confirmedByUser && !transientMismatch) {
       const found = det.ballType ? getBallLabel(det.ballType) : '?';
       results.push({
         ...common,
@@ -2679,7 +2718,7 @@ export function verifyTargetsByDetection(
 
     const inRange = errorMm <= (prev.locked ? toleranceMm * 1.2 : toleranceMm);
     const inRangeFrames = inRange ? prev.inRangeFrames + 1 : 0;
-    const locked = prev.locked ? inRange : inRangeFrames >= needFrames;
+    const locked = confirmedByUser || (prev.locked ? inRange : inRangeFrames >= needFrames);
     if (locked) lockedCount++;
     const arrowText = `${directionArrow(nudgeDxPx, nudgeDyPx)} ${errorInches.toFixed(1)}"`;
     results.push({
@@ -2695,8 +2734,9 @@ export function verifyTargetsByDetection(
       nextMemory: {
         locked,
         inRangeFrames,
-        missingFrames: 0,
+        missingFrames: transientMismatch && !confirmedByUser ? 1 : 0,
         lastDetectedFelt: { u: det.u, v: det.v },
+        confirmedByUser,
       },
     });
   });

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Camera,
-  PlusCircle, Projector, Layers, Library, Settings2,
+  Dices, PlusCircle, Projector, Layers, Library, Settings2, Triangle,
   ChevronUp,
   Download,
   Eye,
@@ -21,8 +21,8 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { Action, BallEditor, GameBall, BallPicks, Dock, InkPicks, InkSettings, Sheet, TopBar } from './components/Workbench';
-import { freeBall, games, palette, pickLabel, tapFeedback, type Pick } from './lib/game';
+import { Action, BallEditor, GameBall, Dock, InkPicks, InkSettings, Sheet, TopBar } from './components/Workbench';
+import { ballName, freeBall, games, rackBalls, tapFeedback } from './lib/game';
 import ThumbWheel, { type WheelPress } from './components/ThumbWheel';
 import { ImportShotLink, RemoteControl } from './components/ProjectionLink';
 import ProjectionView from './components/Projector';
@@ -98,7 +98,7 @@ import TableCanvas, {
   TABLE_ASSET_SRCS,
   type TableCanvasHandle,
 } from '@/components/TableCanvas';
-import BallRack, { type QuickRackPreset } from '@/components/BallRack';
+import BallRack, { RemoveZone, type QuickRackPreset } from '@/components/BallRack';
 import { COLORS as DRAW_COLOR_SWATCHES, CURVE_BEND_PRESETS, type CurveBendPreset } from '@/components/DrawToolbar';
 import CueSpinPad from '@/components/CueSpinPad';
 import ShotStepper from '@/components/ShotStepper';
@@ -135,19 +135,12 @@ interface WorkspaceSnapshot {
 
 const CLOTH_SPEED_ORDER: readonly ClothSpeedId[] = ['fast', 'medium', 'slow'];
 
-/** Keeps a closing panel mounted just long enough to play its exit animation. */
-function usePresence(open: boolean, exitMs: number): boolean {
-  const [lingering, setLingering] = useState(open);
-  useEffect(() => {
-    if (open) {
-      setLingering(true);
-      return;
-    }
-    const timer = setTimeout(() => setLingering(false), exitMs);
-    return () => clearTimeout(timer);
-  }, [open, exitMs]);
-  return open || lingering;
-}
+const RACK_NOTES: Record<QuickRackPreset, string> = {
+  '8-ball': 'Full triangle on the foot spot',
+  '9-ball': 'Diamond, 1 on the spot, 9 in the middle',
+  '10-ball': 'Triangle, 10 in the middle of row three',
+  snooker: '15 reds and six colours on their spots',
+};
 
 /** True when a pointer event landed inside the named pop-over (or something that belongs to it). */
 function isWithinPopover(target: EventTarget | null, name: string): boolean {
@@ -184,15 +177,15 @@ export default function App() {
   );
   const [zoomLevel, setZoomLevel] = useState(1);
 
-  const [panel, setPanel] = useState<'menu' | 'game' | 'ink' | 'share' | 'project' | 'view' | null>(null);
+  const [panel, setPanel] = useState<'menu' | 'game' | 'rack' | 'ink' | 'share' | 'project' | 'view' | null>(null);
   const wheelPointer = useRef<WheelPress>();
   function openWheel(kind: 'menu' | 'ink', pointer?: WheelPress) {
     wheelPointer.current = pointer;
     setPanel(kind);
   }
   const [editId, setEditId] = useState<string | null>(null);
-  const [pick, setPick] = useState<Pick | null | undefined>();
-  const [rackOpen, setRackOpen] = useState(false);
+  // The ball the next tap on the cloth places: undefined follows the rack, null places nothing.
+  const [pick, setPick] = useState<BallType | null | undefined>();
   const [hudHidden, setHudHidden] = useState(false);
   const [shotListOpen, setShotListOpen] = useState(false);
   const [isTableInteracting, setIsTableInteracting] = useState(false);
@@ -206,7 +199,6 @@ export default function App() {
       if (narrow !== lastNarrow) {
         lastNarrow = narrow;
         setIsPortrait(narrow && window.innerHeight >= window.innerWidth);
-        setRackOpen(false);
       } else if (narrow) {
         setIsPortrait(window.innerHeight >= window.innerWidth);
       }
@@ -294,8 +286,9 @@ export default function App() {
   const isSnooker = TABLE_SIZES[effectiveTableSizeId].isSnooker;
 
   const game = isSnooker ? 'snooker' : prefs.game && prefs.game !== 'snooker' ? prefs.game : '8-ball';
-  const activePick = pick === null ? null : pick && freeBall(pick, activeFrame.balls) ? pick
-    : palette(game).find(p => freeBall(p, activeFrame.balls)) ?? null;
+  const rack = rackBalls(game);
+  const activePick = pick === null ? null : pick && rack.includes(pick) && freeBall(pick, activeFrame.balls) ? pick
+    : rack.find(t => freeBall(t, activeFrame.balls)) ?? null;
 
   const notify = useCallback((message: string) => {
     setToastMsg(message);
@@ -567,43 +560,38 @@ export default function App() {
   }, []);
 
   const pushUndo = useCallback(() => {
-    setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), snapshotNow()]);
+    // Taken now, not inside the updater: that can run after this change has rendered.
+    const before = snapshotNow();
+    setUndoStack((prev) => [...prev.slice(-(MAX_HISTORY - 1)), before]);
     setRedoStack([]);
   }, [snapshotNow]);
 
-  const handleUndo = useCallback(() => {
-    clearReplay();
-    setUndoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      setRedoStack((r) => [...r.slice(-(MAX_HISTORY - 1)), snapshotNow()]);
-      setTitle(last.title);
-      setFrames(last.frames);
-      setActiveFrameIndex(Math.min(last.activeFrameIndex, last.frames.length - 1));
-      setActiveDrill(last.activeDrill);
-      setDrillStepIndex(last.drillStepIndex);
-      setDrillScanGrade(null);
-      setSelectedAnnotationId(null);
-      return prev.slice(0, -1);
-    });
-  }, [clearReplay, snapshotNow]);
+  // Undo and redo are one step in opposite directions: restore the newest snapshot of one stack
+  // and park the present on the other. The stacks are read from a ref so that no state is set
+  // from inside an updater, which React may run more than once.
+  const historyRef = useRef({ undo: undoStack, redo: redoStack });
+  historyRef.current = { undo: undoStack, redo: redoStack };
 
-  const handleRedo = useCallback(() => {
+  const stepHistory = useCallback((back: boolean) => {
     clearReplay();
-    setRedoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const next = prev[prev.length - 1];
-      setUndoStack((u) => [...u.slice(-(MAX_HISTORY - 1)), snapshotNow()]);
-      setTitle(next.title);
-      setFrames(next.frames);
-      setActiveFrameIndex(Math.min(next.activeFrameIndex, next.frames.length - 1));
-      setActiveDrill(next.activeDrill);
-      setDrillStepIndex(next.drillStepIndex);
-      setDrillScanGrade(null);
-      setSelectedAnnotationId(null);
-      return prev.slice(0, -1);
-    });
+    const { undo, redo } = historyRef.current;
+    const [from, onto] = back ? [undo, redo] : [redo, undo];
+    const target = from[from.length - 1];
+    if (!target) return;
+    const taken = from.slice(0, -1);
+    const parked = [...onto.slice(-(MAX_HISTORY - 1)), snapshotNow()];
+    setUndoStack(back ? taken : parked);
+    setRedoStack(back ? parked : taken);
+    setTitle(target.title);
+    setFrames(target.frames);
+    setActiveFrameIndex(Math.min(target.activeFrameIndex, target.frames.length - 1));
+    setActiveDrill(target.activeDrill);
+    setDrillStepIndex(target.drillStepIndex);
+    setDrillScanGrade(null);
+    setSelectedAnnotationId(null);
   }, [clearReplay, snapshotNow]);
+  const handleUndo = useCallback(() => stepHistory(true), [stepHistory]);
+  const handleRedo = useCallback(() => stepHistory(false), [stepHistory]);
 
   const updateActiveFrame = useCallback((updater: (frame: ShotFrame) => ShotFrame) => {
     setFrames((prev) => prev.map((f, idx) => (idx === activeIdxRef.current ? updater(f) : f)));
@@ -643,7 +631,7 @@ export default function App() {
   // ---------- Ball Operations ----------
 
   const handleBallPlace = useCallback(
-    (ballType: BallType, targetFelt: FeltPoint, groupOnly = false) => {
+    (ballType: BallType, targetFelt: FeltPoint) => {
       clearReplay();
       pushUndo();
       updateActiveFrame((f) => {
@@ -671,7 +659,6 @@ export default function App() {
             {
               id: `${ballType}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
               ballType,
-              ...(groupOnly && { groupOnly }),
               u: resolved.u,
               v: resolved.v,
             },
@@ -692,23 +679,6 @@ export default function App() {
       }));
     },
     [clearReplay, pushUndo, updateActiveFrame]
-  );
-
-  const handleToggleRackBall = useCallback(
-    (ballType: BallType) => {
-      if (ballType === 'red') {
-        handleBallPlace('red', { u: 0.72, v: 0.5 });
-        return;
-      }
-      const existing = activeFrame.balls.find((b) => b.ballType === ballType);
-      if (existing) {
-        handleBallRemove(existing.id);
-      } else {
-        const target = ballType === 'cue' ? { u: 0.25, v: 0.5 } : { u: 0.5, v: 0.5 };
-        handleBallPlace(ballType, target);
-      }
-    },
-    [activeFrame.balls, handleBallPlace, handleBallRemove]
   );
 
   const handleDropFromRack = useCallback(
@@ -807,7 +777,6 @@ export default function App() {
     (mode: ToolMode, defaultColor?: string, defaultStyle?: StrokeStyle) => {
       clearReplay();
       setToolMode(mode);
-      setRackOpen(false);
       setSelectedAnnotationId(null);
       if (mode !== 'move' && mode !== 'shoot') {
         lastDrawToolRef.current = mode;
@@ -1203,7 +1172,6 @@ export default function App() {
       // Default straight into Shoot mode so the cue is in hand ready to aim & shoot!
       preloadPoolAudio();
       setToolMode('shoot');
-      setRackOpen(false);
       initSmartAim(sanitized, undefined, targetSize);
     },
     [clearReplay, initSmartAim, prefs.tableSizeId, pushUndo]
@@ -1369,7 +1337,6 @@ export default function App() {
         setSelectedAnnotationId(null);
         if (openInShootMode) {
           setToolMode('shoot');
-          setRackOpen(false);
           initSmartAim(sanitized);
           notify(`Table mapped: ${sanitized.length} balls · Aim & tap SHOOT`);
         } else {
@@ -1653,7 +1620,6 @@ export default function App() {
     balls: activeFrame.balls, size: effectiveTableSizeId,
     annotations: currentDrillStep && showDrillGuide ? [...currentDrillStep.guideAnnotations, ...activeFrame.annotations] : activeFrame.annotations,
   }), [activeFrame, currentDrillStep, effectiveTableSizeId, showDrillGuide]);
-  const activeBallTypes = activeFrame.balls.map((b) => b.ballType);
   const currentDrillProg = activeDrill
     ? drillProgress[activeDrill.id] ?? { made: 0, missed: 0, streak: 0, bestStreak: 0 }
     : { made: 0, missed: 0, streak: 0, bestStreak: 0 };
@@ -1661,30 +1627,23 @@ export default function App() {
   const isDrawToolActive = toolMode !== 'move' && toolMode !== 'shoot';
   const hudAutoFaded = isTableInteracting || isRackLifting;
 
-  // Ball tray: slides away with a short exit animation instead of vanishing.
-  // Works in ANY mode (including Shoot): while the tray is open it temporarily takes the
-  // Shot Lab slot so you can drop/arrange balls, then closing it lands you right back in Shoot!
-  const rackWanted = rackOpen;
-  const rackPresent = usePresence(rackWanted, 170);
-  const rackClosing = rackPresent && !rackWanted && !isDraggingTableBall;
-
   // Phone held sideways: the Shot Lab moves into the bottom row so nothing covers the table.
   const shortLandscape = useMediaQuery(SHORT_LANDSCAPE_QUERY);
-  const shotInline = toolMode === 'shoot' && shortLandscape && !rackPresent;
-  const shotStacked = toolMode === 'shoot' && !shortLandscape && !rackPresent;
+  const shotInline = toolMode === 'shoot' && shortLandscape;
+  const shotStacked = toolMode === 'shoot' && !shortLandscape;
   const fullscreen = useFullscreen();
   const installPrompt = useInstallPrompt();
   const appUpdate = useAppUpdateChecker();
   useBackDismiss(appUpdate.updateAvailable && !appUpdate.isUpdating, appUpdate.dismissUpdate, BACK_PRIORITY.fullViewPanel + 5);
 
-  // Whenever the user drops a cue ball (or closes the Ball Tray) in Shoot mode with no aim set yet,
+  // Whenever a cue ball appears in Shoot mode with no aim set yet,
   // line up the cue cleanly at the nearest object ball automatically.
   useEffect(() => {
-    if (toolMode !== 'shoot' || rackOpen || aimTargetFelt) return;
+    if (toolMode !== 'shoot' || aimTargetFelt) return;
     if (activeFrame.balls.some((b) => b.ballType === 'cue')) {
       initSmartAim(activeFrame.balls);
     }
-  }, [activeFrame.balls, aimTargetFelt, initSmartAim, rackOpen, toolMode]);
+  }, [activeFrame.balls, aimTargetFelt, initSmartAim, toolMode]);
 
   // Android Back: step out of whatever is open instead of leaving the app.
   useBackDismiss(Boolean(activeDrill), handleExitDrill, BACK_PRIORITY.mode);
@@ -1698,7 +1657,6 @@ export default function App() {
   useBackDismiss(hudHidden, () => setHudHidden(false), BACK_PRIORITY.mode);
   useBackDismiss(drawerOpen, () => { setDrawerOpen(false); if (drawerTab === 'saved' && openedFromShare.current) setPanel('share'); else openWheel('menu'); });
   useBackDismiss(replaySim !== null, clearReplay, BACK_PRIORITY.mode + 1);
-  useBackDismiss(rackOpen, () => setRackOpen(false));
   useBackDismiss(shotListOpen, () => setShotListOpen(false));
   useBackDismiss(!!selectedAnnotationId, () => setSelectedAnnotationId(null), BACK_PRIORITY.mode + 2);
   useBackDismiss(spinPadOpen, () => setSpinPadOpen(false));
@@ -1739,7 +1697,6 @@ export default function App() {
 
   // ONE RULE FOR EVERY POP-OVER: a tap that lands outside it closes it.
   // (The radial menus, drawer, drill card and label editor do this with their own backdrops.)
-  const rackTapRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const scanSliderOpen = Boolean(scanOverlayUrl) && scanSliderExpanded;
   const replayPanelOpen = shotStacked && replaySim !== null && !shotPanelCollapsed;
   useEffect(() => {
@@ -1755,31 +1712,10 @@ export default function App() {
       if (replayPanelOpen && !isWithinPopover(e.target, 'shot')) {
         setShotPanelCollapsed(true);
       }
-      // Ball tray closes on a completed tap, so dragging a ball around the table
-      // (or dropping one from the tray) leaves it open.
-      rackTapRef.current =
-        rackWanted && !isWithinPopover(e.target, 'rack')
-          ? { pointerId: e.pointerId, x: e.clientX, y: e.clientY }
-          : null;
-    };
-    const onUp = (e: PointerEvent) => {
-      const tap = rackTapRef.current;
-      if (!tap || tap.pointerId !== e.pointerId) return;
-      rackTapRef.current = null;
-      if (Math.hypot(e.clientX - tap.x, e.clientY - tap.y) < 10) setRackOpen(false);
-    };
-    const onCancel = () => {
-      rackTapRef.current = null;
     };
     document.addEventListener('pointerdown', onDown, true);
-    document.addEventListener('pointerup', onUp, true);
-    document.addEventListener('pointercancel', onCancel, true);
-    return () => {
-      document.removeEventListener('pointerdown', onDown, true);
-      document.removeEventListener('pointerup', onUp, true);
-      document.removeEventListener('pointercancel', onCancel, true);
-    };
-  }, [rackWanted, replayPanelOpen, scanSliderOpen, shotListOpen, spinPadOpen]);
+    return () => document.removeEventListener('pointerdown', onDown, true);
+  }, [replayPanelOpen, scanSliderOpen, shotListOpen, spinPadOpen]);
 
   useBackDismiss(scanSliderOpen, () => setScanSliderExpanded(false));
   useBackDismiss(replayPanelOpen, () => setShotPanelCollapsed(true));
@@ -1940,7 +1876,7 @@ export default function App() {
         style={hudHidden ? { padding: 4 } : {
           paddingTop: 'calc(env(safe-area-inset-top) + ' + ((shortLandscape ? 44 : 56) + (activeDrill ? 42 : 0)) + 'px)',
           paddingBottom: shotStacked && bottomStackHeight > 0 ? bottomStackHeight + 4 :
-            'calc(max(7px, env(safe-area-inset-bottom)) + ' + (shortLandscape ? 58 : 134) + 'px)',
+            'calc(max(7px, env(safe-area-inset-bottom)) + ' + (shortLandscape ? 58 : 144) + 'px)',
         }}
         className="absolute inset-0 z-0"
       >
@@ -1964,16 +1900,13 @@ export default function App() {
           curveBendFactor={CURVE_BEND_PRESETS.find((p) => p.id === curveBendPreset)?.factor}
           selectedAnnotationId={selectedAnnotationId}
           isOverRemoveZone={isOverRemoveZone}
-          allowDirectBallDrag={rackOpen}
-          onBallTap={toolMode === 'move' && !rackOpen && !hudHidden && !shotListOpen ? setEditId : undefined}
-          onPlaceTap={toolMode === 'move' && activePick && !rackOpen && !hudHidden && !shotListOpen &&
+          onBallTap={toolMode === 'move' && !hudHidden && !shotListOpen ? setEditId : undefined}
+          onPlaceTap={toolMode === 'move' && activePick && !hudHidden && !shotListOpen &&
             !activeDrill && !scanSliderOpen && !spinPadOpen ? (pt) => {
-              const type = freeBall(activePick, activeFrame.balls);
-              if (!type) return;
-              const grouped = activePick === 'solid' || activePick === 'stripe';
-              handleBallPlace(type, pt, grouped);
+              handleBallPlace(activePick, pt);
               tapFeedback();
-              if (!grouped && activePick !== 'red') setPick(undefined);
+              // Reds keep coming until the last one is down; any other ball hands on to the next.
+              if (activePick !== 'red') setPick(undefined);
             } : undefined}
           aimTargetFelt={aimTargetFelt}
           cueTip={activeFrame.cueTip}
@@ -2012,16 +1945,15 @@ export default function App() {
           onInteractingChange={setIsTableInteracting}
         />
 
-        {!hudHidden && !hasTableContent && !rackOpen && !hudAutoFaded && toolMode === 'move' && activePick && (
+        {!hudHidden && !hasTableContent && !hudAutoFaded && toolMode === 'move' && activePick && (
           <div className="tg-start" style={{marginTop:shortLandscape ? -8 : -38}}>
             <PlusCircle size={28} strokeWidth={1.5} />
-            <span>Tap the felt to place {activePick === 'cue' ? 'the cue ball' : pickLabel(activePick)}</span>
+            <span>Tap the felt to place {ballName(activePick)}</span>
           </div>
         )}
       </main>
 
       {!hudHidden && <TopBar game={game} size={effectiveTableSizeId} onGame={() => setPanel('game')}
-        undo={undoStack.length ? handleUndo : undefined} redo={redoStack.length ? handleRedo : undefined}
         onShare={() => setPanel('share')} onScan={openScanner} faded={hudAutoFaded} />}
 
       {/* Collapsible Tap-Away Drill Coaching Pill & Popover (mounted outside header stacking context!) */}
@@ -2446,31 +2378,6 @@ export default function App() {
             </div>
           )}
 
-          {/* Contextual Pop-Over Tray 3: Collapsible Translucent Ball Rack (or Remove Drop Zone while dragging!) */}
-          {(isDraggingTableBall || rackPresent) && (
-            <div className={`w-full ${rackClosing ? 'pointer-events-none' : 'pointer-events-auto'}`}>
-              <BallRack
-                floating
-                closing={rackClosing}
-                activeBallTypes={activeBallTypes}
-                ballStyleId={prefs.ballStyleId}
-                game={game}
-                isDraggingTableBall={isDraggingTableBall}
-                isOverRemoveZone={isOverRemoveZone}
-                removeZoneRef={removeZoneRef}
-                onToggleBall={handleToggleRackBall}
-                onDropFromRack={handleDropFromRack}
-                onRackLiftChange={setIsRackLifting}
-                onRackHover={handleRackHover}
-                onRackHoverEnd={handleRackHoverEnd}
-                onRandomize={handleRandomLayout}
-                onQuickRack={handleQuickRack}
-                onClearAll={handleClearAll}
-                onClose={() => setRackOpen(false)}
-              />
-            </div>
-          )}
-
           {/* Every shot of the play-by-play, opened from the stepper's counter */}
           {shotListOpen && !activeDrill && !isDraggingTableBall && (
             <div data-popover="shots" className="pointer-events-auto max-w-full px-2">
@@ -2492,16 +2399,19 @@ export default function App() {
             </div>
           )}
           <div className="tg-toolbar" style={{ opacity: hudAutoFaded ? .25 : 1 }}>
-            {!isDraggingTableBall && !rackPresent && !selectedAnnotation && (
-              toolMode === 'move' ? <BallPicks game={game} balls={activeFrame.balls} pick={activePick}
-                onPick={setPick} onNumbers={() => setRackOpen(true)} style={prefs.ballStyleId} /> :
+            {/* A ball lifted off the table can be dropped where the rack was to take it away */}
+            {isDraggingTableBall ? <RemoveZone zoneRef={removeZoneRef} over={isOverRemoveZone} /> : !selectedAnnotation && (
+              toolMode === 'move' ? <BallRack game={game} balls={activeFrame.balls} pick={activePick}
+                ballStyleId={prefs.ballStyleId} onPick={setPick} onDropFromRack={handleDropFromRack}
+                onRackLiftChange={setIsRackLifting} onRackHover={handleRackHover} onRackHoverEnd={handleRackHoverEnd}
+                onSetup={() => setPanel('rack')} /> :
               isDrawToolActive ? <InkPicks mode={toolMode} color={drawColor} onTool={handleSelectTool}
                 onMore={() => openWheel('ink')} /> :
               shotInline ? <div className="tg-inline">{renderShotLab(true)}</div> : null
             )}
             <Dock mode={toolMode}
               onBalls={() => {
-                if (toolMode === 'move' && !rackOpen && !selectedAnnotation) setPick(activePick ? null : undefined);
+                if (toolMode === 'move' && !selectedAnnotation) setPick(activePick ? null : undefined);
                 else setPick(undefined);
                 handleSelectTool('move');
               }}
@@ -2512,7 +2422,8 @@ export default function App() {
               onMenu={pointer => openWheel('menu', pointer)}
               onInk={pointer => openWheel('ink', pointer)}
               onShoot={() => handleSelectTool(toolMode === 'shoot' ? 'move' : 'shoot')}
-              onSetup={() => handleLaunchAr('spot')} />
+              onSetup={() => handleLaunchAr('spot')}
+              undo={undoStack.length ? handleUndo : undefined} redo={redoStack.length ? handleRedo : undefined} />
           </div>
         </div>
       )}
@@ -2531,7 +2442,7 @@ export default function App() {
               setPick(undefined);
               handleSelectTool('move');
               setPanel(null);
-            }}>{games[id]}{id === '8-ball' && <small>Solids and stripes</small>}{id === 'custom' && <small>All 15 numbered balls</small>}</Action>)}
+            }}>{games[id]}{id === 'custom' && <small>All 15 balls, no set rack</small>}</Action>)}
         </div>
         <p>Table size</p>
         <div className="tg-switch">{(Object.keys(TABLE_SIZES) as TableSizeId[]).map(size =>
@@ -2539,6 +2450,21 @@ export default function App() {
             handleChangeTableSize(size);
             setPick(undefined);
           }}>{TABLE_SIZES[size].shortLabel}</button>)}</div>
+      </Sheet>}
+
+      {panel === 'rack' && <Sheet title="Rack and reset" onClose={() => setPanel(null)}>
+        <div className="grid gap-1.5">
+          {game !== 'custom' && <Action icon={<Triangle />} onClick={() => { setPanel(null); handleQuickRack(game); }}>
+            Rack {games[game]}<small>{RACK_NOTES[game]}</small>
+          </Action>}
+          <Action icon={<Dices />} onClick={() => { setPanel(null); handleRandomLayout(); }}>
+            {activeFrame.balls.length >= 2 ? 'Scatter these balls' : 'Random spread'}
+            <small>{activeFrame.balls.length >= 2 ? 'Throws the balls on the table to new spots' : 'Deals the cue ball and seven others'}</small>
+          </Action>
+          <Action icon={<Trash2 />} disabled={!hasTableContent && !scanOverlayUrl} onClick={() => {
+            setPanel(null); handleClearAll(); setPick(undefined);
+          }}>Clear table</Action>
+        </div>
       </Sheet>}
 
       {panel === 'ink' && <InkSettings pointer={wheelPointer.current} onClose={() => setPanel(null)}
@@ -2641,6 +2567,7 @@ export default function App() {
       <ArSpotterModal
         ref={arSpotterRef}
         game={game}
+        ballStyleId={prefs.ballStyleId}
         balls={activeFrame.balls}
         annotations={
           currentDrillStep && showDrillGuide

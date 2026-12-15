@@ -34,6 +34,26 @@
 .tg-dock button[aria-current] {color:#ffdc96;}
 .tg-dock button[aria-current] i {outline:1.5px solid #ffe3a6;outline-offset:3px;}
 .tg-dock .tg-wheel-trigger {touch-action:none;-webkit-touch-callout:none;}
+/* Undo and redo sit at the ends of the dock, one under each thumb. */
+.tg-dock .tg-history {flex:0 0 38px;color:var(--muted);font-size:11px;touch-action:manipulation;}
+.tg-dock .tg-history:disabled {opacity:.3;}
+.tg-history i {display:grid;place-items:center;width:35px;height:35px;margin-block:2px;border-radius:50%;background:#ffffff12;box-shadow:inset 0 1px #ffffff14;color:var(--ink);transition:transform .12s, background .15s;}
+.tg-history:active:not(:disabled) i {transform:scale(.88);background:#ffffff2b;}
+/* The rack of the selected game: tap a ball and then the cloth, or drag it onto the table. */
+.tg-rack {align-items:stretch;}
+.tg-rack-grid {flex:1;min-width:0;display:grid;grid-template-columns:repeat(var(--cols),minmax(0,1fr));height:62px;--ball:28px;}
+.tg-rack-grid[data-rows="1"] {--ball:34px;}
+.tg-rack-grid button {position:relative;height:auto;min-width:0;border-radius:12px;touch-action:none;-webkit-touch-callout:none;}
+.tg-rack-grid svg {width:var(--ball);height:var(--ball);max-width:100%;border-radius:50%;filter:drop-shadow(0 2px 2px #0009);transition:transform .12s, opacity .15s;}
+.tg-rack-grid button[aria-pressed=true] {background:none;box-shadow:none;}
+.tg-rack-grid button[aria-pressed=true] svg {outline:2px solid var(--gold);outline-offset:1.5px;transform:scale(1.07);}
+.tg-rack-grid button[data-on-table] svg {opacity:.28;filter:none;}
+.tg-rack-grid button[data-carried] svg {opacity:.12;}
+.tg-rack-grid b {position:absolute;top:50%;left:50%;margin:calc(var(--ball) / -2 - 4px) 0 0 calc(var(--ball) / 2 - 8px);min-width:16px;height:15px;padding:0 3px;border-radius:8px;background:#0c0d0c;box-shadow:0 0 0 1px #fff5;color:var(--ink);font-size:10px;line-height:15px;font-weight:700;font-variant-numeric:tabular-nums;pointer-events:none;}
+.tg-rack > button {flex:0 0 46px;height:auto;margin-left:2px;gap:5px;}
+.tg-remove {min-height:70px;justify-content:center;gap:9px;color:#f3c6cb;font-size:13px;font-weight:600;box-shadow:inset 0 0 0 1.5px #ff8b9a55;transition:background .15s, color .15s, box-shadow .15s;}
+.tg-remove svg {width:19px;height:19px;}
+.tg-remove[data-over=true] {color:#fff;background:linear-gradient(#93323f,#6d222d);box-shadow:inset 0 0 0 1.5px #ffa3ae;}
 .tg-orb,.tg-menu-ball,.tg-hub {
   position:relative;width:39px;aspect-ratio:1;border-radius:50%;display:grid;place-items:center;
   background:radial-gradient(ellipse at 32% 18%,#fff9,#fff1 19%,transparent 42%),
@@ -83,20 +103,19 @@
 @media (hover:hover) {
  .tg-icon:hover,.tg-action:hover,.tg-tools button:hover {background-color:#ffffff17;}
  .tg-dock button:hover > i {transform:translateY(-2px);}
+ .tg-rack-grid button:not([data-on-table]):hover svg {transform:translateY(-2px);}
 }
 @media (min-width:600px) {
  .tg-sheet {inset:0;margin:auto;border-radius:22px;}
  .tg-sheet > div {padding-inline:20px;}
 }
-@media(max-width:389px) {
+@media(max-width:366px) {
+ .tg-action {font-size:13px;gap:6px;}
+ .tg-dock {gap:2px;}
+}
+@media(max-width:339px) {
  .tg-scan span {display:none;}
  .tg-scan {width:40px;padding:0;}
- .tg-top .tg-icon {width:36px;}
-}
-@media(max-width:366px) {
- .tg-share span {display:none;}
- .tg-share {padding:0;width:40px;}
- .tg-action {font-size:13px;gap:6px;}
 }
 @media (orientation:landscape) and (max-height:520px) {
  .tg-top {height:44px;}
@@ -107,9 +126,16 @@
  .tg-dock .tg-orb {width:33px;}
  .tg-dock .tg-menu-ball {width:37px;}
  .tg-tools button {height:46px;font-size:11px;min-width:36px;}
- .tg-toolbar:has(.tg-inline) .tg-dock {flex:0 0 auto;}
+ .tg-toolbar:has(.tg-inline,.tg-rack) .tg-dock {flex:0 0 auto;}
  .tg-inline {flex:1;min-width:0;}
- .tg-toolbar:has(.tg-inline) .tg-dock button {min-width:41px;}
+ .tg-toolbar:has(.tg-inline,.tg-rack) .tg-dock button {min-width:41px;}
+ .tg-dock .tg-history {flex-basis:36px;}
+ .tg-history i {width:31px;height:31px;margin-block:1px;}
+ .tg-rack {padding-block:1px;}
+ .tg-rack-grid {height:52px;--ball:23px;}
+ .tg-rack-grid button {height:auto;min-width:0;}
+ .tg-rack-grid[data-rows="1"] {--ball:32px;}
+ .tg-remove {min-height:54px;}
 }
 /* The two arcs share a centre above the bottom safe area. */
 .tg-wheel {

@@ -494,3 +494,12 @@ export const BALL_META: Record<BallType, BallMetaInfo> = {
 export function getBallLabel(ballType: BallType): string {
   return BALL_META[ballType]?.label ?? String(ballType);
 }
+
+/** The rack and the AR targets use the same set colours. */
+export function getBallColor(type: BallType, style: BallStyleId = 'classic'): string {
+  if (style === 'tv-pro') {
+    if (type === '4' || type === '12') return '#E566A6';
+    if (type === '7' || type === '15') return '#9E6234';
+  }
+  return BALL_META[type]?.color ?? '#141416';
+}

@@ -1,4 +1,4 @@
-import type { Annotation, ClothColorId, FeltPoint, PlacedBall, TableSizeId } from '@/types/tangent';
+import type { Annotation, BallStyleId, ClothColorId, FeltPoint, PlacedBall, TableSizeId } from '@/types/tangent';
 import { drawSpot } from './ar-target';
 import {
   computeWebXrTableFrameAuto,
@@ -123,6 +123,7 @@ export interface WebXrStartOptions {
   overlayRoot: HTMLElement;
   overlayCanvas: HTMLCanvasElement;
   tableSizeId: TableSizeId;
+  ballStyleId: BallStyleId;
   toleranceId: ArToleranceId;
   getTargets: () => readonly PlacedBall[];
   getAnnotations: () => readonly Annotation[];
@@ -874,7 +875,7 @@ async function runSession(session: XrSessionLike, gl: WebGLRenderingContext, opt
         // guide in the current view instead of drawing last frame's camera pixels.
         const physical = cv?.detectedFelt && project(cv.detectedFelt.u, cv.detectedFelt.v);
         drawSpot(ctx, ball.ballType, center, radius, isLocked ? 'locked' : cv?.status ?? 'missing',
-          physical?.visible ? physical : null, cv?.errorMm ?? null, toleranceId, true, ball.groupOnly);
+          physical?.visible ? physical : null, cv?.errorMm ?? null, toleranceId, true, ball.groupOnly, opts.ballStyleId);
       }
     }
   };

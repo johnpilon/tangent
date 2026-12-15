@@ -18,6 +18,7 @@ import {
   measureBallHighlights,
   measureClothExposure,
   squareUpWarpedPhoto,
+  trackCameraBalls,
   verifyTargetsByDetection,
   type BallSpotTrackMemory,
 } from './ar-spotter';
@@ -32,9 +33,11 @@ import {
   alignCornerLabels,
   applyCameraSetting,
   cameraStep,
+  cameraViewAspect,
   coverSourceRect,
   readCameraCapabilities,
   requestCameraResolution,
+  requestNativeCameraFrame,
   scaleQuad,
   snapCornerToDetected,
 } from './ar-camera';
@@ -329,6 +332,22 @@ describe('AR vision: finding the table and the balls in a camera frame', () => {
     expect(auto.autoDetected).toBe(true);
     expect(auto.clipped).toBeFalsy();
     expect(maxCornerDistance(auto.corners, want)).toBeLessThan(7);
+  });
+
+  it('finds a wide table in portrait even when most of the frame is outside the table', () => {
+    const width = 480;
+    const height = 853;
+    const portrait = createOrbitTablePose('8ft', width, height, {
+      azimuthDeg: 0,
+      elevationDeg: 20,
+      distanceM: 3.2,
+      focalPx: 465,
+    });
+    const pixels = renderTableScene(portrait, width, height, balls, { pockets: true });
+    const auto = detectTableCornersAuto(pixels, width, height);
+    expect(auto.autoDetected).toBe(true);
+    expect(auto.areaFrac).toBeLessThan(0.08);
+    expect(maxCornerDistance(auto.corners, clothEdgeCorners(portrait))).toBeLessThan(9);
   });
 
   it('refuses to lock when the table runs off the edge of the frame', () => {
@@ -812,6 +831,33 @@ describe('AR: squared-up photo and exposure', () => {
 });
 
 describe('AR camera helpers', () => {
+  it('keeps the camera upright when the phone and video rotate at different times', () => {
+    const wide = 1029 / 726;
+    const tall = 602 / 853;
+    expect(cameraViewAspect(wide, 360, 604)).toBeCloseTo(1 / wide);
+    expect(cameraViewAspect(tall, 700, 312)).toBeCloseTo(1 / tall);
+    expect(cameraViewAspect(tall, 360, 604)).toBe(tall);
+    expect(cameraViewAspect(wide, 700, 312)).toBe(wide);
+
+    const aspect = cameraViewAspect(tall, 700, 312);
+    const crop = coverSourceRect(602, 853, 480 * aspect, 480);
+    expect(crop.sw).toBeCloseTo(602);
+    expect(crop.sh + 2 * crop.sy).toBeCloseTo(853);
+    expect(crop.sw / crop.sh).toBeCloseTo(aspect);
+  });
+
+  it('can release a stuck camera crop without forcing its height or requiring native modes', async () => {
+    const requests: MediaTrackConstraints[] = [];
+    const track = {
+      applyConstraints: async (constraints: MediaTrackConstraints) => {
+        requests.push(constraints);
+        throw new Error('No native mode');
+      },
+    } as unknown as MediaStreamTrack;
+    await requestNativeCameraFrame(track);
+    expect(requests).toEqual([{ width: { ideal: 1920 }, resizeMode: { exact: 'none' } }]);
+  });
+
   it('keeps resolution requests on the same sensor axes when phone settings rotate', async () => {
     let size = { width: 1080, height: 1920 };
     const requests: MediaTrackConstraints[] = [];
@@ -1096,6 +1142,64 @@ describe('AR vision: a lone 15-ball and identity-aware homing', () => {
       }).balls[0].status;
     expect(check('7')).toBe('locked');
     expect(check('15')).toBe('wrong-ball');
+  });
+
+  it('keeps touching balls separate and never counts two hits from one camera frame', () => {
+    const left = { u: 0.3, v: 0.4, ballType: '2' as const, isStripeLikelihood: 0.38 };
+    const right = { u: left.u + spec.ballDiameterM / spec.bedWidthM, v: 0.4, ballType: '8' as const };
+    const first = trackCameraBalls([], [left, right], pose);
+    expect(first.map(b => b.hits)).toEqual([1, 1]);
+    expect(trackCameraBalls(first, [], pose)).toHaveLength(0);
+    const second = trackCameraBalls(first, [right, left], pose);
+    expect(second.map(b => b.hits)).toEqual([2, 2]);
+    expect(second[0].u).toBeCloseTo(right.u);
+    expect(second[1].u).toBeCloseTo(left.u);
+    expect(second[1].isStripeLikelihood).toBe(0.38);
+  });
+
+  it('guides any real stripe across the table and accepts a close 2/10 read at the cushion', () => {
+    const target: PlacedBall = { id: 'high', ballType: '9', groupOnly: true, u: 0.2, v: 0.96 };
+    const pixels = new Uint8ClampedArray(W * H * 4);
+    const memory = new Map<string, BallSpotTrackMemory>();
+    const frame = (detections: Parameters<typeof trackCameraBalls>[1]) => {
+      const result = verifyTargetsByDetection(pixels, W, H, pose, [target], { detections, previousMemory: memory });
+      memory.set(target.id, result.balls[0].nextMemory);
+      return result.balls[0];
+    };
+    const stripe = { u: 0.7, v: target.v, ballType: '10' as const };
+    const neighbour = { u: target.u + spec.ballDiameterM / spec.bedWidthM, v: target.v, ballType: '8' as const };
+    expect(frame([neighbour]).status).toBe('missing');
+    expect(frame([neighbour, stripe]).detectedType).toBe('10');
+
+    // The same blue ball at the rail reads 2 with the 10 only seven points behind at live size.
+    const blue = { u: target.u, v: target.v, ballType: '2' as const, isStripeLikelihood: 0.4, typeCosts: { '2': 0, '10': 7 } };
+    expect(frame([blue]).status).toBe('close');
+    expect(frame([blue]).justLocked).toBe(true);
+    const solid = { ...blue, isStripeLikelihood: 0, typeCosts: { '2': 0, '10': 34 } };
+    expect(frame([solid]).status).toBe('locked');
+    expect(frame([solid]).status).toBe('wrong-ball');
+    expect(frame([{ ...blue, ballType: 'cue' }]).status).toBe('wrong-ball');
+  });
+
+  it('keeps a user-confirmed identity only while that ball stays on the spot', () => {
+    const target: PlacedBall = { id: 'blue', ballType: '10', u: 0.3, v: 0.7 };
+    const seen = { u: target.u, v: target.v, ballType: '6' as const };
+    const pixels = new Uint8ClampedArray(W * H * 4);
+    const memory = new Map<string, BallSpotTrackMemory>();
+    const frame = (detections: typeof seen[]) => {
+      const result = verifyTargetsByDetection(pixels, W, H, pose, [target], { detections, previousMemory: memory });
+      memory.set(target.id, result.balls[0].nextMemory);
+      return result.balls[0];
+    };
+    const rejected = frame([seen]);
+    expect(rejected.status).toBe('wrong-ball');
+    memory.set(target.id, { ...rejected.nextMemory, confirmedByUser: true });
+    expect(frame([seen]).justLocked).toBe(true);
+    expect(frame([seen]).status).toBe('locked');
+    expect(frame([]).nextMemory.confirmedByUser).toBeFalsy();
+    expect(frame([seen]).status).toBe('wrong-ball');
+    memory.set(target.id, { ...rejected.nextMemory, confirmedByUser: true });
+    expect(frame([{ ...seen, u: 0.5 }]).justLocked).toBe(false);
   });
 
   it('accepts a 39 mm offset in relaxed mode and keeps guiding in league mode', () => {

@@ -40,6 +40,8 @@ interface DiagramLayerProps {
   annotations: readonly Annotation[];
   draft?: DraftAnnotationPreview | null;
   selectedId?: string | null;
+  /** The item being carried across the cloth: its highlight is stronger than a selection's */
+  liftedId?: string | null;
   tableSizeId: TableSizeId;
   counterRotateDeg: number;
   /** Boost stroke & badge readability on narrow phone screens (e.g. 1.4 in portrait) */
@@ -75,11 +77,15 @@ function renderSingleAnnotation(
   visualScale: number,
   isSelected: boolean,
   isDraft: boolean,
-  onSelectAnnotation?: (id: string) => void
+  onSelectAnnotation?: (id: string) => void,
+  isLifted = false
 ) {
   const ballR = getBallRadiusPx(tableSizeId);
   const strokeBoost = 1 + (visualScale - 1) * 0.55;
   const opacity = isDraft ? 0.85 : 1;
+  // Selected: a soft halo. Lifted (being moved): a brighter, wider one.
+  const haloStroke = isLifted ? 'rgba(125, 211, 252, 0.78)' : 'rgba(56, 189, 248, 0.45)';
+  const haloExtra = isLifted ? 14 : 8;
   const selectProps =
     !isDraft && !ann.locked && onSelectAnnotation
       ? {
@@ -105,8 +111,8 @@ function renderSingleAnnotation(
             <polyline
               points={pointsStr}
               fill="none"
-              stroke="rgba(56, 189, 248, 0.45)"
-              strokeWidth={sw + 8}
+              stroke={haloStroke}
+              strokeWidth={sw + haloExtra}
               strokeLinecap="round"
               strokeLinejoin="round"
               data-export-ignore="true"
@@ -161,8 +167,8 @@ function renderSingleAnnotation(
             <path
               d={d}
               fill="none"
-              stroke="rgba(56, 189, 248, 0.45)"
-              strokeWidth={sw + 8}
+              stroke={haloStroke}
+              strokeWidth={sw + haloExtra}
               strokeLinecap="round"
               data-export-ignore="true"
             />
@@ -214,6 +220,18 @@ function renderSingleAnnotation(
 
       return (
         <g key={ann.id} opacity={opacity} {...selectProps}>
+          {isLifted && (
+            <ellipse
+              cx={center.x}
+              cy={center.y}
+              rx={rx + 7}
+              ry={ry + 7}
+              fill="none"
+              stroke={haloStroke}
+              strokeWidth={7}
+              data-export-ignore="true"
+            />
+          )}
           <ellipse
             cx={center.x}
             cy={center.y}
@@ -267,6 +285,18 @@ function renderSingleAnnotation(
 
       return (
         <g key={ann.id} opacity={opacity} {...selectProps}>
+          {isLifted && (
+            <line
+              x1={g.objectPx.x}
+              y1={g.objectPx.y}
+              x2={g.targetPx.x}
+              y2={g.targetPx.y}
+              stroke={haloStroke}
+              strokeWidth={3.5 * strokeBoost + haloExtra}
+              strokeLinecap="round"
+              data-export-ignore="true"
+            />
+          )}
           <line
             x1={g.objectPx.x}
             y1={g.objectPx.y}
@@ -390,8 +420,8 @@ function renderSingleAnnotation(
             <path
               d={d}
               fill="none"
-              stroke="rgba(56, 189, 248, 0.45)"
-              strokeWidth={sw + 8}
+              stroke={haloStroke}
+              strokeWidth={sw + haloExtra}
               strokeLinecap="round"
               strokeLinejoin="round"
               data-export-ignore="true"
@@ -438,10 +468,10 @@ function renderSingleAnnotation(
               width={pillW + 8}
               height={pillH + 8}
               rx={(pillH + 8) / 2}
-              fill="none"
-              stroke="rgba(56, 189, 248, 0.5)"
-              strokeWidth={2.2}
-              strokeDasharray="5 3"
+              fill={isLifted ? 'rgba(125, 211, 252, 0.22)' : 'none'}
+              stroke={isLifted ? haloStroke : 'rgba(56, 189, 248, 0.5)'}
+              strokeWidth={isLifted ? 4 : 2.2}
+              strokeDasharray={isLifted ? undefined : '5 3'}
               data-export-ignore="true"
             />
           )}
@@ -477,6 +507,7 @@ export default function DiagramLayer({
   annotations,
   draft,
   selectedId,
+  liftedId,
   tableSizeId,
   counterRotateDeg,
   visualScale = 1,
@@ -484,17 +515,27 @@ export default function DiagramLayer({
 }: DiagramLayerProps) {
   return (
     <g>
-      {annotations.map((ann) =>
-        renderSingleAnnotation(
+      {annotations.map((ann) => {
+        const lifted = liftedId === ann.id;
+        const item = renderSingleAnnotation(
           ann,
           tableSizeId,
           counterRotateDeg,
           visualScale,
-          selectedId === ann.id,
+          selectedId === ann.id || lifted,
           false,
-          onSelectAnnotation
-        )
-      )}
+          onSelectAnnotation,
+          lifted
+        );
+        // One short pop as the item leaves the cloth; it stays highlighted while it is carried
+        return lifted ? (
+          <g key={ann.id} className="tg-lift-pop" data-testid="lifted-markup">
+            {item}
+          </g>
+        ) : (
+          item
+        );
+      })}
 
       {draft &&
         renderSingleAnnotation(

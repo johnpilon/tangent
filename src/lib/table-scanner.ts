@@ -847,6 +847,7 @@ function detectCornersForCloth(
   let nextId = 1;
   let bestComp = 0;
   let bestCompSize = 0;
+  let bestCompWidth = 0;
 
   for (let y = 1; y < gh - 1; y++) {
     for (let x = 1; x < gw - 1; x++) {
@@ -881,11 +882,16 @@ function detectCornersForCloth(
       if (overlapsCenter && count > bestCompSize) {
         bestCompSize = count;
         bestComp = cid;
+        bestCompWidth = maxX - minX + 1;
       }
     }
   }
 
-  if (bestComp === 0 || bestCompSize < gw * gh * 0.08) {
+  // A table viewed from the long rail can fill a portrait phone's width
+  // while most of the frame is floor and ceiling. Keep the full area
+  // requirement for smaller patches of colour and landscape shots.
+  const minTableArea = 0.08 * gw * (bestCompWidth >= gw * 0.7 ? Math.min(gw, gh) : gh);
+  if (bestComp === 0 || bestCompSize < minTableArea) {
     return { corners: fallback, confidence: 0.15, autoDetected: false };
   }
 
@@ -914,7 +920,7 @@ function detectCornersForCloth(
   const hull = convexHull(boundary);
   const approxQuad = maxAreaQuadOnHull(hull);
   const approxArea = quadAreaOf(approxQuad);
-  if (approxArea < gw * gh * 0.08) {
+  if (approxArea < minTableArea) {
     return { corners: fallback, confidence: 0.2, autoDetected: false };
   }
 
