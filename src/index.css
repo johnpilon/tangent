@@ -184,7 +184,22 @@
   animation: tg-fade-out 300ms ease-in forwards;
 }
 
+.tg-cue-hint {
+  filter: drop-shadow(0 1px 1.5px #000);
+  animation: tg-cue-pull 1.1s ease-out 3 both;
+}
+
+@keyframes tg-cue-pull {
+  0% { opacity: 0; transform: translateX(-6px); }
+  25%, 65% { opacity: 1; }
+  100% { opacity: 0; transform: translateX(17px); }
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .tg-cue-hint {
+    animation: tg-fade-out 0.3s ease-out 3s forwards;
+  }
+
   .tg-chip-in {
     animation: tg-fade-in 150ms ease-out backwards;
   }

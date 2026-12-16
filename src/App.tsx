@@ -62,6 +62,7 @@ import {
   sanitizeAllBalls,
 } from '@/lib/ball-placement';
 import { simulateShot } from '@/lib/billiards-physics';
+import { withCuePower, type CuePull } from '@/lib/cue-stroke';
 import { playCueStrike, playJumpStrike, playSimSoundEvent, preloadPoolAudio } from '@/lib/pool-audio';
 import { gradeDrillOutcome, type DrillScanGrade } from '@/lib/table-scanner';
 import {
@@ -104,7 +105,7 @@ import CueSpinPad from '@/components/CueSpinPad';
 import ShotStepper from '@/components/ShotStepper';
 import SceneStrip from '@/components/SceneStrip';
 import DrillCoachBar from '@/components/DrillCoachBar';
-import ShotLabBar from '@/components/ShotLabBar';
+import ShotLabBar, { CuePullMeter } from '@/components/ShotLabBar';
 import StudioDrawer, { type DrawerTab } from '@/components/StudioDrawer';
 import TableScannerModal, { type ScanImportPayload } from '@/components/TableScannerModal';
 import ArSpotterModal, {
@@ -216,6 +217,8 @@ export default function App() {
 
   // Physics Shot Lab state
   const [aimTargetFelt, setAimTargetFelt] = useState<FeltPoint | null>(null);
+  const [cuePull, setCuePull] = useState<CuePull | null>(null);
+  const shownCueHint = useRef(false);
   const [replaySim, setReplaySim] = useState<ShotSimulationResult | null>(null);
   const [replayTime, setReplayTime] = useState(0);
   const [isReplayPlaying, setIsReplayPlaying] = useState(false);
@@ -431,7 +434,18 @@ export default function App() {
     return () => cancelAnimationFrame(rafId);
   }, [effectiveTableSizeId, isReplayPlaying, notify, playbackRate, recordDrillAttempt, replaySim]);
 
-  // Live physics trajectory preview while aiming in Shoot mode!
+  // Follow the finger immediately, but only recompute a full rack's paths when
+  // the pull settles. The actual strike always uses the release power.
+  const pullSpeed = cuePull?.speedFine;
+  const [pathPower, setPathPower] = useState<number | null>(null);
+  useEffect(() => {
+    if (pullSpeed == null) {
+      setPathPower(null);
+      return;
+    }
+    const timer = setTimeout(() => setPathPower(pullSpeed), 80);
+    return () => clearTimeout(timer);
+  }, [pullSpeed]);
   const liveSimPreview = useMemo(() => {
     if (toolMode !== 'shoot' || replaySim || !aimTargetFelt) return null;
     const cue = activeFrame.balls.find((b) => b.ballType === 'cue');
@@ -439,7 +453,7 @@ export default function App() {
     return simulateShot({
       balls: activeFrame.balls,
       aimTargetFelt,
-      cueTip: activeFrame.cueTip,
+      cueTip: pathPower == null ? activeFrame.cueTip : withCuePower(activeFrame.cueTip, pathPower),
       tableSizeId: effectiveTableSizeId,
       tableBrandId: prefs.tableBrandId,
       clothSpeedId: prefs.clothSpeedId,
@@ -449,6 +463,7 @@ export default function App() {
   }, [
     activeFrame.balls,
     activeFrame.cueTip,
+    pathPower,
     aimTargetFelt,
     effectiveTableSizeId,
     prefs.clothSpeedId,
@@ -791,9 +806,13 @@ export default function App() {
         preloadPoolAudio();
         const currBalls = framesRef.current[activeIdxRef.current]?.balls ?? [];
         initSmartAim(currBalls);
+        if (!shownCueHint.current && currBalls.some((b) => b.ballType === 'cue')) {
+          shownCueHint.current = true;
+          notify('Tap to aim · Pull the cue back and release to shoot');
+        }
       }
     },
-    [clearReplay, initSmartAim]
+    [clearReplay, initSmartAim, notify]
   );
 
   const handlePlaceCueBall = useCallback(() => {
@@ -845,12 +864,14 @@ export default function App() {
     [updateActiveFrame]
   );
 
-  const handleShoot = useCallback(() => {
-    if (!aimTargetFelt) return;
+  const handleShoot = useCallback((strokeSpeed?: number) => {
+    if (!aimTargetFelt || replaySim || toolMode !== 'shoot') return;
+    const cueTip = strokeSpeed == null ? activeFrame.cueTip : withCuePower(activeFrame.cueTip, strokeSpeed);
+    if (strokeSpeed != null) updateActiveFrame((f) => ({ ...f, cueTip }));
     const sim = simulateShot({
       balls: activeFrame.balls,
       aimTargetFelt,
-      cueTip: activeFrame.cueTip,
+      cueTip,
       tableSizeId: effectiveTableSizeId,
       tableBrandId: prefs.tableBrandId,
       clothSpeedId: prefs.clothSpeedId,
@@ -858,9 +879,9 @@ export default function App() {
       recordFrames: true,
     });
     setSpinPadOpen(false);
-    const speedFine = activeFrame.cueTip.speedFine ?? activeFrame.cueTip.speed;
+    const speedFine = cueTip.speedFine ?? cueTip.speed;
     const strikeIntensity = Math.min(1, speedFine / 4.5);
-    if (activeFrame.cueTip.shotMode === 'jump') {
+    if (cueTip.shotMode === 'jump') {
       playJumpStrike(strikeIntensity);
     } else {
       playCueStrike(strikeIntensity);
@@ -878,6 +899,9 @@ export default function App() {
     effectiveTableSizeId,
     prefs.clothSpeedId,
     prefs.tableBrandId,
+    replaySim,
+    toolMode,
+    updateActiveFrame,
   ]);
 
   const handleKeepSimResult = useCallback(() => {
@@ -1338,7 +1362,7 @@ export default function App() {
         if (openInShootMode) {
           setToolMode('shoot');
           initSmartAim(sanitized);
-          notify(`Table mapped: ${sanitized.length} balls · Aim & tap SHOOT`);
+          notify(`Table mapped · ${sanitized.length} balls · Pull the cue back to shoot`);
         } else {
           setToolMode('move');
           notify(`Imported ${sanitized.length} balls from table photo`);
@@ -1827,7 +1851,7 @@ export default function App() {
       onNudgeAim={replaySim ? undefined : handleNudgeAim}
       collapsed={shotPanelCollapsed}
       onExpand={() => setShotPanelCollapsed(false)}
-      cueTip={activeFrame.cueTip}
+      cueTip={pullSpeed == null ? activeFrame.cueTip : withCuePower(activeFrame.cueTip, pullSpeed)}
       ballStyleId={prefs.ballStyleId}
       hasCueBall={activeFrame.balls.some((b) => b.ballType === 'cue')}
       clothSpeedId={prefs.clothSpeedId}
@@ -1842,7 +1866,7 @@ export default function App() {
       onPlaceCueBall={handlePlaceCueBall}
       onProjectToAr={() => handleLaunchAr('spot')}
       onOpenSpinPad={toggleSpinPad}
-      onShoot={handleShoot}
+      onShoot={() => handleShoot()}
       onTogglePlay={() => {
         if (!replaySim) return;
         if (replayTimeRef.current >= replaySim.duration - 0.01) {
@@ -1921,6 +1945,9 @@ export default function App() {
           drillScanGrade={drillScanGrade}
           onAimChange={setAimTargetFelt}
           onAimPowerChange={handleReticlePowerChange}
+          cuePull={cuePull}
+          onCuePullChange={setCuePull}
+          onCueStrike={handleShoot}
           onSelectAnnotation={setSelectedAnnotationId}
           onBallDragStart={handleBallDragStart}
           onBallMove={handleBallMove}
@@ -1953,7 +1980,8 @@ export default function App() {
         )}
       </main>
 
-      {!hudHidden && <TopBar game={game} size={effectiveTableSizeId} onGame={() => setPanel('game')}
+      {cuePull && <CuePullMeter speed={cuePull.speedFine} />}
+      {!hudHidden && !cuePull && <TopBar game={game} size={effectiveTableSizeId} onGame={() => setPanel('game')}
         onShare={() => setPanel('share')} onScan={openScanner} faded={hudAutoFaded} />}
 
       {/* Collapsible Tap-Away Drill Coaching Pill & Popover (mounted outside header stacking context!) */}
@@ -2636,7 +2664,7 @@ export default function App() {
         </div>
       )}
 
-      {toastMsg && (
+      {toastMsg && !cuePull && (
         <div
           role="status"
           data-testid="toast"

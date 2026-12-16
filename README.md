@@ -13,7 +13,7 @@ Sketch a pool shot from memory, share it with a teammate and set it up again on 
 - **Scan** offers Live camera, Take photo and Choose photo. Include all four corners and check the markings before importing. Camera and lens controls depend on what the device exposes to the browser.
   - On Android, install Tangent through Chrome to open an image directly from Gallery or Google Photos using **Share → Tangent**. This skips the browser's file picker.
   - On iPhone, tap **Choose photo → Photo Library** in Safari.
-- **Shoot** lets you try the shot with speed, spin and cue elevation.
+- **Shoot** lets you try the shot with speed, spin and cue elevation. Tap to aim or drag the cue sideways. Pull the cue back to set power and release to shoot. Slide it back to where you started to cancel. The power slider and **Shoot** button also work when there's little room behind the cue.
 - **Set up** guides you in reproducing a layout on a real table. Open **Ball** to tap or drag targets from the game rack, then tap **Done**. A green check means the ball is in place. If the camera sees a different ball at the right spot, tap **Confirm** to accept the one you selected. Use **Diamonds** for one ball at a time when tracking is difficult. Changing table sizes preserves positions relative to the rail diamonds, subject to ball clearance.
 - **Share** sends an image of the current shot or an editable link for the full sequence. Compatible browsers can also record a short video tracing drawn paths. Save edits to an incoming link in My shots if you want to keep them.
 

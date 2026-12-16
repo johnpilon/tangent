@@ -40,6 +40,7 @@ import {
   tablePxToFelt,
 } from '@/lib/table-spec';
 import { resolveDraggedBallPx } from '@/lib/ball-placement';
+import { cueAxis, cueTipGap, sampleCueDrag, type CueIntent, type CuePull } from '@/lib/cue-stroke';
 import { usePocketOverlay } from '@/lib/pocket-art';
 import { stopFling } from '@/lib/game';
 import { getSpeedColor, hitTestAnnotation, snapTablePoint } from '@/lib/geometry';
@@ -102,6 +103,9 @@ interface TableCanvasProps {
   onAimChange: (felt: FeltPoint) => void;
   /** Sync shot power when dragging the transparent aim reticle closer/farther from the cue ball */
   onAimPowerChange?: (speed: CueSpeed, speedFine: number) => void;
+  cuePull: CuePull | null;
+  onCuePullChange: (pull: CuePull | null) => void;
+  onCueStrike: (speedFine: number) => void;
   onSelectAnnotation: (id: string | null) => void;
   onBallDragStart: () => void;
   onBallMove: (ballId: string, felt: FeltPoint) => void;
@@ -306,6 +310,9 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     drillScanGrade,
     onAimChange,
     onAimPowerChange,
+    cuePull,
+    onCuePullChange,
+    onCueStrike,
     onSelectAnnotation,
     onBallDragStart,
     onBallMove,
@@ -369,17 +376,16 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     stickLen: number;
     ballRadiusPx: number;
   } | null>(null);
-  /**
-   * Set while the finger is steering the stick by its butt: the stick pivots on the cue ball
-   * and follows the finger, so the shot points the opposite way from the finger.
-   */
+  const cueBodyRef = useRef<SVGGElement>(null);
+  const strikeRef = useRef<Animation | null>(null);
+  // The first deliberate movement chooses between pivoting and pulling the cue.
   const aimSteerRef = useRef<{
     pointerId: number;
-    /** Stick angle minus finger angle at the moment of the grab, so nothing jumps */
-    angleOffset: number;
+    axis: ReturnType<typeof cueAxis>;
+    intent: CueIntent;
+    armed: boolean;
     aimLen: number;
     startClient: { x: number; y: number };
-    moved: boolean;
     /** Geared steering: where the stick points now, and the last finger sample */
     stickAngle: number;
     lastFingerAngle: number;
@@ -424,6 +430,71 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     startY: number;
     startPan: { x: number; y: number };
   } | null>(null);
+
+  const cancelCue = useCallback(() => {
+    if (!aimSteerRef.current && !strikeRef.current) return;
+    aimSteerRef.current = null;
+    aimDraggingRef.current = null;
+    aimTrailRef.current = [];
+    strikeRef.current?.cancel();
+    strikeRef.current = null;
+    onCuePullChange(null);
+    onInteractingChange?.(false);
+  }, [onCuePullChange, onInteractingChange]);
+
+  useEffect(() => {
+    if (toolMode !== 'shoot' || replaySimulation) return;
+    const interrupt = (e: PointerEvent) => {
+      // A second finger can land on a ball or outside the stage, too.
+      if (aimSteerRef.current && aimSteerRef.current.pointerId !== e.pointerId) cancelCue();
+    };
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || (!aimSteerRef.current && !strikeRef.current)) return;
+      e.preventDefault(); // Keep Shoot mode open when putting the cue down.
+      cancelCue();
+    };
+    const blur = () => {
+      activeTouchPointers.current.clear();
+      pinchStartRef.current = null;
+      cancelCue();
+    };
+    window.addEventListener('pointerdown', interrupt, true);
+    window.addEventListener('keydown', escape, true);
+    window.addEventListener('blur', blur);
+    return () => {
+      window.removeEventListener('pointerdown', interrupt, true);
+      window.removeEventListener('keydown', escape, true);
+      window.removeEventListener('blur', blur);
+      cancelCue();
+    };
+  }, [balls, cancelCue, cueTip, isPortrait, replaySimulation, tableSizeId, toolMode]);
+
+  const releaseCue = useCallback((power: number | null) => {
+    const finish = () => {
+      strikeRef.current = null;
+      onCuePullChange(null);
+      onInteractingChange?.(false);
+      if (power != null) onCueStrike(power);
+    };
+    const body = cueBodyRef.current;
+    const grab = cueGrabInfoRef.current;
+    if (power == null || !body?.animate || !grab || window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      finish();
+      return;
+    }
+    // Move the shaft, shadow and tip together. Start physics and sound at contact.
+    const dx = grab.cPx.x - grab.tip.x;
+    const dy = grab.cPx.y - grab.tip.y;
+    const travel = 1 - grab.ballRadiusPx / Math.hypot(dx, dy);
+    const strike = body.animate(
+      [{ transform: 'translate(0, 0)' }, { transform: `translate(${dx * travel}px, ${dy * travel}px)` }],
+      { duration: 130 - 9 * power, easing: 'ease-in', fill: 'forwards' }
+    );
+    strikeRef.current = strike;
+    strike.onfinish = () => {
+      if (strikeRef.current === strike) finish();
+    };
+  }, [onCuePullChange, onCueStrike, onInteractingChange]);
 
   useEffect(() => {
     onZoomChange?.(zoom);
@@ -1050,18 +1121,21 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             return Math.hypot(p.x - rawPx.x, p.y - rawPx.y) <= grab.ballRadiusPx * 1.7;
           });
           if (onStick && !onABall) {
+            const startClient = { x: e.clientX, y: e.clientY };
             aimSteerRef.current = {
               pointerId: e.pointerId,
-              angleOffset: Math.atan2(uy, ux) - Math.atan2(-relY, -relX),
+              axis: cueAxis({ x: ux, y: uy }, isPortrait, startClient, window.innerWidth, window.innerHeight),
+              intent: 'pending',
+              armed: false,
               aimLen,
-              startClient: { x: e.clientX, y: e.clientY },
-              moved: false,
+              startClient,
               stickAngle: Math.atan2(uy, ux),
               lastFingerAngle: Math.atan2(-relY, -relX),
               lastClient: { x: e.clientX, y: e.clientY },
               lastT: e.timeStamp,
               smoothSpeed: 0,
             };
+            onCuePullChange({ distance: 0, speedFine: null });
             // Seed the lift-off filter with the aim as it stands: a thumb that rests on the
             // stick and rolls off it must leave the shot exactly where it was
             aimTrailRef.current = [
@@ -1232,6 +1306,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       isPortrait,
       onAimChange,
       onAimPowerChange,
+      onCuePullChange,
       onDeleteAnnotation,
       onInteractingChange,
       onSelectAnnotation,
@@ -1363,22 +1438,27 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       }
 
       if (aimDraggingRef.current === e.pointerId) {
-        const rawPx = clientToTablePx(e.clientX, e.clientY);
         const steer = aimSteerRef.current;
         const grab = cueGrabInfoRef.current;
         if (steer && steer.pointerId === e.pointerId && grab) {
-          if (
-            !steer.moved &&
-            Math.hypot(e.clientX - steer.startClient.x, e.clientY - steer.startClient.y) < 6
-          ) {
-            return; // not a drag yet
+          const sample = sampleCueDrag(
+            steer.axis, steer.intent, e.clientX - steer.startClient.x, e.clientY - steer.startClient.y
+          );
+          if (sample.intent === 'pending') return;
+          if (sample.intent === 'pull') {
+            steer.intent = 'pull';
+            steer.armed = sample.pull.speedFine != null;
+            onCuePullChange(sample.pull);
+            return;
           }
+          const rawPx = clientToTablePx(e.clientX, e.clientY);
           const relX = rawPx.x - grab.cPx.x;
           const relY = rawPx.y - grab.cPx.y;
-          if (!steer.moved) {
+          if (steer.intent === 'pending') {
             // The drag starts here, from where the finger now is: the few pixels it took to
             // tell a drag from a tap must not arrive as a sudden kick of the stick
-            steer.moved = true;
+            steer.intent = 'steer';
+            onCuePullChange(null);
             steer.lastFingerAngle = Math.atan2(-relY, -relX);
             steer.lastClient = { x: e.clientX, y: e.clientY };
             steer.lastT = e.timeStamp;
@@ -1429,6 +1509,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           recordAim(e, tablePxToFelt({ x: grab.cPx.x + dirX * len, y: grab.cPx.y + dirY * len }));
           return;
         }
+        const rawPx = clientToTablePx(e.clientX, e.clientY);
         const nextAim = clampAimFelt(tablePxToFelt(rawPx));
         recordAim(e, nextAim);
         // When dragging the transparent aim reticle itself, sync distance from cue ball -> power slider
@@ -1508,6 +1589,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       cueChainPoints.length,
       onAimChange,
       onAimPowerChange,
+      onCuePullChange,
       recordAim,
       onDeleteAnnotation,
       onUpdateAnnotation,
@@ -1586,6 +1668,18 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
       if (aimDraggingRef.current === e.pointerId) {
         aimDraggingRef.current = null;
+        const grip = aimSteerRef.current;
+        aimSteerRef.current = null;
+        if (grip && grip.intent !== 'steer') {
+          aimTrailRef.current = [];
+          releaseStageCapture();
+          const sample = sampleCueDrag(
+            grip.axis, grip.intent, e.clientX - grip.startClient.x, e.clientY - grip.startClient.y
+          );
+          // A thumb rolling off the glass mustn't arm a cancelled stroke.
+          releaseCue(grip.armed && sample.intent === 'pull' ? sample.pull.speedFine : null);
+          return;
+        }
         // A thumb rolls a few pixels as it leaves the glass. If it was resting just before
         // the lift, put the aim back where it rested.
         const trail = aimTrailRef.current;
@@ -1599,20 +1693,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
             onAimChange(rested.aim);
           }
         }
-        // The stick is a handle: touching it without dragging leaves the aim alone
-        aimSteerRef.current = null;
         if (aimReticleDragRef.current === e.pointerId) {
           aimReticleDragRef.current = null;
           setDraggingReticle(false);
         }
         onInteractingChange?.(false);
-        try {
-          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-            e.currentTarget.releasePointerCapture(e.pointerId);
-          }
-        } catch {
-          // ignore
-        }
+        releaseStageCapture();
         return;
       }
 
@@ -1759,6 +1845,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       drawColor,
       drawStrokeStyle,
       onAddAnnotation,
+      onAimChange,
+      releaseCue,
       onBallDragEndClient,
       onEditTextAnnotation,
       onInteractingChange,
@@ -1779,9 +1867,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         activeTouchPointers.current.delete(e.pointerId);
         if (activeTouchPointers.current.size < 2) pinchStartRef.current = null;
       }
-      if (aimDraggingRef.current === e.pointerId) {
+      if (aimSteerRef.current?.pointerId === e.pointerId) {
+        cancelCue();
+      } else if (aimDraggingRef.current === e.pointerId) {
         aimDraggingRef.current = null;
-        aimSteerRef.current = null;
         if (aimReticleDragRef.current === e.pointerId) {
           aimReticleDragRef.current = null;
           setDraggingReticle(false);
@@ -1830,7 +1919,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         // ignore
       }
     },
-    [cancelHold, onBallDragEndClient, onInteractingChange]
+    [cancelCue, cancelHold, onBallDragEndClient, onInteractingChange]
   );
 
   // Handles belong to the user's own markup (never drill guides), outside Shoot / Erase / replay
@@ -2006,12 +2095,16 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     if (len < 6) return null;
     const ux = dx / len;
     const uy = dy / len;
-    const speedFine = cueTip.speedFine ?? cueTip.speed;
+    const restPower = cueTip.speedFine ?? cueTip.speed;
+    const speedFine = cuePull?.speedFine ?? restPower;
     const elevDeg = Math.max(0, Math.min(80, cueTip.elevationDeg ?? 5));
     const isJumpCue = cueTip.shotMode === 'jump';
     const cosElev = Math.cos((elevDeg * Math.PI) / 180);
-    // Pull cue stick back smoothly proportional to continuous shot speed (1.0 .. 5.0)
-    const tipGap = ballRadiusPx + 10 + (speedFine - 1) * 14;
+    // Keep the grip under the finger, independent of the slider's initial setting.
+    const tipGap = cueTipGap(
+      cPx, { x: ux, y: uy }, TABLE_ARTWORK, ballRadiusPx + 10 + (restPower - 1) * 14,
+      cuePull?.distance ?? 0, tableUnitsPerCssPx
+    );
     // Overhead perspective foreshortening as cue elevates toward steep massé / compact jump cue
     const baseStickLen = Math.max(92, 370 * Math.max(0.24, cosElev));
     const stickLen = isJumpCue ? Math.max(76, baseStickLen * 0.68) : baseStickLen;
@@ -2023,6 +2116,8 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     aimTargetFelt,
     ballRadiusPx,
     cueBall,
+    cuePull,
+    tableUnitsPerCssPx,
     cueTip.elevationDeg,
     cueTip.shotMode,
     cueTip.speed,
@@ -2048,10 +2143,16 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       style={{ touchAction: 'none', WebkitTouchCallout: 'none' }}
       onContextMenu={(e) => e.preventDefault()}
       onWheel={handleWheel}
+      onPointerDownCapture={(e) => {
+        if (strikeRef.current) e.stopPropagation();
+      }}
       onPointerDown={handleStagePointerDown}
       onPointerMove={handleStagePointerMove}
       onPointerUp={handleStagePointerUp}
       onPointerCancel={handleStagePointerCancel}
+      onLostPointerCapture={(e) => {
+        if (aimSteerRef.current?.pointerId === e.pointerId) handleStagePointerCancel(e);
+      }}
       onPointerLeave={() => {
         if (eraserDraggingRef.current === null) setEraserCursorPx(null);
         setHoverMovable(false);
@@ -3147,7 +3248,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                   const shY = 7 + (cueStickGeom.elevDeg / 80) * 14 + jumpShadowBoost * 1.2;
 
                   return (
-                    <>
+                    <g ref={cueBodyRef}>
                       {/* Soft grounded table shadow */}
                       <g
                         transform={`translate(${(cueStickGeom.tip.x + shX).toFixed(1)}, ${(cueStickGeom.tip.y + shY).toFixed(1)}) rotate(${cueStickGeom.backAngleDeg.toFixed(2)})`}
@@ -3162,6 +3263,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
 
                       {/* Cue stick body in local tip-to-butt coordinates */}
                       <g
+                        data-testid="cue-stick"
                         transform={`translate(${cueStickGeom.tip.x.toFixed(1)}, ${cueStickGeom.tip.y.toFixed(1)}) rotate(${cueStickGeom.backAngleDeg.toFixed(2)})`}
                       >
                         {cueStickGeom.isJumpCue ? (
@@ -3294,6 +3396,13 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                             />
                           </>
                         )}
+                        {/* Brief hint along the shaft, in the actual pull direction. */}
+                        <g transform={`translate(${L * 0.37} 0) scale(${tableUnitsPerCssPx})`}
+                          visibility={cuePull ? 'hidden' : 'visible'}>
+                          <path className="tg-cue-hint" d="M-5 -5 L0 0 L-5 5 M2 -5 L7 0 L2 5"
+                            stroke="#ffe4a1" strokeWidth={2.3} strokeLinecap="round" strokeLinejoin="round"
+                            fill="none" />
+                        </g>
                       </g>
 
                       {/* Elevated Jump / Massé Angle Micro-Badge on Cue when elevated > 12° or Jump Mode */}
@@ -3327,7 +3436,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                           </text>
                         </g>
                       )}
-                    </>
+                    </g>
                   );
                 })()}
               </g>

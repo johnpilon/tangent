@@ -25,6 +25,27 @@ import AimDial from './AimDial';
 import { PATH_MODE_LABELS, type PathMode } from '@/lib/storage';
 import SpeedSlider from './SpeedSlider';
 
+/** Temporarily takes the header's place so the path and pockets stay clear. */
+export function CuePullMeter({ speed }: { speed: number | null }) {
+  const color = speed == null ? '#ebd3a0' : getSpeedColor(speed);
+  return (
+    <div className="tg-top pointer-events-none justify-center" data-testid="cue-pull-meter">
+      <div className="w-full max-w-sm rounded-xl bg-[#0e0d0b]/95 px-3 py-1.5">
+        <div className="flex items-baseline justify-between gap-2 text-xs font-bold">
+          <span>{speed == null ? 'Pull back to shoot' : 'Release to shoot'}</span>
+          <span className="text-[11px] font-medium text-zinc-300">
+            {speed == null ? 'Release to cancel' : 'Slide forward to cancel'}
+          </span>
+          <span className="tabular-nums" style={{ color }}>{speed?.toFixed(1) ?? '–'} / 5</span>
+        </div>
+        <div className="mt-1.5 h-1.5 rounded-full bg-white/15 overflow-hidden">
+          <div className="h-full rounded-full" style={{ width: `${(speed ?? 0) * 20}%`, backgroundColor: color }} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 interface ShotLabBarProps {
   cueTip: CueTipState;
   ballStyleId: BallStyleId;
