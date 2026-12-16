@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type CSSProperties } from 'react';
-import { Trash2, Triangle } from 'lucide-react';
+import { Dices, Trash2, Triangle } from 'lucide-react';
 import type { BallStyleId, BallType, Game, PlacedBall } from '@/types/tangent';
 import { freeBall, rackBalls, stopFling, tapFeedback } from '@/lib/game';
 import Ball from './Ball';
@@ -38,8 +38,9 @@ interface BallRackProps {
    */
   onRackHover?: (ballType: BallType, clientX: number, clientY: number) => boolean;
   onRackHoverEnd?: () => void;
-  /** Only the editor offers a full-table reset. In AR the rack positions individual targets. */
+  /** Only the editor offers a full-table reset or quick random scatter. In AR the rack positions individual targets. */
   onSetup?: () => void;
+  onRandom?: () => void;
 }
 
 /**
@@ -57,6 +58,7 @@ export default function BallRack({
   onRackHover,
   onRackHoverEnd,
   onSetup,
+  onRandom,
 }: BallRackProps) {
   const rack = rackBalls(game);
   const inSetup = !onSetup;
@@ -216,10 +218,38 @@ export default function BallRack({
             );
           })}
         </div>
-        {onSetup && <button type="button" aria-label="Rack and reset" data-testid="rack-setup-button" onClick={onSetup}>
-          <Triangle />
-          <span>Rack</span>
-        </button>}
+        {(onRandom || onSetup) && (
+          <div className="tg-rack-actions">
+            {onRandom && (
+              <button
+                type="button"
+                className="tg-rack-random"
+                aria-label={balls.length >= 2 ? 'Scatter balls randomly' : 'Deal random spread'}
+                title={balls.length >= 2 ? 'Scatter balls to random spots' : 'Deal a random spread'}
+                data-testid="rack-random-button"
+                onClick={() => {
+                  tapFeedback();
+                  onRandom();
+                }}
+              >
+                <Dices />
+                <span>Random</span>
+              </button>
+            )}
+            {onSetup && (
+              <button
+                type="button"
+                aria-label="Rack and reset"
+                title="Rack or clear the table"
+                data-testid="rack-setup-button"
+                onClick={onSetup}
+              >
+                <Triangle />
+                <span>Rack</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
     </>
   );

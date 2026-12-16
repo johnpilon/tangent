@@ -75,6 +75,10 @@ interface ShotLabBarProps {
   onReAim: () => void;
   onKeepResult: () => void;
   onSaveAsNextFrame: () => void;
+  /** Game Mode: live shot rolling (auto-advances when balls settle, with optional fast-forward) */
+  matchRolling?: { onSkip: () => void };
+  /** Game Mode: reviewing a recorded shot snapshot */
+  matchReview?: { label: string; onReshoot: () => void; onBackToLive: () => void };
   /**
    * Single-row variant that sits inside the bottom dock on short landscape
    * phones, so the Shot Lab never covers the table.
@@ -120,6 +124,8 @@ export default function ShotLabBar({
   onReAim,
   onKeepResult,
   onSaveAsNextFrame,
+  matchRolling,
+  matchReview,
   inline = false,
   collapsed = false,
   onExpand,
@@ -130,6 +136,104 @@ export default function ShotLabBar({
     const potted = simulation.pocketed.filter((p) => p.ballType !== 'cue');
     const jumpedOffTable = Boolean(simulation.jumpedOffTable);
     const jumpCleared = (simulation.clearedBallIds?.length ?? 0) > 0 && !simulation.scratched;
+
+    if (matchRolling) {
+      const progressPct = Math.max(0, Math.min(100, (currentTime / duration) * 100));
+      return (
+        <div
+          data-testid="match-rolling-pill"
+          className="flex-shrink-0 z-30 px-2 sm:px-4 flex justify-center"
+        >
+          <div className="h-9 px-2.5 rounded-full bg-zinc-950/78 border border-emerald-400/35 backdrop-blur-md shadow-xl flex items-center gap-2">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+            <div className="w-24 sm:w-32 h-1.5 rounded-full bg-white/15 overflow-hidden">
+              <div
+                className="h-full bg-emerald-400 transition-[width] duration-75"
+                style={{ width: `${progressPct}%` }}
+              />
+            </div>
+            <button
+              type="button"
+              data-testid="match-skip-roll"
+              onClick={matchRolling.onSkip}
+              className="h-6 px-2 rounded-full bg-white/10 hover:bg-white/20 text-[10.5px] font-bold text-zinc-200"
+            >
+              Skip
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    if (matchReview) {
+      return (
+        <div
+          data-testid="match-snapshot-replay-bar"
+          className="flex-shrink-0 z-30 px-2 sm:px-4"
+        >
+          <div className="mx-auto max-w-3xl rounded-2xl bg-zinc-950/88 border border-amber-300/40 backdrop-blur-xl shadow-2xl px-2.5 py-2 space-y-2">
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={onTogglePlay}
+                aria-label={isPlaying ? 'Pause replay' : 'Play replay'}
+                className="w-9 h-9 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 flex items-center justify-center flex-shrink-0"
+              >
+                {isPlaying ? (
+                  <Pause className="w-4 h-4 fill-current" />
+                ) : (
+                  <Play className="w-4 h-4 fill-current ml-0.5" />
+                )}
+              </button>
+              <div className="flex-1 flex flex-col gap-0.5 min-w-0">
+                <input
+                  type="range"
+                  aria-label="Scrub recorded shot replay"
+                  min={0}
+                  max={duration}
+                  step={0.01}
+                  value={Math.min(currentTime, duration)}
+                  onChange={(e) => onScrub(parseFloat(e.target.value))}
+                  className="w-full h-2 accent-amber-300 cursor-pointer"
+                />
+                <div className="flex items-center justify-between gap-2 text-[10px] text-zinc-400 tabular-nums">
+                  <span>{currentTime.toFixed(2)}s</span>
+                  <span className="truncate font-semibold text-amber-200">{matchReview.label}</span>
+                  <span>{duration.toFixed(2)}s</span>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={onCyclePlaybackRate}
+                title="Toggle Slow-Motion Speed"
+                className="h-9 px-2.5 rounded-xl bg-zinc-800 hover:bg-zinc-700 border border-white/10 text-xs font-bold text-sky-200 tabular-nums flex-shrink-0"
+              >
+                {playbackRate}×
+              </button>
+            </div>
+            <div className="flex items-center justify-end gap-1.5">
+              <button
+                type="button"
+                data-testid="match-replay-reshoot"
+                onClick={matchReview.onReshoot}
+                className="h-8 px-3 rounded-xl bg-amber-400/20 hover:bg-amber-400/30 border border-amber-300/45 text-amber-200 text-xs font-bold flex items-center gap-1"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Re-shoot from here</span>
+              </button>
+              <button
+                type="button"
+                data-testid="match-replay-back-live"
+                onClick={matchReview.onBackToLive}
+                className="h-8 px-3.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-zinc-950 text-xs font-extrabold"
+              >
+                Back to Live
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
 
     if (inline) {
       return (

@@ -287,6 +287,12 @@ export interface ShotSimulationResult {
   finalBalls: PlacedBall[];
   scratched: boolean;
   firstContactBallId: string | null;
+  /** Ball type of the first object ball struck by the cue ball */
+  firstContactBallType?: BallType | null;
+  /** True when any ball contacted a cushion after first cue-to-object contact */
+  railAfterContact?: boolean;
+  /** Number of distinct object balls that touched a cushion during the shot */
+  breakRailBallCount?: number;
   /** True when all balls reached physical rest before maxSeconds */
   settled?: boolean;
   /** True if a ball jumped over the rail off the playing surface */

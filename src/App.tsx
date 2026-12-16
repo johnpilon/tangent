@@ -17,6 +17,7 @@ import {
   RotateCw,
   Target,
   Trash2,
+  Trophy,
   X,
   ZoomIn,
   ZoomOut,
@@ -63,6 +64,22 @@ import {
 } from '@/lib/ball-placement';
 import { simulateShot } from '@/lib/billiards-physics';
 import { withCuePower, type CuePull } from '@/lib/cue-stroke';
+import {
+  applyShotClockFoul,
+  createMatchSession,
+  getTargetBallTypes,
+  loadActiveMatch,
+  matchToShotFrames,
+  needsPocketCall,
+  pocketLabel,
+  resolveMatchShot,
+  rewindToBeforeShot,
+  saveActiveMatch,
+  startNextRack,
+  toMatchGame,
+  type MatchConfig,
+  type MatchSession,
+} from '@/lib/match-engine';
 import { playCueStrike, playJumpStrike, playSimSoundEvent, preloadPoolAudio } from '@/lib/pool-audio';
 import { gradeDrillOutcome, type DrillScanGrade } from '@/lib/table-scanner';
 import {
@@ -105,6 +122,13 @@ import CueSpinPad from '@/components/CueSpinPad';
 import ShotStepper from '@/components/ShotStepper';
 import SceneStrip from '@/components/SceneStrip';
 import DrillCoachBar from '@/components/DrillCoachBar';
+import {
+  MatchBannerOverlay,
+  MatchMenuSheet,
+  MatchSetupSheet,
+  MatchTimelineBar,
+  MatchTopHud,
+} from '@/components/MatchArena';
 import ShotLabBar, { CuePullMeter } from '@/components/ShotLabBar';
 import StudioDrawer, { type DrawerTab } from '@/components/StudioDrawer';
 import TableScannerModal, { type ScanImportPayload } from '@/components/TableScannerModal';
@@ -178,7 +202,9 @@ export default function App() {
   );
   const [zoomLevel, setZoomLevel] = useState(1);
 
-  const [panel, setPanel] = useState<'menu' | 'game' | 'rack' | 'ink' | 'share' | 'project' | 'view' | null>(null);
+  const [panel, setPanel] = useState<
+    'menu' | 'game' | 'rack' | 'ink' | 'share' | 'project' | 'view' | 'match-setup' | 'match-menu' | null
+  >(null);
   const wheelPointer = useRef<WheelPress>();
   function openWheel(kind: 'menu' | 'ink', pointer?: WheelPress) {
     wheelPointer.current = pointer;
@@ -223,6 +249,29 @@ export default function App() {
   const [replayTime, setReplayTime] = useState(0);
   const [isReplayPlaying, setIsReplayPlaying] = useState(false);
   const [playbackRate, setPlaybackRate] = useState<0.25 | 0.5 | 1>(1);
+
+  // Dedicated Game / Match Mode state (isolated from diagram editor frames!)
+  const [matchSession, setMatchSession] = useState<MatchSession | null>(() => loadActiveMatch());
+  const [inMatchMode, setInMatchMode] = useState(false);
+  const [matchCueTip, setMatchCueTip] = useState<CueTipState>({
+    tipX: 0,
+    tipY: 0,
+    speed: 3,
+    enabled: true,
+  });
+  const [matchHistoryOpen, setMatchHistoryOpen] = useState(false);
+  const [reviewingShotIndex, setReviewingShotIndex] = useState<number | null>(null);
+  const [matchBannerKey, setMatchBannerKey] = useState(0);
+  const [matchClockRemaining, setMatchClockRemaining] = useState<number | null>(null);
+  const matchSessionRef = useRef(matchSession);
+  matchSessionRef.current = matchSession;
+  const inMatchModeRef = useRef(inMatchMode);
+  inMatchModeRef.current = inMatchMode;
+  const pendingMatchShotRef = useRef<{
+    sim: ShotSimulationResult;
+    aimTargetFelt: FeltPoint;
+    cueTip: CueTipState;
+  } | null>(null);
 
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [drawerTab, setDrawerTab] = useState<DrawerTab>('drills');
@@ -276,6 +325,12 @@ export default function App() {
   const scanCollapseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const activeFrame = frames[activeFrameIndex] ?? frames[0];
+  const matchActive = inMatchMode && matchSession !== null;
+  const reviewingShot =
+    matchActive && reviewingShotIndex !== null
+      ? matchSession.shots[reviewingShotIndex] ?? null
+      : null;
+  const matchFrameEnded = matchActive && matchSession.state.frameWinner !== null;
   const editingBall = activeFrame.balls.find(b => b.id === editId);
   const displayBalls = useMemo(
     () => (replaySim ? replaySim.finalBalls : activeFrame.balls),
@@ -287,6 +342,23 @@ export default function App() {
   const effectiveTableSizeId: TableSizeId =
     activeDrill && prefs.tableSizeId === '12ft-snooker' ? '8ft' : prefs.tableSizeId;
   const isSnooker = TABLE_SIZES[effectiveTableSizeId].isSnooker;
+
+  const tableSizeForStage: TableSizeId = matchActive
+    ? matchSession.config.tableSizeId
+    : effectiveTableSizeId;
+  const ballsForStage: PlacedBall[] = matchActive
+    ? reviewingShot
+      ? reviewingShot.beforeBalls
+      : matchSession.state.balls
+    : activeFrame.balls;
+  const cueTipForStage: CueTipState = matchActive ? matchCueTip : activeFrame.cueTip;
+  const toolModeForStage: ToolMode = matchActive ? 'shoot' : toolMode;
+  const matchTargetBalls = useMemo(
+    () => (matchActive ? getTargetBallTypes(matchSession.state, matchSession.config) : undefined),
+    [matchActive, matchSession]
+  );
+  const matchCallPocketRequired =
+    matchActive && !reviewingShot && needsPocketCall(matchSession.state, matchSession.config);
 
   const game = isSnooker ? 'snooker' : prefs.game && prefs.game !== 'snooker' ? prefs.game : '8-ball';
   const rack = rackBalls(game);
@@ -319,17 +391,108 @@ export default function App() {
       isTableInteracting, prefs, shared, title]);
 
   useEffect(() => {
+    saveActiveMatch(matchSession);
+  }, [matchSession]);
+
+  useEffect(() => {
     return () => {
       if (scanCollapseTimerRef.current) clearTimeout(scanCollapseTimerRef.current);
     };
   }, []);
 
   const clearReplay = useCallback(() => {
+    pendingMatchShotRef.current = null;
     replayTimeRef.current = 0;
     setReplaySim(null);
     setReplayTime(0);
     setIsReplayPlaying(false);
   }, []);
+
+  const aimAtMatchTarget = useCallback((session: MatchSession) => {
+    const balls = session.state.balls;
+    const cue = balls.find((b) => b.ballType === 'cue');
+    if (!cue) return;
+    const targets = getTargetBallTypes(session.state, session.config);
+    const pool = targets.length > 0
+      ? balls.filter((b) => targets.includes(b.ballType))
+      : balls.filter((b) => b.ballType !== 'cue');
+    let best: PlacedBall | null = null;
+    let nearest = Infinity;
+    for (const b of pool) {
+      const d = Math.hypot((b.u - cue.u) * 2, b.v - cue.v);
+      if (d < nearest) {
+        nearest = d;
+        best = b;
+      }
+    }
+    if (best) {
+      setAimTargetFelt({ u: best.u, v: best.v });
+    } else {
+      setAimTargetFelt({ u: cue.u > 0.65 ? 0.25 : 0.75, v: 0.5 });
+    }
+  }, []);
+
+  const commitPendingMatchShot = useCallback(() => {
+    const pending = pendingMatchShotRef.current;
+    const current = matchSessionRef.current;
+    if (!pending || !current) return;
+    pendingMatchShotRef.current = null;
+    const nextSession = resolveMatchShot(current, pending.sim, pending.aimTargetFelt, pending.cueTip);
+    setMatchSession(nextSession);
+    setMatchBannerKey((k) => k + 1);
+    replayTimeRef.current = 0;
+    setReplaySim(null);
+    setReplayTime(0);
+    setIsReplayPlaying(false);
+    setPlaybackRate(1);
+    setMatchCueTip({ tipX: 0, tipY: 0, speed: 3, enabled: true });
+    if (nextSession.state.frameWinner === null) {
+      aimAtMatchTarget(nextSession);
+    }
+  }, [aimAtMatchTarget]);
+
+  // Shot Clock countdown for Game Mode (Miniclip-style turn timer)
+  useEffect(() => {
+    if (!matchActive || !matchSession) {
+      setMatchClockRemaining(null);
+      return;
+    }
+    const limit = matchSession.config.shotClockSec;
+    if (limit <= 0 || matchSession.state.frameWinner !== null || reviewingShotIndex !== null) {
+      setMatchClockRemaining(null);
+      return;
+    }
+    if (replaySim) return; // Pause clock while balls are rolling
+    setMatchClockRemaining(limit);
+    const interval = window.setInterval(() => {
+      setMatchClockRemaining((prev) => {
+        if (prev === null) return null;
+        if (prev <= 1) {
+          window.clearInterval(interval);
+          const curr = matchSessionRef.current;
+          if (curr && curr.state.frameWinner === null) {
+            const next = applyShotClockFoul(curr);
+            setMatchSession(next);
+            setMatchBannerKey((k) => k + 1);
+            aimAtMatchTarget(next);
+          }
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [
+    aimAtMatchTarget,
+    matchActive,
+    matchSession?.config.shotClockSec,
+    matchSession?.state.activePlayerIndex,
+    matchSession?.state.frameWinner,
+    matchSession?.state.rackNumber,
+    matchSession?.state.shotsInRack,
+    replaySim,
+    reviewingShotIndex,
+  ]);
 
   const recordDrillAttempt = useCallback(
     (made: boolean, stepIdx?: number, drillOverride?: Drill | null) => {
@@ -390,6 +553,10 @@ export default function App() {
       setReplayTime(next);
 
       if (next >= replaySim.duration) {
+        if (pendingMatchShotRef.current?.sim === replaySim) {
+          commitPendingMatchShot();
+          return;
+        }
         setIsReplayPlaying(false);
         // Auto-grade virtual Shot Lab outcome when practicing an active drill
         const drill = activeDrillRef.current;
@@ -432,7 +599,7 @@ export default function App() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [effectiveTableSizeId, isReplayPlaying, notify, playbackRate, recordDrillAttempt, replaySim]);
+  }, [commitPendingMatchShot, effectiveTableSizeId, isReplayPlaying, notify, playbackRate, recordDrillAttempt, replaySim]);
 
   // Follow the finger immediately, but only recompute a full rack's paths when
   // the pull settles. The actual strike always uses the release power.
@@ -447,42 +614,44 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [pullSpeed]);
   const liveSimPreview = useMemo(() => {
-    if (toolMode !== 'shoot' || replaySim || !aimTargetFelt) return null;
-    const cue = activeFrame.balls.find((b) => b.ballType === 'cue');
+    if (toolModeForStage !== 'shoot' || replaySim || matchFrameEnded || reviewingShot || !aimTargetFelt) return null;
+    const cue = ballsForStage.find((b) => b.ballType === 'cue');
     if (!cue) return null;
     return simulateShot({
-      balls: activeFrame.balls,
+      balls: ballsForStage,
       aimTargetFelt,
-      cueTip: pathPower == null ? activeFrame.cueTip : withCuePower(activeFrame.cueTip, pathPower),
-      tableSizeId: effectiveTableSizeId,
+      cueTip: pathPower == null ? cueTipForStage : withCuePower(cueTipForStage, pathPower),
+      tableSizeId: tableSizeForStage,
       tableBrandId: prefs.tableBrandId,
       clothSpeedId: prefs.clothSpeedId,
       maxSeconds: 5.5,
       recordFrames: false,
     });
   }, [
-    activeFrame.balls,
-    activeFrame.cueTip,
+    ballsForStage,
+    cueTipForStage,
     pathPower,
     aimTargetFelt,
-    effectiveTableSizeId,
+    tableSizeForStage,
     prefs.clothSpeedId,
     prefs.tableBrandId,
     replaySim,
-    toolMode,
+    matchFrameEnded,
+    reviewingShot,
+    toolModeForStage,
   ]);
 
   // Detect whether another ball sits between the cue ball and aimTargetFelt (triggers smart "⚡ Jump Over?" prompt)
   const hasObstacleAhead = useMemo(() => {
-    if (toolMode !== 'shoot' || replaySim || !aimTargetFelt) return false;
-    const cue = activeFrame.balls.find((b) => b.ballType === 'cue');
+    if (toolModeForStage !== 'shoot' || replaySim || matchFrameEnded || reviewingShot || !aimTargetFelt) return false;
+    const cue = ballsForStage.find((b) => b.ballType === 'cue');
     if (!cue) return false;
     const cPx = feltToTablePx({ u: cue.u, v: cue.v });
     const tPx = feltToTablePx(aimTargetFelt);
     const dx = tPx.x - cPx.x;
     const dy = tPx.y - cPx.y;
     const aimDist = Math.hypot(dx, dy);
-    const R = getBallRadiusPx(effectiveTableSizeId);
+    const R = getBallRadiusPx(tableSizeForStage);
     if (aimDist < R * 3.5) return false;
     const ux = dx / aimDist;
     const uy = dy / aimDist;
@@ -491,7 +660,7 @@ export default function App() {
     let targetBallId: string | null = null;
     let targetProj = aimDist;
     let closestTargetDist = R * 2.2;
-    for (const b of activeFrame.balls) {
+    for (const b of ballsForStage) {
       if (b.ballType === 'cue') continue;
       const bPx = feltToTablePx({ u: b.u, v: b.v });
       const d = Math.hypot(bPx.x - tPx.x, bPx.y - tPx.y);
@@ -503,7 +672,7 @@ export default function App() {
     }
 
     const stopDist = targetProj - R * 1.8;
-    for (const b of activeFrame.balls) {
+    for (const b of ballsForStage) {
       if (b.ballType === 'cue' || b.id === targetBallId) continue;
       const bPx = feltToTablePx({ u: b.u, v: b.v });
       const rx = bPx.x - cPx.x;
@@ -516,7 +685,7 @@ export default function App() {
       }
     }
     return false;
-  }, [activeFrame.balls, aimTargetFelt, effectiveTableSizeId, replaySim, toolMode]);
+  }, [aimTargetFelt, ballsForStage, matchFrameEnded, replaySim, reviewingShot, tableSizeForStage, toolModeForStage]);
 
   // Pick a smart default aim point whenever entering Shoot mode (uses metric Ghost Ball when a ghost guide/markup exists!)
   const initSmartAim = useCallback(
@@ -744,13 +913,29 @@ export default function App() {
   }, []);
 
   const handleBallDragStart = useCallback(() => {
-    pushUndo();
+    if (!inMatchModeRef.current) pushUndo();
     setIsDraggingTableBall(true);
     setIsOverRemoveZone(false);
   }, [pushUndo]);
 
   const handleBallMove = useCallback(
     (ballId: string, felt: FeltPoint) => {
+      if (inMatchModeRef.current) {
+        setMatchSession((prev) =>
+          prev
+            ? {
+                ...prev,
+                state: {
+                  ...prev.state,
+                  balls: prev.state.balls.map((b) =>
+                    b.id === ballId ? { ...b, u: felt.u, v: felt.v } : b
+                  ),
+                },
+              }
+            : prev
+        );
+        return;
+      }
       updateActiveFrame((f) => ({
         ...f,
         balls: f.balls.map((b) => (b.id === ballId ? { ...b, u: felt.u, v: felt.v } : b)),
@@ -761,6 +946,7 @@ export default function App() {
 
   const handleBallDragMoveClient = useCallback(
     (clientX: number, clientY: number) => {
+      if (inMatchModeRef.current) return;
       setIsOverRemoveZone(isClientOverRemoveZone(clientX, clientY));
     },
     [isClientOverRemoveZone]
@@ -768,6 +954,11 @@ export default function App() {
 
   const handleBallDragEndClient = useCallback(
     (ballId: string, clientX: number, clientY: number) => {
+      if (inMatchModeRef.current) {
+        setIsDraggingTableBall(false);
+        setIsOverRemoveZone(false);
+        return;
+      }
       const shouldRemove = isClientOverRemoveZone(clientX, clientY);
       setIsDraggingTableBall(false);
       setIsOverRemoveZone(false);
@@ -832,39 +1023,76 @@ export default function App() {
 
   const handleChangeShotMode = useCallback(
     (mode: ShotCueMode) => {
-      updateActiveFrame((f) => {
-        const ct = f.cueTip;
+      const applyMode = (ct: CueTipState): CueTipState => {
         if (mode === 'standard') {
-          return { ...f, cueTip: { ...ct, shotMode: 'standard', elevationDeg: 5, enabled: true } };
+          return { ...ct, shotMode: 'standard', elevationDeg: 5, enabled: true };
         }
         if (mode === 'jump') {
           return {
-            ...f,
-            cueTip: {
-              ...ct,
-              shotMode: 'jump',
-              elevationDeg: 45,
-              tipY: Math.max(-0.32, ct.tipY),
-              enabled: true,
-            },
+            ...ct,
+            shotMode: 'jump',
+            elevationDeg: 45,
+            tipY: Math.max(-0.32, ct.tipY),
+            enabled: true,
           };
         }
         return {
-          ...f,
-          cueTip: {
-            ...ct,
-            shotMode: 'masse',
-            elevationDeg: 58,
-            tipX: Math.abs(ct.tipX) < 0.2 ? 0.45 : ct.tipX,
-            enabled: true,
-          },
+          ...ct,
+          shotMode: 'masse',
+          elevationDeg: 58,
+          tipX: Math.abs(ct.tipX) < 0.2 ? 0.45 : ct.tipX,
+          enabled: true,
         };
-      });
+      };
+      if (inMatchModeRef.current) {
+        setMatchCueTip(applyMode);
+        return;
+      }
+      updateActiveFrame((f) => ({ ...f, cueTip: applyMode(f.cueTip) }));
     },
     [updateActiveFrame]
   );
 
   const handleShoot = useCallback((strokeSpeed?: number) => {
+    if (inMatchModeRef.current) {
+      const session = matchSessionRef.current;
+      if (!session || session.state.frameWinner !== null || reviewingShotIndex !== null || replaySim || !aimTargetFelt) {
+        return;
+      }
+      if (needsPocketCall(session.state, session.config) && !session.state.calledPocketId) {
+        notify('Tap a glowing pocket first to call your shot');
+        return;
+      }
+      const cueTip = strokeSpeed == null ? matchCueTip : withCuePower(matchCueTip, strokeSpeed);
+      if (strokeSpeed != null) setMatchCueTip(cueTip);
+      const sim = simulateShot({
+        balls: session.state.balls,
+        aimTargetFelt,
+        cueTip,
+        tableSizeId: session.config.tableSizeId,
+        tableBrandId: prefs.tableBrandId,
+        clothSpeedId: prefs.clothSpeedId,
+        maxSeconds: CLOTH_SPEEDS[prefs.clothSpeedId].maxSimSeconds,
+        recordFrames: true,
+      });
+      setSpinPadOpen(false);
+      setMatchHistoryOpen(false);
+      const speedFine = cueTip.speedFine ?? cueTip.speed;
+      const strikeIntensity = Math.min(1, speedFine / 4.5);
+      if (cueTip.shotMode === 'jump') playJumpStrike(strikeIntensity);
+      else playCueStrike(strikeIntensity);
+      if (speedFine >= 4.4 && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+        navigator.vibrate?.(18);
+      }
+      pendingMatchShotRef.current = { sim, aimTargetFelt: { ...aimTargetFelt }, cueTip: { ...cueTip } };
+      replayTimeRef.current = 0;
+      setPlaybackRate(1);
+      setReplaySim(sim);
+      setReplayTime(0);
+      setIsReplayPlaying(true);
+      return;
+    }
+
     if (!aimTargetFelt || replaySim || toolMode !== 'shoot') return;
     const cueTip = strokeSpeed == null ? activeFrame.cueTip : withCuePower(activeFrame.cueTip, strokeSpeed);
     if (strokeSpeed != null) updateActiveFrame((f) => ({ ...f, cueTip }));
@@ -897,12 +1125,199 @@ export default function App() {
     activeFrame.cueTip,
     aimTargetFelt,
     effectiveTableSizeId,
+    matchCueTip,
+    notify,
     prefs.clothSpeedId,
     prefs.tableBrandId,
     replaySim,
+    reviewingShotIndex,
     toolMode,
     updateActiveFrame,
   ]);
+
+  // ---------- Game Mode Lifecycle & Shot Snapshot Handlers ----------
+
+  const handleStartMatch = useCallback(
+    (config: MatchConfig) => {
+      clearReplay();
+      preloadPoolAudio();
+      const session = createMatchSession(config);
+      setToastMsg(null);
+      setMatchSession(session);
+      setReviewingShotIndex(null);
+      setMatchHistoryOpen(false);
+      setInMatchMode(true);
+      setPanel(null);
+      setSpinPadOpen(false);
+      setMatchBannerKey((k) => k + 1);
+      setMatchCueTip({
+        tipX: 0,
+        tipY: 0,
+        speed: config.game === 'snooker' ? 3 : 5,
+        speedFine: config.game === 'snooker' ? 3 : 4.8,
+        enabled: true,
+      });
+      aimAtMatchTarget(session);
+    },
+    [aimAtMatchTarget, clearReplay]
+  );
+
+  const handleResumeMatch = useCallback(() => {
+    const existing = matchSessionRef.current;
+    if (!existing) return;
+    clearReplay();
+    preloadPoolAudio();
+    setToastMsg(null);
+    setReviewingShotIndex(null);
+    setMatchHistoryOpen(false);
+    setInMatchMode(true);
+    setPanel(null);
+    setSpinPadOpen(false);
+    setMatchCueTip({
+      tipX: 0,
+      tipY: 0,
+      speed: existing.state.isBreakShot && existing.config.game !== 'snooker' ? 5 : 3,
+      speedFine: existing.state.isBreakShot && existing.config.game !== 'snooker' ? 4.8 : 3,
+      enabled: true,
+    });
+    aimAtMatchTarget(existing);
+  }, [aimAtMatchTarget, clearReplay]);
+
+  const handleExitMatchMode = useCallback(() => {
+    if (pendingMatchShotRef.current) commitPendingMatchShot();
+    clearReplay();
+    setReviewingShotIndex(null);
+    setMatchHistoryOpen(false);
+    setSpinPadOpen(false);
+    setInMatchMode(false);
+    if (toolMode === 'shoot') {
+      initSmartAim(framesRef.current[activeIdxRef.current]?.balls ?? []);
+    }
+  }, [clearReplay, commitPendingMatchShot, initSmartAim, toolMode]);
+
+  const handleNextMatchRack = useCallback(() => {
+    const curr = matchSessionRef.current;
+    if (!curr) return;
+    clearReplay();
+    const next = startNextRack(curr);
+    setMatchSession(next);
+    setReviewingShotIndex(null);
+    setMatchBannerKey((k) => k + 1);
+    setMatchCueTip({
+      tipX: 0,
+      tipY: 0,
+      speed: next.config.game === 'snooker' ? 3 : 5,
+      speedFine: next.config.game === 'snooker' ? 3 : 4.8,
+      enabled: true,
+    });
+    aimAtMatchTarget(next);
+  }, [aimAtMatchTarget, clearReplay]);
+
+  const handleCallPocket = useCallback(
+    (pocketId: string) => {
+      tapFeedback();
+      setMatchSession((prev) =>
+        prev
+          ? { ...prev, state: { ...prev.state, calledPocketId: pocketId } }
+          : prev
+      );
+      notify(`Called: ${pocketLabel(pocketId)}`);
+    },
+    [notify]
+  );
+
+  const handleReviewMatchShot = useCallback(
+    (shotIndex: number) => {
+      const curr = matchSessionRef.current;
+      if (!curr) return;
+      const shot = curr.shots[shotIndex];
+      if (!shot) return;
+      pendingMatchShotRef.current = null;
+      const sim = simulateShot({
+        balls: shot.beforeBalls,
+        aimTargetFelt: shot.aimTargetFelt,
+        cueTip: shot.cueTip,
+        tableSizeId: curr.config.tableSizeId,
+        tableBrandId: prefs.tableBrandId,
+        clothSpeedId: prefs.clothSpeedId,
+        maxSeconds: CLOTH_SPEEDS[prefs.clothSpeedId].maxSimSeconds,
+        recordFrames: true,
+      });
+      setSpinPadOpen(false);
+      setReviewingShotIndex(shotIndex);
+      replayTimeRef.current = 0;
+      setPlaybackRate(1);
+      setReplaySim(sim);
+      setReplayTime(0);
+      setIsReplayPlaying(true);
+    },
+    [prefs.clothSpeedId, prefs.tableBrandId]
+  );
+
+  const handleExitMatchReview = useCallback(() => {
+    clearReplay();
+    setReviewingShotIndex(null);
+    const curr = matchSessionRef.current;
+    if (curr && curr.state.frameWinner === null) {
+      aimAtMatchTarget(curr);
+    }
+  }, [aimAtMatchTarget, clearReplay]);
+
+  const handleRewindMatchToShot = useCallback(
+    (shotIndex: number) => {
+      const curr = matchSessionRef.current;
+      if (!curr) return;
+      const targetShot = curr.shots[shotIndex];
+      if (!targetShot) return;
+      clearReplay();
+      const rewound = rewindToBeforeShot(curr, shotIndex);
+      setMatchSession(rewound);
+      setReviewingShotIndex(null);
+      setMatchHistoryOpen(false);
+      setMatchBannerKey((k) => k + 1);
+      setMatchCueTip({ ...targetShot.cueTip, enabled: true });
+      setAimTargetFelt({ ...targetShot.aimTargetFelt });
+    },
+    [clearReplay]
+  );
+
+  const handleToggleMatchRecord = useCallback(() => {
+    setMatchSession((prev) => {
+      if (!prev) return prev;
+      const nextRec = !prev.config.recordShots;
+      notify(nextRec ? 'Recording every shot automatically' : 'Shot recording paused');
+      return { ...prev, config: { ...prev.config, recordShots: nextRec } };
+    });
+  }, [notify]);
+
+  const handleSaveMatchToLibrary = useCallback(() => {
+    const curr = matchSessionRef.current;
+    if (!curr || curr.shots.length === 0) return;
+    const matchFrames = matchToShotFrames(curr);
+    const gameLabel = games[curr.config.game];
+    const matchName =
+      curr.config.mode === '2p'
+        ? `${gameLabel}: ${curr.state.players[0].name} vs ${curr.state.players[1].name} (${curr.shots.length} shots)`
+        : `${gameLabel} Runout (${curr.shots.length} shots)`;
+    const record: SavedDiagram = {
+      id: `match-save-${Date.now()}`,
+      name: matchName,
+      game: curr.config.game,
+      frames: matchFrames,
+      tableSizeId: curr.config.tableSizeId,
+      tableBrandId: prefs.tableBrandId,
+      clothColorId: prefs.clothColorId,
+      clothSpeedId: prefs.clothSpeedId,
+      ballStyleId: prefs.ballStyleId,
+      updatedAt: new Date().toISOString(),
+    };
+    setSavedDiagrams((prev) => {
+      const next = [record, ...prev];
+      saveSavedDiagrams(next);
+      return next;
+    });
+    notify(`Saved ${curr.shots.length}-shot match to My Shots`);
+  }, [notify, prefs.ballStyleId, prefs.clothColorId, prefs.clothSpeedId, prefs.tableBrandId]);
 
   const handleKeepSimResult = useCallback(() => {
     if (!replaySim) return;
@@ -1178,7 +1593,12 @@ export default function App() {
   ]);
 
   const handleApplyRack = useCallback(
-    (rackTitle: string, balls: PlacedBall[], forceSizeId?: TableSizeId) => {
+    (
+      rackTitle: string,
+      balls: PlacedBall[],
+      forceSizeId?: TableSizeId,
+      nextMode: ToolMode = 'shoot'
+    ) => {
       clearReplay();
       pushUndo();
       const targetSize = forceSizeId ?? prefs.tableSizeId;
@@ -1193,9 +1613,8 @@ export default function App() {
       setFrames([{ ...createEmptyFrame('Shot 1'), balls: sanitized }]);
       setActiveFrameIndex(0);
       setSelectedAnnotationId(null);
-      // Default straight into Shoot mode so the cue is in hand ready to aim & shoot!
       preloadPoolAudio();
-      setToolMode('shoot');
+      setToolMode(nextMode);
       initSmartAim(sanitized, undefined, targetSize);
     },
     [clearReplay, initSmartAim, prefs.tableSizeId, pushUndo]
@@ -1205,14 +1624,21 @@ export default function App() {
    * Roll the dice: the balls already on the table are thrown to new random spots.
    * With an empty (or one-ball) table it deals a fresh spread of the cue ball and seven others.
    */
-  const handleRandomLayout = useCallback(() => {
-    const size = effectiveTableSizeId;
-    const current = activeFrame.balls.map((b) => b.ballType);
-    const layout = current.length >= 2
-      ? scatterBalls(size, current).map((b,i) => ({ ...b, groupOnly: activeFrame.balls[i]?.groupOnly }))
-      : generateRandomLayout(size, 8, game === '9-ball' ? 9 : game === '10-ball' ? 10 : 15);
-    handleApplyRack('Random Spread', layout, size);
-  }, [activeFrame.balls, effectiveTableSizeId, game, handleApplyRack]);
+  const handleRandomLayout = useCallback(
+    (stayInBallsMode = false) => {
+      const size = effectiveTableSizeId;
+      const current = activeFrame.balls.map((b) => b.ballType);
+      const isScatter = current.length >= 2;
+      const layout = isScatter
+        ? scatterBalls(size, current).map((b, i) => ({ ...b, groupOnly: activeFrame.balls[i]?.groupOnly }))
+        : generateRandomLayout(size, 8, game === '9-ball' ? 9 : game === '10-ball' ? 10 : 15);
+      handleApplyRack('Random Spread', layout, size, stayInBallsMode ? 'move' : 'shoot');
+      if (stayInBallsMode) {
+        notify(isScatter ? 'Scattered balls · tap Random to re-roll' : 'Dealt random spread · tap Random to re-roll');
+      }
+    },
+    [activeFrame.balls, effectiveTableSizeId, game, handleApplyRack, notify]
+  );
 
   const handleQuickRack = useCallback(
     (preset: QuickRackPreset) => {
@@ -1653,8 +2079,9 @@ export default function App() {
 
   // Phone held sideways: the Shot Lab moves into the bottom row so nothing covers the table.
   const shortLandscape = useMediaQuery(SHORT_LANDSCAPE_QUERY);
-  const shotInline = toolMode === 'shoot' && shortLandscape;
-  const shotStacked = toolMode === 'shoot' && !shortLandscape;
+  const isShootLike = matchActive || toolMode === 'shoot';
+  const shotInline = isShootLike && shortLandscape;
+  const shotStacked = isShootLike && !shortLandscape;
   const fullscreen = useFullscreen();
   const installPrompt = useInstallPrompt();
   const appUpdate = useAppUpdateChecker();
@@ -1663,16 +2090,20 @@ export default function App() {
   // Whenever a cue ball appears in Shoot mode with no aim set yet,
   // line up the cue cleanly at the nearest object ball automatically.
   useEffect(() => {
+    if (matchActive) return;
     if (toolMode !== 'shoot' || aimTargetFelt) return;
     if (activeFrame.balls.some((b) => b.ballType === 'cue')) {
       initSmartAim(activeFrame.balls);
     }
-  }, [activeFrame.balls, aimTargetFelt, initSmartAim, toolMode]);
+  }, [activeFrame.balls, aimTargetFelt, initSmartAim, matchActive, toolMode]);
 
   // Android Back: step out of whatever is open instead of leaving the app.
+  useBackDismiss(matchActive, handleExitMatchMode, BACK_PRIORITY.mode);
+  useBackDismiss(matchActive && reviewingShotIndex !== null, handleExitMatchReview, BACK_PRIORITY.mode + 2);
+  useBackDismiss(matchActive && matchHistoryOpen, () => setMatchHistoryOpen(false), BACK_PRIORITY.mode + 3);
   useBackDismiss(Boolean(activeDrill), handleExitDrill, BACK_PRIORITY.mode);
   useBackDismiss(
-    toolMode !== 'move',
+    !matchActive && toolMode !== 'move',
     () => {
       handleSelectTool('move');
     },
@@ -1680,7 +2111,7 @@ export default function App() {
   );
   useBackDismiss(hudHidden, () => setHudHidden(false), BACK_PRIORITY.mode);
   useBackDismiss(drawerOpen, () => { setDrawerOpen(false); if (drawerTab === 'saved' && openedFromShare.current) setPanel('share'); else openWheel('menu'); });
-  useBackDismiss(replaySim !== null, clearReplay, BACK_PRIORITY.mode + 1);
+  useBackDismiss(!matchActive && replaySim !== null, clearReplay, BACK_PRIORITY.mode + 1);
   useBackDismiss(shotListOpen, () => setShotListOpen(false));
   useBackDismiss(!!selectedAnnotationId, () => setSelectedAnnotationId(null), BACK_PRIORITY.mode + 2);
   useBackDismiss(spinPadOpen, () => setSpinPadOpen(false));
@@ -1773,9 +2204,9 @@ export default function App() {
 
   // Fine-aim dial: turn the aim line about the cue ball, measured in real table angle
   const handleNudgeAim = (deg: number) => {
-    const cue = activeFrame.balls.find((b) => b.ballType === 'cue');
+    const cue = ballsForStage.find((b) => b.ballType === 'cue');
     if (!cue) return;
-    const spec = TABLE_SIZES[effectiveTableSizeId];
+    const spec = TABLE_SIZES[tableSizeForStage];
     setAimTargetFelt((prev) => {
       if (!prev) return prev;
       const dx = (prev.u - cue.u) * spec.bedWidthM;
@@ -1804,11 +2235,18 @@ export default function App() {
   // along the current aim direction (clamped cleanly inside the cushions)
   const handleSpeedSliderChange = useCallback(
     (speed: CueSpeed, speedFine: number) => {
-      updateActiveFrame((f) => ({
-        ...f,
-        cueTip: { ...f.cueTip, speed, speedFine, enabled: true },
-      }));
-      const cue = framesRef.current[activeIdxRef.current]?.balls.find((b) => b.ballType === 'cue');
+      if (inMatchModeRef.current) {
+        setMatchCueTip((ct) => ({ ...ct, speed, speedFine, enabled: true }));
+      } else {
+        updateActiveFrame((f) => ({
+          ...f,
+          cueTip: { ...f.cueTip, speed, speedFine, enabled: true },
+        }));
+      }
+      const sourceBalls = inMatchModeRef.current
+        ? matchSessionRef.current?.state.balls ?? []
+        : framesRef.current[activeIdxRef.current]?.balls ?? [];
+      const cue = sourceBalls.find((b) => b.ballType === 'cue');
       if (!cue) return;
       setAimTargetFelt((prev) => {
         if (!prev) return prev;
@@ -1835,6 +2273,10 @@ export default function App() {
   // When the user drags the transparent aim reticle itself, sync shot power without moving the reticle
   const handleReticlePowerChange = useCallback(
     (speed: CueSpeed, speedFine: number) => {
+      if (inMatchModeRef.current) {
+        setMatchCueTip((ct) => ({ ...ct, speed, speedFine, enabled: true }));
+        return;
+      }
       updateActiveFrame((f) => ({
         ...f,
         cueTip: { ...f.cueTip, speed, speedFine, enabled: true },
@@ -1843,49 +2285,62 @@ export default function App() {
     [updateActiveFrame]
   );
 
-  const renderShotLab = (inline: boolean) => (
-    <ShotLabBar
-      inline={inline}
-      pathMode={prefs.pathMode}
-      onCyclePathMode={handleCyclePathMode}
-      onNudgeAim={replaySim ? undefined : handleNudgeAim}
-      collapsed={shotPanelCollapsed}
-      onExpand={() => setShotPanelCollapsed(false)}
-      cueTip={pullSpeed == null ? activeFrame.cueTip : withCuePower(activeFrame.cueTip, pullSpeed)}
-      ballStyleId={prefs.ballStyleId}
-      hasCueBall={activeFrame.balls.some((b) => b.ballType === 'cue')}
-      clothSpeedId={prefs.clothSpeedId}
-      hasObstacleAhead={hasObstacleAhead}
-      simulation={replaySim}
-      currentTime={replayTime}
-      isPlaying={isReplayPlaying}
-      playbackRate={playbackRate}
-      onChangeSpeed={handleSpeedSliderChange}
-      onCycleClothSpeed={handleCycleClothSpeed}
-      onChangeShotMode={handleChangeShotMode}
-      onPlaceCueBall={handlePlaceCueBall}
-      onProjectToAr={() => handleLaunchAr('spot')}
-      onOpenSpinPad={toggleSpinPad}
-      onShoot={() => handleShoot()}
-      onTogglePlay={() => {
-        if (!replaySim) return;
-        if (replayTimeRef.current >= replaySim.duration - 0.01) {
-          replayTimeRef.current = 0;
-          setReplayTime(0);
-        }
-        setIsReplayPlaying((v) => !v);
-      }}
-      onScrub={(t) => {
-        setIsReplayPlaying(false);
-        replayTimeRef.current = t;
-        setReplayTime(t);
-      }}
-      onCyclePlaybackRate={() => setPlaybackRate((r) => (r === 1 ? 0.5 : r === 0.5 ? 0.25 : 1))}
-      onReAim={clearReplay}
-      onKeepResult={handleKeepSimResult}
-      onSaveAsNextFrame={handleSaveSimAsNextFrame}
-    />
-  );
+  const renderShotLab = (inline: boolean) => {
+    const isMatchRolling = matchActive && replaySim !== null && reviewingShot === null;
+    const matchReviewProps =
+      matchActive && reviewingShot && reviewingShotIndex !== null
+        ? {
+            label: `#${reviewingShot.index} ${reviewingShot.shooterName} · ${reviewingShot.banner.headline}`,
+            onReshoot: () => handleRewindMatchToShot(reviewingShotIndex),
+            onBackToLive: handleExitMatchReview,
+          }
+        : undefined;
+    return (
+      <ShotLabBar
+        inline={inline}
+        pathMode={prefs.pathMode}
+        onCyclePathMode={handleCyclePathMode}
+        onNudgeAim={replaySim ? undefined : handleNudgeAim}
+        collapsed={matchActive ? false : shotPanelCollapsed}
+        onExpand={() => setShotPanelCollapsed(false)}
+        cueTip={pullSpeed == null ? cueTipForStage : withCuePower(cueTipForStage, pullSpeed)}
+        ballStyleId={prefs.ballStyleId}
+        hasCueBall={ballsForStage.some((b) => b.ballType === 'cue') && !matchFrameEnded}
+        clothSpeedId={prefs.clothSpeedId}
+        hasObstacleAhead={hasObstacleAhead}
+        simulation={replaySim}
+        currentTime={replayTime}
+        isPlaying={isReplayPlaying}
+        playbackRate={playbackRate}
+        onChangeSpeed={handleSpeedSliderChange}
+        onCycleClothSpeed={handleCycleClothSpeed}
+        onChangeShotMode={handleChangeShotMode}
+        onPlaceCueBall={matchActive ? undefined : handlePlaceCueBall}
+        onProjectToAr={matchActive ? undefined : () => handleLaunchAr('spot')}
+        onOpenSpinPad={toggleSpinPad}
+        onShoot={() => handleShoot()}
+        onTogglePlay={() => {
+          if (!replaySim) return;
+          if (replayTimeRef.current >= replaySim.duration - 0.01) {
+            replayTimeRef.current = 0;
+            setReplayTime(0);
+          }
+          setIsReplayPlaying((v) => !v);
+        }}
+        onScrub={(t) => {
+          setIsReplayPlaying(false);
+          replayTimeRef.current = t;
+          setReplayTime(t);
+        }}
+        onCyclePlaybackRate={() => setPlaybackRate((r) => (r === 1 ? 0.5 : r === 0.5 ? 0.25 : 1))}
+        onReAim={clearReplay}
+        onKeepResult={handleKeepSimResult}
+        onSaveAsNextFrame={handleSaveSimAsNextFrame}
+        matchRolling={isMatchRolling ? { onSkip: commitPendingMatchShot } : undefined}
+        matchReview={matchReviewProps}
+      />
+    );
+  };
 
   return (
     <div
@@ -1906,43 +2361,49 @@ export default function App() {
       >
         <TableCanvas
           ref={tableRef}
-          balls={activeFrame.balls}
-          annotations={activeFrame.annotations}
-          guideAnnotations={currentDrillStep?.guideAnnotations ?? []}
-          showGuide={showDrillGuide}
-          tableSizeId={effectiveTableSizeId}
+          balls={ballsForStage}
+          annotations={matchActive ? [] : activeFrame.annotations}
+          guideAnnotations={matchActive ? [] : currentDrillStep?.guideAnnotations ?? []}
+          showGuide={!matchActive && showDrillGuide}
+          tableSizeId={tableSizeForStage}
           tableBrandId={prefs.tableBrandId}
           clothColorId={prefs.clothColorId}
           ballStyleId={prefs.ballStyleId}
           isPortrait={isPortrait}
           showDiamondGrid={prefs.showDiamondGrid}
           snapEnabled={prefs.snapEnabled}
-          toolMode={toolMode}
+          toolMode={toolModeForStage}
           drawColor={drawColor}
           drawStrokeStyle={drawStrokeStyle}
           drawArrowEnd={drawArrowEnd}
           curveBendFactor={CURVE_BEND_PRESETS.find((p) => p.id === curveBendPreset)?.factor}
-          selectedAnnotationId={selectedAnnotationId}
-          isOverRemoveZone={isOverRemoveZone}
-          onBallTap={toolMode === 'move' && !hudHidden && !shotListOpen ? setEditId : undefined}
-          onPlaceTap={toolMode === 'move' && activePick && !hudHidden && !shotListOpen &&
+          selectedAnnotationId={matchActive ? null : selectedAnnotationId}
+          isOverRemoveZone={!matchActive && isOverRemoveZone}
+          onBallTap={!matchActive && toolMode === 'move' && !hudHidden && !shotListOpen ? setEditId : undefined}
+          onPlaceTap={!matchActive && toolMode === 'move' && activePick && !hudHidden && !shotListOpen &&
             !activeDrill && !scanSliderOpen && !spinPadOpen ? (pt) => {
               handleBallPlace(activePick, pt);
               tapFeedback();
               // Reds keep coming until the last one is down; any other ball hands on to the next.
               if (activePick !== 'red') setPick(undefined);
             } : undefined}
-          aimTargetFelt={aimTargetFelt}
-          cueTip={activeFrame.cueTip}
+          aimTargetFelt={matchFrameEnded || reviewingShot ? null : aimTargetFelt}
+          cueTip={cueTipForStage}
           liveSimPreview={liveSimPreview}
           pathMode={prefs.pathMode}
-          dropGhost={rackDropGhost}
+          dropGhost={matchActive ? null : rackDropGhost}
           replaySimulation={replaySim}
           replayTime={replayTime}
-          scanOverlayUrl={scanOverlayUrl}
-          scanOverlayOpacity={scanOverlayOpacity}
-          scanOverlayAnimated={scanOverlayAnimated}
-          drillScanGrade={drillScanGrade}
+          scanOverlayUrl={matchActive ? null : scanOverlayUrl}
+          scanOverlayOpacity={matchActive ? 0 : scanOverlayOpacity}
+          scanOverlayAnimated={!matchActive && scanOverlayAnimated}
+          drillScanGrade={matchActive ? null : drillScanGrade}
+          callPocketRequired={matchCallPocketRequired}
+          calledPocketId={matchActive ? matchSession.state.calledPocketId : null}
+          onCallPocket={matchActive ? handleCallPocket : undefined}
+          ballInHand={matchActive && !reviewingShot ? matchSession.state.ballInHand : 'none'}
+          targetBallTypes={matchActive && !reviewingShot ? matchTargetBalls : undefined}
+          matchLockBalls={matchActive}
           onAimChange={setAimTargetFelt}
           onAimPowerChange={handleReticlePowerChange}
           cuePull={cuePull}
@@ -1972,7 +2433,7 @@ export default function App() {
           onInteractingChange={setIsTableInteracting}
         />
 
-        {!hudHidden && !hasTableContent && !hudAutoFaded && toolMode === 'move' && activePick && (
+        {!matchActive && !hudHidden && !hasTableContent && !hudAutoFaded && toolMode === 'move' && activePick && (
           <div className="tg-start" style={{marginTop:shortLandscape ? -8 : -38}}>
             <PlusCircle size={28} strokeWidth={1.5} />
             <span>Tap the felt to place {ballName(activePick)}</span>
@@ -1981,11 +2442,39 @@ export default function App() {
       </main>
 
       {cuePull && <CuePullMeter speed={cuePull.speedFine} />}
-      {!hudHidden && !cuePull && <TopBar game={game} size={effectiveTableSizeId} onGame={() => setPanel('game')}
-        onShare={() => setPanel('share')} onScan={openScanner} faded={hudAutoFaded} />}
+      {!hudHidden && !cuePull && (
+        matchActive ? (
+          <MatchTopHud
+            session={matchSession}
+            ballStyleId={prefs.ballStyleId}
+            clockRemaining={matchClockRemaining}
+            faded={hudAutoFaded}
+            reviewingShot={reviewingShot}
+            onExit={handleExitMatchMode}
+            onOpenMenu={() => setPanel('match-menu')}
+          />
+        ) : (
+          <TopBar game={game} size={effectiveTableSizeId} onGame={() => setPanel('game')}
+            onShare={() => setPanel('share')} onScan={openScanner} faded={hudAutoFaded} />
+        )
+      )}
+
+      {matchActive && !hudHidden && !cuePull && (
+        <MatchBannerOverlay
+          session={matchSession}
+          banner={matchSession.lastBanner}
+          bannerKey={matchBannerKey}
+          isSimulating={replaySim !== null}
+          reviewingShot={reviewingShot}
+          onNextRack={handleNextMatchRack}
+          onNewMatch={() => setPanel('match-setup')}
+          onSaveMatch={handleSaveMatchToLibrary}
+          onRewindLast={() => handleRewindMatchToShot(matchSession.shots.length - 1)}
+        />
+      )}
 
       {/* Collapsible Tap-Away Drill Coaching Pill & Popover (mounted outside header stacking context!) */}
-      {activeDrill && !hudHidden && (
+      {!matchActive && activeDrill && !hudHidden && (
         <DrillCoachBar
           drill={activeDrill}
           stepIndex={drillStepIndex}
@@ -2065,7 +2554,7 @@ export default function App() {
       )}
 
       {/* Optional Scanned Photo Backdrop Compare Pill (clearly dismissible; never locks you out of normal Move/Draw/Shoot!) */}
-      {scanOverlayUrl && !hudHidden && (
+      {!matchActive && scanOverlayUrl && !hudHidden && (
         scanSliderExpanded ? (
           <div
             data-popover="scan"
@@ -2152,7 +2641,8 @@ export default function App() {
       )}
 
       {/* Active Cue-Spin Indicator Pill */}
-      {activeFrame.cueTip.enabled &&
+      {!matchActive &&
+        activeFrame.cueTip.enabled &&
         !spinPadOpen &&
         !activeDrill &&
         toolMode !== 'shoot' &&
@@ -2198,11 +2688,12 @@ export default function App() {
         >
           <CueSpinPad
             wide={shortLandscape}
-            cueTip={activeFrame.cueTip}
+            cueTip={cueTipForStage}
             clothSpeedId={prefs.clothSpeedId}
             onChangeClothSpeed={handleChangeClothSpeed}
             onChange={(nextCueTip: CueTipState) => {
-              updateActiveFrame((f) => ({ ...f, cueTip: nextCueTip }));
+              if (matchActive) setMatchCueTip(nextCueTip);
+              else updateActiveFrame((f) => ({ ...f, cueTip: nextCueTip }));
             }}
             onClose={() => setSpinPadOpen(false)}
           />
@@ -2395,8 +2886,8 @@ export default function App() {
             </div>
           )}
 
-          {/* Contextual Pop-Over Tray 2: Physics Shot Lab Bar (in Shoot Mode) */}
-          {shotStacked && (
+          {/* Contextual Pop-Over Tray 2: Physics Shot Lab Bar (in Shoot Mode & Game Mode) */}
+          {shotStacked && (!matchFrameEnded || reviewingShot !== null) && (
             <div
               className={`w-full pointer-events-auto transition-opacity duration-150 ${
                 isTableInteracting ? 'opacity-20 pointer-events-none' : 'opacity-100'
@@ -2407,7 +2898,7 @@ export default function App() {
           )}
 
           {/* Every shot of the play-by-play, opened from the stepper's counter */}
-          {shotListOpen && !activeDrill && !isDraggingTableBall && (
+          {!matchActive && shotListOpen && !activeDrill && !isDraggingTableBall && (
             <div data-popover="shots" className="pointer-events-auto max-w-full px-2">
               <SceneStrip
                 frames={frames}
@@ -2419,40 +2910,67 @@ export default function App() {
             </div>
           )}
 
-          {!activeDrill && stepperCount > 1 && !isDraggingTableBall && !selectedAnnotation && (
+          {!matchActive && !activeDrill && stepperCount > 1 && !isDraggingTableBall && !selectedAnnotation && (
             <div data-popover="shots" className="pointer-events-auto">
               <ShotStepper index={stepperIndex} count={stepperCount} noun="Shot"
                 onPrev={() => handleStepShot(-1)} onNext={() => handleStepShot(1)} onAdd={handleAddShotFromHere}
                 onOpenList={() => setShotListOpen(v => !v)} listOpen={shotListOpen} />
             </div>
           )}
-          <div className="tg-toolbar" style={{ opacity: hudAutoFaded ? .25 : 1 }}>
-            {/* A ball lifted off the table can be dropped where the rack was to take it away */}
-            {isDraggingTableBall ? <RemoveZone zoneRef={removeZoneRef} over={isOverRemoveZone} /> : !selectedAnnotation && (
-              toolMode === 'move' ? <BallRack game={game} balls={activeFrame.balls} pick={activePick}
-                ballStyleId={prefs.ballStyleId} onPick={setPick} onDropFromRack={handleDropFromRack}
-                onRackLiftChange={setIsRackLifting} onRackHover={handleRackHover} onRackHoverEnd={handleRackHoverEnd}
-                onSetup={() => setPanel('rack')} /> :
-              isDrawToolActive ? <InkPicks mode={toolMode} color={drawColor} onTool={handleSelectTool}
-                onMore={() => openWheel('ink')} /> :
-              shotInline ? <div className="tg-inline">{renderShotLab(true)}</div> : null
-            )}
-            <Dock mode={toolMode}
-              onBalls={() => {
-                if (toolMode === 'move' && !selectedAnnotation) setPick(activePick ? null : undefined);
-                else setPick(undefined);
-                handleSelectTool('move');
-              }}
-              onDraw={() => {
-                if (isDrawToolActive) openWheel('ink');
-                else handleSelectTool(lastDrawToolRef.current);
-              }}
-              onMenu={pointer => openWheel('menu', pointer)}
-              onInk={pointer => openWheel('ink', pointer)}
-              onShoot={() => handleSelectTool(toolMode === 'shoot' ? 'move' : 'shoot')}
-              onSetup={() => handleLaunchAr('spot')}
-              undo={undoStack.length ? handleUndo : undefined} redo={redoStack.length ? handleRedo : undefined} />
-          </div>
+
+          {matchActive ? (
+            <div
+              className={shortLandscape ? 'tg-toolbar' : 'w-full flex justify-center'}
+              style={{ opacity: hudAutoFaded ? 0.25 : 1 }}
+            >
+              {shotInline && (!matchFrameEnded || reviewingShot !== null) && (
+                <div className="tg-inline">{renderShotLab(true)}</div>
+              )}
+              <MatchTimelineBar
+                session={matchSession}
+                ballStyleId={prefs.ballStyleId}
+                historyOpen={matchHistoryOpen}
+                reviewingShotIndex={reviewingShotIndex}
+                isSimulating={replaySim !== null && reviewingShot === null}
+                compact={shortLandscape}
+                onToggleRecord={handleToggleMatchRecord}
+                onToggleHistory={() => setMatchHistoryOpen((v) => !v)}
+                onReviewShot={handleReviewMatchShot}
+                onExitReview={handleExitMatchReview}
+                onRewindToShot={handleRewindMatchToShot}
+                onSaveMatch={handleSaveMatchToLibrary}
+              />
+            </div>
+          ) : (
+            <div className="tg-toolbar" style={{ opacity: hudAutoFaded ? .25 : 1 }}>
+              {/* A ball lifted off the table can be dropped where the rack was to take it away */}
+              {isDraggingTableBall ? <RemoveZone zoneRef={removeZoneRef} over={isOverRemoveZone} /> : !selectedAnnotation && (
+                toolMode === 'move' ? <BallRack game={game} balls={activeFrame.balls} pick={activePick}
+                  ballStyleId={prefs.ballStyleId} onPick={setPick} onDropFromRack={handleDropFromRack}
+                  onRackLiftChange={setIsRackLifting} onRackHover={handleRackHover} onRackHoverEnd={handleRackHoverEnd}
+                  onRandom={() => handleRandomLayout(true)}
+                  onSetup={() => setPanel('rack')} /> :
+                isDrawToolActive ? <InkPicks mode={toolMode} color={drawColor} onTool={handleSelectTool}
+                  onMore={() => openWheel('ink')} /> :
+                shotInline ? <div className="tg-inline">{renderShotLab(true)}</div> : null
+              )}
+              <Dock mode={toolMode}
+                onBalls={() => {
+                  if (toolMode === 'move' && !selectedAnnotation) setPick(activePick ? null : undefined);
+                  else setPick(undefined);
+                  handleSelectTool('move');
+                }}
+                onDraw={() => {
+                  if (isDrawToolActive) openWheel('ink');
+                  else handleSelectTool(lastDrawToolRef.current);
+                }}
+                onMenu={pointer => openWheel('menu', pointer)}
+                onInk={pointer => openWheel('ink', pointer)}
+                onShoot={() => handleSelectTool(toolMode === 'shoot' ? 'move' : 'shoot')}
+                onSetup={() => handleLaunchAr('spot')}
+                undo={undoStack.length ? handleUndo : undefined} redo={redoStack.length ? handleRedo : undefined} />
+            </div>
+          )}
         </div>
       )}
 
@@ -2462,6 +2980,13 @@ export default function App() {
 
       {panel === 'game' && <Sheet title="Choose a game" onClose={() => setPanel(null)}>
         <div className="grid gap-1.5">
+          <Action
+            icon={<Trophy />}
+            onClick={() => setPanel('match-setup')}
+          >
+            {matchSession ? 'Play / Resume Match' : 'Play a Match'}
+            <small>Scoreboard, rules, Call Pocket &amp; auto shot snapshots</small>
+          </Action>
           {(Object.keys(games) as Game[]).map(id => <Action key={id} icon={<GameBall game={id} />} active={game === id}
             onClick={() => {
               const targetSize = id === 'snooker' ? '12ft-snooker' : isSnooker ? '8ft' : effectiveTableSizeId;
@@ -2509,8 +3034,32 @@ export default function App() {
       {panel === 'share' && <ShareShot title={title} link={getShotLink()} annotations={activeFrame.annotations}
         makeDiagram={makeDiagram} onClose={() => setPanel(null)} onSave={() => openDrawer('saved')} />}
 
+      {panel === 'match-setup' && (
+        <MatchSetupSheet
+          initialGame={toMatchGame(game)}
+          initialTableSize={effectiveTableSizeId}
+          hasActiveMatch={matchSession !== null}
+          onStart={handleStartMatch}
+          onResume={handleResumeMatch}
+          onClose={() => setPanel(null)}
+        />
+      )}
+
+      {panel === 'match-menu' && matchSession && (
+        <MatchMenuSheet
+          session={matchSession}
+          onNewRack={handleNextMatchRack}
+          onNewMatch={() => setPanel('match-setup')}
+          onSaveMatch={handleSaveMatchToLibrary}
+          onToggleRecord={handleToggleMatchRecord}
+          onExit={handleExitMatchMode}
+          onClose={() => setPanel(null)}
+        />
+      )}
+
       {panel === 'menu' && <ThumbWheel title="Tangent" pointer={wheelPointer.current}
         onClose={() => setPanel(null)} items={[
+          { label:'Play game', icon:<Trophy />, color:'#34d399', select:() => setPanel('match-setup') },
           { label:'My shots', icon:<Library />, color:'#fcb949', select:() => openDrawer('saved') },
           { label:'Drills', icon:<Target />, color:'#63bcff', select:() => openDrawer('drills') },
           { label:'Live drill', icon:<Camera />, color:'#60deb4', select:() => { setPanel(null); handleLaunchAr('drill'); } },
@@ -2560,7 +3109,7 @@ export default function App() {
         onClose={() => setDrawerOpen(false)}
         onSelectDrill={handleSelectDrill}
         onApplyRack={handleQuickRack}
-        onRandomLayout={handleRandomLayout}
+        onRandomLayout={() => handleRandomLayout(false)}
         onClearAll={handleClearAll}
         onSaveDiagram={handleSaveDiagram}
         onLoadDiagram={handleLoadDiagram}
@@ -2668,7 +3217,7 @@ export default function App() {
         <div
           role="status"
           data-testid="toast"
-          className="fixed top-[max(0.75rem,env(safe-area-inset-top))] md:top-auto md:bottom-24 left-1/2 -translate-x-1/2 z-[90] max-w-[86vw] px-4 py-2 rounded-full bg-zinc-900/95 border border-emerald-400/40 text-xs font-medium text-emerald-100 text-center shadow-2xl backdrop-blur-md pointer-events-none"
+          className={`fixed ${matchActive ? 'top-[calc(env(safe-area-inset-top)+62px)]' : 'top-[max(0.75rem,env(safe-area-inset-top))]'} md:top-auto md:bottom-24 left-1/2 -translate-x-1/2 z-[90] max-w-[86vw] px-4 py-2 rounded-full bg-zinc-900/95 border border-emerald-400/40 text-xs font-medium text-emerald-100 text-center shadow-2xl backdrop-blur-md pointer-events-none`}
         >
           {toastMsg}
         </div>

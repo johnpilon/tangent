@@ -189,6 +189,17 @@
   animation: tg-cue-pull 1.1s ease-out 3 both;
 }
 
+.tg-pocket-pulse {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: tg-pocket-pulse 1.35s ease-in-out infinite;
+}
+
+@keyframes tg-pocket-pulse {
+  0%, 100% { opacity: 0.72; transform: scale(0.94); }
+  50% { opacity: 1; transform: scale(1.06); }
+}
+
 @keyframes tg-cue-pull {
   0% { opacity: 0; transform: translateX(-6px); }
   25%, 65% { opacity: 1; }
@@ -206,7 +217,8 @@
 
   .tg-orb-breath,
   .tg-ball-held,
-  .tg-lift-pop {
+  .tg-lift-pop,
+  .tg-pocket-pulse {
     animation: none;
   }
 

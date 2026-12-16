@@ -130,8 +130,13 @@ export default function ThumbWheel({ title, items, onClose, pointer, children }:
       <div className="tg-wheel-title">{hot >= 0 ? items[hot].label : title}</div>
       <div className="tg-track" aria-hidden />
       {items.map(({label, color, icon, active, select}, i) => {
-        const angle = (i < 6 ? (i-2.5)*34 : (i-7)*79) * Math.PI / 180;
-        const r = i < 6 ? 40 : 20;
+        const outerCount = Math.min(6, items.length);
+        const innerCount = Math.max(0, items.length - outerCount);
+        const angle =
+          i < outerCount
+            ? (i - (outerCount - 1) / 2) * 34 * (Math.PI / 180)
+            : (i - outerCount - (innerCount - 1) / 2) * (innerCount >= 4 ? 50 : 79) * (Math.PI / 180);
+        const r = i < outerCount ? 40 : innerCount >= 4 ? 21.5 : 20;
         const x = Math.sin(angle)*r, y = Math.cos(angle)*r;
         return <button className="tg-spoke" key={label} aria-pressed={active}
           data-hot={hot === i} onClick={select} style={{

@@ -539,7 +539,10 @@ export function simulateShot({
   const landingPoints: SimLandingEvent[] = [];
   const clearedSet = new Set<string>();
   const clippedSet = new Set<string>();
+  const railObjectBalls = new Set<string>();
   let firstContactBallId: string | null = null;
+  let firstContactBallType: PlacedBall['ballType'] | null = null;
+  let railAfterContact = false;
   let scratched = false;
   let jumpedOffTable = false;
   let peakHeightM = 0;
@@ -653,8 +656,13 @@ export function simulateShot({
         contactImpulse[key] = 0;
         contactStart[key] = tNow;
         if (!firstContactBallId) {
-          if (a.ballType === 'cue') firstContactBallId = b.id;
-          else if (b.ballType === 'cue') firstContactBallId = a.id;
+          if (a.ballType === 'cue') {
+            firstContactBallId = b.id;
+            firstContactBallType = b.ballType;
+          } else if (b.ballType === 'cue') {
+            firstContactBallId = a.id;
+            firstContactBallType = a.ballType;
+          }
         }
         if (a.z > 0.004 || b.z > 0.004) {
           // Record the ball that got clipped by the one in flight
@@ -960,6 +968,10 @@ export function simulateShot({
 
     // Cushion bounce with English
     const railImpact = resolveCushions(b, tNow);
+    if (railImpact > 0.01) {
+      if (firstContactBallId !== null) railAfterContact = true;
+      if (b.ballType !== 'cue') railObjectBalls.add(b.id);
+    }
     if (b.pocketed) return true;
     if (recordFrames && railImpact > 0.12) {
       soundEvents.push({
@@ -1098,6 +1110,9 @@ export function simulateShot({
     finalBalls,
     scratched,
     firstContactBallId,
+    firstContactBallType,
+    railAfterContact,
+    breakRailBallCount: railObjectBalls.size,
     settled: !anyMoving,
     jumpedOffTable,
     clearedBallIds: [...clearedSet],

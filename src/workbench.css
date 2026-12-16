@@ -50,7 +50,9 @@
 .tg-rack-grid button[data-on-table] svg {opacity:.28;filter:none;}
 .tg-rack-grid button[data-carried] svg {opacity:.12;}
 .tg-rack-grid b {position:absolute;top:50%;left:50%;margin:calc(var(--ball) / -2 - 4px) 0 0 calc(var(--ball) / 2 - 8px);min-width:16px;height:15px;padding:0 3px;border-radius:8px;background:#0c0d0c;box-shadow:0 0 0 1px #fff5;color:var(--ink);font-size:10px;line-height:15px;font-weight:700;font-variant-numeric:tabular-nums;pointer-events:none;}
-.tg-rack > button {flex:0 0 46px;height:auto;margin-left:2px;gap:5px;}
+.tg-rack-actions {display:flex;align-items:stretch;gap:3px;margin-left:3px;flex-shrink:0;}
+.tg-rack-actions button {flex:0 0 44px;min-width:44px;height:auto;padding:0 2px;gap:4px;font-size:11px;}
+.tg-rack-actions .tg-rack-random {color:#8bc9ff;background:#6fb4ff14;}
 .tg-remove {min-height:70px;justify-content:center;gap:9px;color:#f3c6cb;font-size:13px;font-weight:600;box-shadow:inset 0 0 0 1.5px #ff8b9a55;transition:background .15s, color .15s, box-shadow .15s;}
 .tg-remove svg {width:19px;height:19px;}
 .tg-remove[data-over=true] {color:#fff;background:linear-gradient(#93323f,#6d222d);box-shadow:inset 0 0 0 1.5px #ffa3ae;}
@@ -65,15 +67,19 @@
   width:46px;background:radial-gradient(ellipse at 34% 8%,#525451,#191c1f 44%,#080909 74%);
   box-shadow:0 0 0 2px #10110f,0 0 0 3px #ccb178,inset 0 1px 2px #fffa,0 6px 15px #0008;
 }
-.tg-menu-ball i {position:absolute;width:28%;aspect-ratio:1;border-radius:50%;background:radial-gradient(circle at 36% 27%,#fff8,transparent 40%),var(--ball);box-shadow:inset 0 -2px 2px #0006,0 2px 3px #0008;}
+.tg-menu-ball i {position:absolute;width:28%;aspect-ratio:1;border-radius:50%;background:radial-gradient(circle at 36% 27%,#fff8,transparent 40%),var(--ball);box-shadow:inset 0 -2px 2px #0006,0 2px 3px #0008;transition:transform .24s cubic-bezier(.22,1.25,.36,1);}
 .tg-menu-ball i:first-child {--ball:#ffbc31;top:21%;}
 .tg-menu-ball i:nth-child(2) {--ball:#4197f3;left:20%;top:49%;}
 .tg-menu-ball i:nth-child(3) {--ball:#ff584e;right:20%;top:49%;}
+.tg-dock button:active .tg-menu-ball i:first-child {transform:translateY(-2px) scale(1.08);}
+.tg-dock button:active .tg-menu-ball i:nth-child(2) {transform:translate(-2px,1px) scale(1.08);}
+.tg-dock button:active .tg-menu-ball i:nth-child(3) {transform:translate(2px,1px) scale(1.08);}
 .tg-start {pointer-events:none;position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);display:flex;flex-direction:column;align-items:center;gap:10px;color:#fff;font-weight:600;text-shadow:0 1px 5px #000;white-space:nowrap;font-size:15px;}
 .tg-start svg {filter:drop-shadow(0 2px 6px #0005);}
 .tg-sheet {position:fixed;inset:auto 0 0;margin:0 auto;width:min(100%,456px);max-width:100%;max-height:calc(100dvh - env(safe-area-inset-top) - 12px);color:var(--ink);overflow:auto;overscroll-behavior:contain;background:linear-gradient(#222522,#131514);border-radius:26px 26px 0 0;box-shadow:0 -14px 60px #0006,inset 0 1px #fff2;}
-.tg-sheet[open] {animation:tg-rack-in .17s ease-out;}
+.tg-sheet[open] {animation:tg-sheet-in .32s cubic-bezier(.18,1.06,.3,1);}
 .tg-sheet::backdrop {background:#0009;backdrop-filter:blur(3px);}
+.tg-sheet[open]::backdrop {animation:tg-backdrop-in .26s ease-out;}
 .tg-sheet > div {padding:0 16px max(20px,env(safe-area-inset-bottom));}
 .tg-sheet header {position:sticky;top:0;display:flex;align-items:center;justify-content:space-between;padding:12px 0;background:#222522;z-index:2;}
 .tg-sheet header button {background:#ffffff0d;}
@@ -96,7 +102,8 @@
 .tg-action[aria-pressed=true],.tg-switch button[aria-pressed=true] {background:#edd4a121;color:var(--gold);}
 .tg-switch {display:flex;gap:4px;padding:4px 0;}
 .tg-switch button {flex:1;background:#fff1;border-radius:10px;padding:10px 2px;text-transform:capitalize;font-size:14px;font-weight:600;}
-.tg-sheet[aria-label="Choose a game"] .tg-switch button {text-transform:none;}
+.tg-sheet[aria-label="Choose a game"] .tg-switch button,
+.tg-sheet[aria-label="Play a Match"] .tg-switch button {text-transform:none;}
 .tg-ink-panel button:disabled {opacity:.32;}
 .tg-swatch {width:38px;height:38px;border-radius:50%;box-shadow:inset 0 -3px 4px #0003;}
 .tg-swatch[aria-pressed=true] {outline:2px solid white;outline-offset:2px;}
@@ -112,6 +119,8 @@
 @media(max-width:366px) {
  .tg-action {font-size:13px;gap:6px;}
  .tg-dock {gap:2px;}
+ .tg-rack-grid {--ball:24px;}
+ .tg-rack-actions button {flex-basis:38px;min-width:38px;font-size:10px;}
 }
 @media(max-width:339px) {
  .tg-scan span {display:none;}
@@ -135,6 +144,7 @@
  .tg-rack-grid {height:52px;--ball:23px;}
  .tg-rack-grid button {height:auto;min-width:0;}
  .tg-rack-grid[data-rows="1"] {--ball:32px;}
+ .tg-rack-actions button {flex-basis:40px;min-width:40px;height:auto;font-size:10.5px;}
  .tg-remove {min-height:54px;}
 }
 /* The two arcs share a centre above the bottom safe area. */
@@ -146,32 +156,64 @@
   container-type:inline-size;overscroll-behavior:contain;user-select:none;
 }
 .tg-wheel::backdrop {background:linear-gradient(#04070533,#03080685 48%,#040605f5);backdrop-filter:blur(4px);}
+.tg-wheel[open]::backdrop {animation:tg-backdrop-in .34s ease-out;}
 .tg-wheel button {touch-action:manipulation;}
 .tg-fan {position:relative;height:calc(59cqw + 46px);overflow:hidden;pointer-events:none;}
 .tg-fan button {pointer-events:auto;outline-offset:3px;}
 .tg-wheel-title {display:flex;align-items:center;gap:12px;justify-content:center;color:#f8ddaa;text-shadow:0 2px 4px #000;
-  text-transform:uppercase;letter-spacing:.19em;font-size:13px;font-weight:700;line-height:22px;}
+  text-transform:uppercase;letter-spacing:.19em;font-size:13px;font-weight:700;line-height:22px;
+  animation:tg-title-in .42s cubic-bezier(.18,1,.28,1) 80ms backwards;}
 .tg-wheel-title::before,.tg-wheel-title::after {content:'';height:1px;width:46px;background:linear-gradient(90deg,transparent,#ebc782a8);}
 .tg-wheel-title::after {transform:rotate(180deg);}
 .tg-track {position:absolute;left:1%;bottom:calc(46px - 49cqw);width:98%;aspect-ratio:1;border-radius:50%;
   background:radial-gradient(closest-side,#101612 29%,#92917599 29.5%,#15251f 30%,#182720 56%,#ab946b88 56.4%,#101411 57%,#17241e 60%,#14241e 95%,#0c1612 96%,#b59c6e 96.7%,#171813 97.1%,#1f2520);
-  box-shadow:inset 0 1px 1px #fce2b670,0 12px 42px #0006;mask-image:linear-gradient(black 49%,transparent 63%);}
+  box-shadow:inset 0 1px 1px #fce2b670,0 12px 42px #0006;mask-image:linear-gradient(black 49%,transparent 63%);
+  transform-origin:50% 50%;animation:tg-track-bloom .46s cubic-bezier(.16,1.08,.28,1) backwards;}
 .tg-track::after {content:'';position:absolute;inset:0;border-radius:inherit;background:repeating-conic-gradient(#dfcc98a1 0deg .38deg,transparent .38deg 4deg);mask:radial-gradient(closest-side,transparent 91%,black 92% 94%,transparent 95%);}
 .tg-spoke,.tg-hub {position:absolute;left:50%;bottom:46px;transform:translate(-50%,50%);}
 .tg-spoke {width:19cqw;height:17.5cqw;left:calc(50% + var(--x));bottom:calc(46px + var(--y));border-radius:24px;}
 .tg-spoke span {display:flex;align-items:center;flex-direction:column;gap:4px;line-height:1.15;
   font-size:clamp(11px,3.35cqw,14px);font-weight:600;text-shadow:0 1px 4px black;white-space:nowrap;
-  animation:tg-spread .23s cubic-bezier(.23,1.14,.42,1.06) calc(var(--i) * 13ms) backwards;}
-.tg-spoke .tg-orb {width:11.6cqw;}
+  animation:tg-spread .44s cubic-bezier(.18,1.26,.34,1) calc(45ms + var(--i) * 32ms) backwards;}
+.tg-spoke .tg-orb {width:11.6cqw;animation:tg-orb-flare .54s ease-out calc(90ms + var(--i) * 32ms) backwards;}
 .tg-spoke svg {width:51%;height:51%;stroke-width:2.1;}
 .tg-spoke:is([data-hot=true],[aria-pressed=true],:focus-visible) i {outline:2px solid #ffe3a6;outline-offset:3px;}
 .tg-spoke:is([data-hot=true],:active) i {transform:scale(1.13) translateY(-2px);}
 .tg-spoke[data-hot=true] {color:var(--accent);}
-.tg-hub {width:12cqw;color:var(--gold);}
-@keyframes tg-spread {
-  from {opacity:0;transform:translate(calc(-.8 * var(--x)),calc(.8 * var(--y))) scale(.32);}
+.tg-hub {width:12cqw;color:var(--gold);animation:tg-hub-in .38s cubic-bezier(.2,1.32,.35,1) backwards;}
+@keyframes tg-backdrop-in {
+  from {opacity:0;}
 }
-.tg-ink-panel {background:#161a19f7;border-radius:23px;padding:6px 13px 10px;margin:8px 12px 14px;box-shadow:inset 0 1px 1px #fff2,0 6px 24px #0005;}
+@keyframes tg-sheet-in {
+  from {opacity:0;transform:translateY(26px) scale(.96);}
+}
+@keyframes tg-track-bloom {
+  from {opacity:0;transform:scale(.52) rotate(-18deg);}
+  65% {opacity:1;}
+  to {opacity:1;transform:scale(1) rotate(0deg);}
+}
+@keyframes tg-title-in {
+  from {opacity:0;transform:translateY(8px);letter-spacing:.08em;}
+  to {opacity:1;transform:translateY(0);letter-spacing:.19em;}
+}
+@keyframes tg-hub-in {
+  from {opacity:0;transform:translate(-50%,50%) scale(.45) rotate(-90deg);}
+  to {opacity:1;transform:translate(-50%,50%) scale(1) rotate(0deg);}
+}
+@keyframes tg-spread {
+  0% {opacity:0;transform:translate(calc(-.88 * var(--x)),calc(.88 * var(--y))) scale(.22) rotate(-20deg);}
+  68% {opacity:1;}
+  100% {opacity:1;transform:translate(0,0) scale(1) rotate(0deg);}
+}
+@keyframes tg-orb-flare {
+  0% {box-shadow:inset 0 1px 1.5px #fff8,inset 0 -2px 2px #0004,0 0 0 0 transparent;}
+  45% {box-shadow:inset 0 1px 2px #fffa,inset 0 -2px 2px #0004,0 0 18px 2px color-mix(in srgb,var(--accent) 55%,transparent),0 5px 10px #0008;}
+  100% {box-shadow:inset 0 1px 1.5px #fff6,inset 0 -2px 2px #0004,0 4px 6px #0008;}
+}
+@keyframes tg-ink-in {
+  from {opacity:0;transform:translateY(18px) scale(.95);}
+}
+.tg-ink-panel {background:#161a19f7;border-radius:23px;padding:6px 13px 10px;margin:8px 12px 14px;box-shadow:inset 0 1px 1px #fff2,0 6px 24px #0005;animation:tg-ink-in .38s cubic-bezier(.18,1.06,.3,1) 60ms backwards;}
 .tg-ink-panel .tg-swatch {width:9cqw;height:9cqw;}
 .tg-ink-panel .tg-switch button {padding:9px 3px;font-size:13px;}
 @media (min-width:630px) and (max-height:550px) {
@@ -186,8 +228,8 @@
  .tg-spoke:hover i {transform:translateY(-3px) scale(1.08);}
 }
 @media (prefers-reduced-motion:reduce) {
- .tg-spoke span {animation:none;}
- .tg-orb,.tg-menu-ball {transition:none;}
+ .tg-spoke span,.tg-spoke .tg-orb,.tg-track,.tg-wheel-title,.tg-hub,.tg-ink-panel,.tg-wheel[open]::backdrop,.tg-sheet[open]::backdrop {animation:none;}
+ .tg-orb,.tg-menu-ball,.tg-menu-ball i {transition:none;}
  .tg-sheet[open] {animation:none;}
  .tg-dock span,.tg-top,.tg-bottom,.tg-top button,.tg-bottom button,.tg-sheet button {transition:none;}
 }

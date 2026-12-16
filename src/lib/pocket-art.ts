@@ -7,8 +7,9 @@ import { TABLE_ARTWORK } from './table-spec';
  *
  *  - 'bar'      7ft bar box: the cushions stop shorter of every pocket, so the mouths are drawn
  *               as wide as the physics already plays them (balls are bigger on a 7ft, so stock
- *               mouths looked tight). The original cushion bevel & shadow are shifted back cleanly
- *               and masked against the wood rails & pocket castings with full anti-aliased alpha.
+ *               mouths looked tight). The stock artwork is smoothly warped along each rail so
+ *               every cushion end keeps its own bevel, highlight and shadows; only the solid
+ *               wood, metal and pocket holes are cut out, so they stay on top untouched.
  *  - 'snooker'  12ft snooker: the cushion ends are rounded and run smoothly into the pocket mouth,
  *               leaving the narrow curved jaws of a snooker table while staying strictly inside
  *               the wood rails and brushed-nickel pocket castings.
@@ -30,7 +31,7 @@ export function pocketArtVariantFor(tableSizeId: TableSizeId): PocketArtVariant 
  *  - `slope`  is how far the stock facing leans toward the pocket per pixel of cushion depth
  *  - `shadow` is how far the cushion's cast drop shadow extends onto the bed cloth
  */
-interface Jaw {
+export interface Jaw {
   kind: 'corner' | 'side';
   nx: number;
   ny: number;
@@ -43,7 +44,7 @@ interface Jaw {
   shadow: number;
 }
 
-const JAWS: readonly Jaw[] = [
+export const JAWS: readonly Jaw[] = [
   // Top long rail (wood ends at y=87, cushion y=88..117, cast shadow y=118..134)
   { kind: 'corner', nx: 162, ny: 117, dx: -1, dy: 0, ox: 0, oy: -1, depth: 29, slope: 0.93, shadow: 16 },
   { kind: 'corner', nx: 1521, ny: 117, dx: 1, dy: 0, ox: 0, oy: -1, depth: 29, slope: 0.97, shadow: 16 },
@@ -89,71 +90,207 @@ function cloneCloth(ctx: Ctx, cloth: CanvasImageSource, shiftX: number, shiftY: 
   ctx.restore();
 }
 
+/** Bar box warp: how the along-rail shift fades in and out around each jaw (artwork px) */
+export const BAR_WARP = {
+  /** Shift is full from this far behind the new nose... */
+  hold: { corner: 22, side: 22 },
+  /** ...and eases in over this much more cushion behind that (cushion is uniform, so invisible) */
+  easeIn: { corner: 24, side: 24 },
+  /** Shift stays full this far past the new facing, so the whole bevel & nose move as one */
+  margin: { corner: 2, side: 2 },
+  /** Then eases out across the pocket mouth, or sooner where the pocket hole is nearer */
+  easeOut: { corner: 30, side: 18 },
+  /** Below the cast shadow the shift eases out over this much bed cloth */
+  bedFade: 10,
+} as const;
+
+export function smoothstep(edge0: number, edge1: number, x: number): number {
+  const k = Math.min(1, Math.max(0, (x - edge0) / (edge1 - edge0)));
+  return k * k * (3 - 2 * k);
+}
+
+/** Where the stock facing crosses a row `t` px into the rail (0 below the nose line) */
+function stockFacingS(j: Jaw, t: number): number {
+  return j.slope * Math.min(Math.max(t, 0), j.depth);
+}
+
 /**
- * 7ft Bar Box jaw:
- * 1. Replaces the removed cushion sliver AND its orphaned bed drop-shadow with matching nearby
- *    bed cloth gently shaded toward the pocket throat.
- * 2. Clones the authentic stock cushion end shifted back by `-cut` pixels along the rail so the
- *    new shortened jaw keeps the exact original Brunswick bevel, highlight, and colour!
+ * Bar box warp for one artwork pixel, in jaw coordinates: `s` runs along the rail toward the pocket
+ * from the stock nose, `t` from the nose line into the rail. `holeS` is where the stock cloth's
+ * pocket hole starts along that row (null when it is out of reach).
+ *
+ * Returns the `s` to sample the stock artwork at, or null where the artwork is left untouched.
+ * The mapping is continuous and never runs backwards, so it cannot open a seam: the cushion end,
+ * its facing bevel and cast shadow slide back by the full cut, the cushion behind eases into it,
+ * and the pocket mouth is stretched to meet the untouched hole edge.
  */
-function paintBarJaw(out: Ctx, scratch: Ctx, cloth: CanvasImageSource, j: Jaw): void {
+export function barSourceS(j: Jaw, s: number, t: number, holeS: number | null): number | null {
+  const kind = j.kind;
+  const cut = BAR_CUT_PX[kind];
+  const across = smoothstep(-j.shadow - BAR_WARP.bedFade, -j.shadow, t);
+  if (across <= 0) return null;
+  const newFacing = stockFacingS(j, t) - cut;
+  const u = s - newFacing;
+  const hold = BAR_WARP.hold[kind];
+  const margin = BAR_WARP.margin[kind];
+  let along: number;
+  if (u < -hold) {
+    along = smoothstep(-hold - BAR_WARP.easeIn[kind], -hold, u);
+  } else if (u <= margin) {
+    along = 1;
+  } else {
+    // Ease out across the mouth, finishing at the hole edge if that comes first
+    const reach = holeS === null ? Infinity : holeS - newFacing - margin;
+    const span = Math.min(BAR_WARP.easeOut[kind], reach);
+    if (span <= 0) return null;
+    const k = (u - margin) / span;
+    // Smooth where there is room; a straight ramp where the hole is close keeps the warp monotonic
+    along = span >= 1.5 * cut ? 1 - smoothstep(0, 1, k) : 1 - Math.min(1, Math.max(0, k));
+  }
+  const w = along * across;
+  if (w <= 0) return null;
+  const from = s + cut * w;
+  // Never reach into the hole: where a cushion ran right up to it, its edge is extended instead
+  return holeS === null ? from : Math.min(from, holeS - 1);
+}
+
+/** Rows either side blended in where the mouth is stretched hardest */
+const BAR_BLUR_ROWS = 3;
+/** Stretch (source px per artwork px) below which that blending starts */
+const BAR_BLUR_BELOW = 0.7;
+
+/** Rails pixels that are soft dark shading (casting shadows, hole rims), not solid wood or metal */
+function isRailShade(r: number, g: number, b: number, a: number): boolean {
+  return a > 0 && a < 240 && Math.max(r, g, b) < 48 && r <= g + 6;
+}
+
+interface BarSources {
+  /** Stock cloth with the rails' soft shading laid over it: what the warp moves */
+  art: Uint8ClampedArray;
+  /** Alpha of the solid rails (wood, metal, pocket holes) that stay put above the overlay */
+  solid: Uint8ClampedArray;
+  width: number;
+  height: number;
+}
+
+function barSources(cloth: ImageData, rails: ImageData): BarSources {
+  const { width, height } = cloth;
+  const art = new Uint8ClampedArray(cloth.data);
+  const solid = new Uint8ClampedArray(width * height);
+  const c = cloth.data;
+  const r = rails.data;
+  for (let p = 0, i = 0; p < solid.length; p++, i += 4) {
+    const ra = r[i + 3];
+    if (ra === 0) continue;
+    if (!isRailShade(r[i], r[i + 1], r[i + 2], ra)) {
+      solid[p] = ra;
+      continue;
+    }
+    // Shading over cloth, composited so it travels with the cushion it falls on
+    const sa = ra / 255;
+    const ca = c[i + 3] / 255;
+    const oa = sa + ca * (1 - sa);
+    if (oa <= 0) continue;
+    for (let k = 0; k < 3; k++) art[i + k] = (r[i + k] * sa + c[i + k] * ca * (1 - sa)) / oa;
+    art[i + 3] = oa * 255;
+  }
+  return { art, solid, width, height };
+}
+
+/**
+ * 7ft Bar Box jaw.
+ *
+ * The stock artwork is warped along the rail (see `barSourceS`) so each cushion end, with its
+ * own bevel, highlight and shadows, sits `cut` px further from the pocket. Every pixel is the stock
+ * artwork's own colour and shading, the warp eases in and out in both directions, and only the
+ * solid rails are cut away, so no edge, lighter patch or dark notch can show.
+ */
+function paintBarJaw(out: ImageData, src: BarSources, j: Jaw): void {
+  const { width, height, art, solid } = src;
+  const dst = out.data;
   const cut = BAR_CUT_PX[j.kind];
-  const back = j.depth;
-  const topS = j.slope * back;
+  const sMin = Math.floor(-cut - BAR_WARP.hold[j.kind] - BAR_WARP.easeIn[j.kind]) - 1;
+  const sMax = Math.ceil(j.slope * j.depth - cut + BAR_WARP.margin[j.kind] + BAR_WARP.easeOut[j.kind]) + 1;
+  const tMin = Math.floor(-j.shadow - BAR_WARP.bedFade) - 1;
+  const tMax = j.depth + 2;
+  // Rails are axis-aligned: d and o are unit axis vectors
+  const px = (s: number, t: number) => j.nx + j.dx * s + j.ox * t;
+  const py = (s: number, t: number) => j.ny + j.dy * s + j.oy * t;
+  const inside = (x: number, y: number) => x >= 0 && y >= 0 && x < width && y < height;
+  const alphaAt = (x: number, y: number) => art[(y * width + x) * 4 + 3];
 
-  // Step 1: Cover the cut-back cushion sliver + its cast drop shadow with authentic bed cloth
-  const throat: Array<[number, number]> = [
-    at(j, -cut - 2, -j.shadow),
-    at(j, 3, -j.shadow),
-    at(j, 3, 0),
-    at(j, topS + 4, back),
-    at(j, topS - cut - 1, back),
-    at(j, -cut - 2, 0),
-  ];
-  // Sample clean bed cloth just inside the shadow line so colour & felt grain match 100%
-  const sampleReach = j.depth + j.shadow + 14;
-  trace(out, throat);
-  cloneCloth(out, cloth, j.ox * sampleReach, j.oy * sampleReach);
+  // Each row's mapping first (it depends on where that row meets the pocket hole)
+  const rows = new Map<number, { holeS: number | null }>();
+  for (let t = tMin - BAR_BLUR_ROWS; t <= tMax + BAR_BLUR_ROWS; t++) {
+    let holeS: number | null = null;
+    // Search from just behind the new nose for where this row's cloth runs into the hole
+    for (let s = Math.floor(stockFacingS(j, t) - cut - 2); s <= sMax + 40; s++) {
+      const x = px(s, t);
+      const y = py(s, t);
+      if (!inside(x, y)) break;
+      if (alphaAt(x, y) < 128) {
+        holeS = s;
+        break;
+      }
+    }
+    rows.set(t, { holeS });
+  }
 
-  // Subtle ambient shade deeper in the pocket throat (matches the natural rail-to-pocket falloff)
-  trace(out, throat);
-  const [sx, sy] = at(j, 0, -j.shadow * 0.4);
-  const [ex, ey] = at(j, 0, back);
-  const shade = out.createLinearGradient(sx, sy, ex, ey);
-  shade.addColorStop(0, 'rgba(0, 0, 0, 0.04)');
-  shade.addColorStop(0.5, 'rgba(0, 0, 0, 0.22)');
-  shade.addColorStop(1, 'rgba(0, 0, 0, 0.48)');
-  out.fillStyle = shade;
-  out.fill();
+  const rgba = [0, 0, 0, 0];
+  /** Premultiplied sample of the artwork at `from` along row `t`; adds into rgba with `weight` */
+  const sample = (from: number, t: number, weight: number): void => {
+    const s0 = Math.floor(from);
+    const f = from - s0;
+    const x0 = px(s0, t);
+    const y0 = py(s0, t);
+    const x1 = px(s0 + 1, t);
+    const y1 = py(s0 + 1, t);
+    if (!inside(x0, y0) || !inside(x1, y1)) return;
+    const i0 = (y0 * width + x0) * 4;
+    const i1 = (y1 * width + x1) * 4;
+    const w0 = (art[i0 + 3] / 255) * (1 - f) * weight;
+    const w1 = (art[i1 + 3] / 255) * f * weight;
+    for (let k = 0; k < 3; k++) rgba[k] += art[i0 + k] * w0 + art[i1 + k] * w1;
+    rgba[3] += w0 + w1;
+  };
 
-  // Step 2: Shift the authentic stock cushion end (including its facing bevel & nose shadow)
-  // back by -cut pixels along the rail, feathered cleanly onto the existing cushion.
-  scratch.clearRect(0, 0, TABLE_ARTWORK.width, TABLE_ARTWORK.height);
-  const lead = 34;
-  const feather = 18;
-  const jawPoly: Array<[number, number]> = [
-    at(j, -cut - lead, -j.shadow),
-    at(j, -cut + 1.5, -j.shadow),
-    at(j, -cut + 1.5, 0),
-    at(j, topS - cut + 1.5, back),
-    at(j, -cut - lead, back),
-  ];
-  trace(scratch, jawPoly);
-  cloneCloth(scratch, cloth, -j.dx * cut, -j.dy * cut);
-
-  // Feather the back join so no seam ever appears on the cushion
-  const [fx0, fy0] = at(j, -cut - lead, 0);
-  const [fx1, fy1] = at(j, -cut - lead + feather, 0);
-  const fade = scratch.createLinearGradient(fx0, fy0, fx1, fy1);
-  fade.addColorStop(0, 'rgba(0, 0, 0, 0)');
-  fade.addColorStop(1, 'rgba(0, 0, 0, 1)');
-  scratch.save();
-  scratch.globalCompositeOperation = 'destination-in';
-  scratch.fillStyle = fade;
-  scratch.fillRect(0, 0, TABLE_ARTWORK.width, TABLE_ARTWORK.height);
-  scratch.restore();
-
-  out.drawImage(scratch.canvas, 0, 0);
+  for (let t = tMin; t <= tMax; t++) {
+    const { holeS } = rows.get(t)!;
+    for (let s = sMin; s <= sMax; s++) {
+      const x = px(s, t);
+      const y = py(s, t);
+      if (!inside(x, y)) continue;
+      const from = barSourceS(j, s, t, holeS);
+      if (from === null) continue;
+      rgba[0] = rgba[1] = rgba[2] = rgba[3] = 0;
+      sample(from, t, 1);
+      const a = rgba[3];
+      // Where a thin sliver of the mouth is stretched wide its felt grain would smear into
+      // streaks along the rail, so soften it across neighbouring rows by how much it stretches
+      const before = barSourceS(j, s - 0.5, t, holeS) ?? from - 0.5;
+      const after = barSourceS(j, s + 0.5, t, holeS) ?? from + 0.5;
+      const squeeze = 1 - Math.min(1, Math.max(0, (after - before) / BAR_BLUR_BELOW));
+      const reach = squeeze * BAR_BLUR_ROWS;
+      for (let dt = 1; dt <= Math.ceil(reach); dt++) {
+        const weight = Math.max(0, 1 - (dt - 1) / Math.max(reach, 1e-6)) * squeeze;
+        for (const nt of [t - dt, t + dt]) {
+          const row = rows.get(nt);
+          const nFrom = row ? barSourceS(j, s, nt, row.holeS) : null;
+          if (nFrom !== null) sample(nFrom, nt, weight);
+        }
+      }
+      const p = y * width + x;
+      const o = p * 4;
+      // Solid rails stay on top, untouched
+      const keep = a * (1 - solid[p] / 255);
+      if (a <= 0 || keep <= 0 || rgba[3] <= 0) {
+        dst[o] = dst[o + 1] = dst[o + 2] = dst[o + 3] = 0;
+        continue;
+      }
+      for (let k = 0; k < 3; k++) dst[o + k] = rgba[k] / rgba[3];
+      dst[o + 3] = keep * 255;
+    }
+  }
 }
 
 /**
@@ -248,10 +385,10 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 }
 
 /**
- * Smoothly cut out the wood rails, metal pocket castings, and (for bar box) the deep pocket holes
- * from the overlay using full anti-aliased alpha so nothing ever hangs over a rail or pocket!
+ * Smoothly cut out the wood rails and metal pocket castings from the snooker overlay using full
+ * anti-aliased alpha so nothing ever hangs over a rail.
  *
- * For snooker, we keep the deep black pocket drop (`r+g+b <= 42`) open so the rounded snooker
+ * We keep the deep black pocket drop (`r+g+b <= 42`) open so the rounded snooker
  * cushion horns curve naturally into the pocket mouth while never overlapping wood or metal.
  */
 function punchOutRails(ctx: Ctx, rails: CanvasImageSource, keepPocketBlack: boolean): void {
@@ -298,12 +435,25 @@ async function buildPocketOverlay(
   const scratch = scratchCanvas.getContext('2d');
   if (!scratch) throw new Error('pocket art: no 2d canvas');
 
-  for (const jaw of JAWS) {
-    if (variant === 'bar') paintBarJaw(ctx, scratch, cloth, jaw);
-    else paintSnookerJaw(ctx, scratch, cloth, jaw);
+  if (variant === 'bar') {
+    // Bar box warps the stock cloth (plus the rails' soft shading) and cuts out the solid rails
+    // itself, pixel by pixel
+    const { width, height } = TABLE_ARTWORK;
+    scratch.drawImage(cloth, 0, 0);
+    const clothPx = scratch.getImageData(0, 0, width, height);
+    scratch.clearRect(0, 0, width, height);
+    scratch.drawImage(rails, 0, 0);
+    const railsPx = scratch.getImageData(0, 0, width, height);
+    scratch.clearRect(0, 0, width, height);
+    const sources = barSources(clothPx, railsPx);
+    const outPx = ctx.createImageData(width, height);
+    for (const jaw of JAWS) paintBarJaw(outPx, sources, jaw);
+    ctx.putImageData(outPx, 0, 0);
+  } else {
+    for (const jaw of JAWS) paintSnookerJaw(ctx, scratch, cloth, jaw);
+    // Snooker masks wood & metal castings, keeping the pocket drop open for the rounded horns
+    punchOutRails(ctx, rails, true);
   }
-  // Bar box masks out the entire rails + pocket holes cleanly; snooker masks wood & metal castings
-  punchOutRails(ctx, rails, variant === 'snooker');
 
   const blob = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
   return blob ? URL.createObjectURL(blob) : canvas.toDataURL('image/png');

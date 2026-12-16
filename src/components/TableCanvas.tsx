@@ -14,6 +14,7 @@ import brunswickRailsPng from '@/assets/tables/brunswick-rails.png';
 import type {
   Annotation,
   BallStyleId,
+  BallType,
   ClothColorId,
   CueSpeed,
   CueTipState,
@@ -100,6 +101,13 @@ interface TableCanvasProps {
   scanOverlayOpacity?: number;
   scanOverlayAnimated?: boolean;
   drillScanGrade?: DrillScanGrade | null;
+  /** Match mode: Call Pocket interactive targets, Ball-in-Hand zone, and target highlights */
+  callPocketRequired?: boolean;
+  calledPocketId?: string | null;
+  onCallPocket?: (pocketId: string) => void;
+  ballInHand?: 'none' | 'kitchen' | 'anywhere';
+  targetBallTypes?: readonly BallType[];
+  matchLockBalls?: boolean;
   onAimChange: (felt: FeltPoint) => void;
   /** Sync shot power when dragging the transparent aim reticle closer/farther from the cue ball */
   onAimPowerChange?: (speed: CueSpeed, speedFine: number) => void;
@@ -308,6 +316,12 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
     scanOverlayOpacity = 0,
     scanOverlayAnimated = false,
     drillScanGrade,
+    callPocketRequired = false,
+    calledPocketId = null,
+    onCallPocket,
+    ballInHand = 'none',
+    targetBallTypes,
+    matchLockBalls = false,
     onAimChange,
     onAimPowerChange,
     cuePull,
@@ -629,9 +643,10 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         return;
       }
 
-      // Any ball drags in Balls mode, and the cue ball in Shoot mode
-      const canDragBall =
-        toolMode === 'move' || (toolMode === 'shoot' && ball.ballType === 'cue');
+      // Any ball drags in Balls mode, and the cue ball in Shoot mode (in Match mode, only with Ball in Hand)
+      const canDragBall = matchLockBalls
+        ? ball.ballType === 'cue' && (ballInHand === 'kitchen' || ballInHand === 'anywhere')
+        : toolMode === 'move' || (toolMode === 'shoot' && ball.ballType === 'cue');
       if (!canDragBall) return;
 
       e.preventDefault();
@@ -668,7 +683,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         onBallDragStart();
       }
     },
-    [clientToTablePx, onBallTap, onBallDragStart, onBallRemove, onInteractingChange, onSelectAnnotation, replaySimulation, toolMode]
+    [ballInHand, clientToTablePx, matchLockBalls, onBallTap, onBallDragStart, onBallRemove, onInteractingChange, onSelectAnnotation, replaySimulation, toolMode]
   );
 
   /** Shared by the ball's own drag (Move mode) and a long-press lift handled by the stage */
@@ -687,14 +702,31 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
         x: pointerPx.x + drag.grabOffsetPx.x,
         y: pointerPx.y + drag.grabOffsetPx.y,
       };
+      if (matchLockBalls && ballInHand === 'kitchen') {
+        const lineU = tableSizeId === '12ft-snooker' ? SNOOKER_SPOTS.baulkU : SPOTS.headSpot.u;
+        const maxKitchenX = TABLE_ARTWORK.felt.left + lineU * TABLE_ARTWORK.felt.width;
+        desiredPx.x = Math.min(desiredPx.x, maxKitchenX);
+      }
       const obstacles = ballsRef.current
         .filter((b) => b.id !== drag.ballId)
         .map((b) => feltToTablePx({ u: b.u, v: b.v }));
-      const resolvedPx = resolveDraggedBallPx(drag.lastPx, desiredPx, obstacles, tableSizeId);
+      let resolvedPx = resolveDraggedBallPx(drag.lastPx, desiredPx, obstacles, tableSizeId);
+      if (matchLockBalls && ballInHand === 'kitchen') {
+        const lineU = tableSizeId === '12ft-snooker' ? SNOOKER_SPOTS.baulkU : SPOTS.headSpot.u;
+        const maxKitchenX = TABLE_ARTWORK.felt.left + lineU * TABLE_ARTWORK.felt.width;
+        if (resolvedPx.x > maxKitchenX) {
+          resolvedPx = resolveDraggedBallPx(
+            drag.lastPx,
+            { x: maxKitchenX, y: resolvedPx.y },
+            obstacles,
+            tableSizeId
+          );
+        }
+      }
       drag.lastPx = resolvedPx;
       onBallMove(drag.ballId, tablePxToFelt(resolvedPx));
     },
-    [clientToTablePx, onBallDragMoveClient, onBallMove, tableSizeId]
+    [ballInHand, clientToTablePx, matchLockBalls, onBallDragMoveClient, onBallMove, tableSizeId]
   );
 
   const handleBallPointerMove = useCallback(
@@ -1153,7 +1185,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
           }
         }
         // Rest a finger on a ball or markup item to pick it up without leaving Shoot mode
-        armHold(e, rawPx, HOLD_MS_SHOOT);
+        if (!matchLockBalls) armHold(e, rawPx, HOLD_MS_SHOOT);
         {
           const aim = clampAimFelt(tablePxToFelt(rawPx));
           aimTrailRef.current = [{ t: e.timeStamp, x: e.clientX, y: e.clientY, aim }];
@@ -1304,6 +1336,7 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
       clientToTablePx,
       cueChainPoints.length,
       isPortrait,
+      matchLockBalls,
       onAimChange,
       onAimPowerChange,
       onCuePullChange,
@@ -2632,6 +2665,37 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
               </g>
             )}
 
+            {/* Match Mode: Ball-in-Hand Kitchen Highlight Zone */}
+            {matchLockBalls && ballInHand === 'kitchen' && !replaySimulation && (
+              <g data-export-ignore="true" clipPath={`url(#${feltClipId})`} style={{ pointerEvents: 'none' }}>
+                {(() => {
+                  const lineU = tableSizeId === '12ft-snooker' ? SNOOKER_SPOTS.baulkU : SPOTS.headSpot.u;
+                  const kitchenW = lineU * TABLE_ARTWORK.felt.width;
+                  const lineX = TABLE_ARTWORK.felt.left + kitchenW;
+                  return (
+                    <>
+                      <rect
+                        x={TABLE_ARTWORK.felt.left}
+                        y={TABLE_ARTWORK.felt.top}
+                        width={kitchenW}
+                        height={TABLE_ARTWORK.felt.height}
+                        fill="rgba(52, 211, 153, 0.11)"
+                      />
+                      <line
+                        x1={lineX}
+                        y1={TABLE_ARTWORK.felt.top}
+                        x2={lineX}
+                        y2={TABLE_ARTWORK.felt.bottom}
+                        stroke="rgba(110, 231, 183, 0.72)"
+                        strokeWidth={2.4}
+                        strokeDasharray="10 7"
+                      />
+                    </>
+                  );
+                })()}
+              </g>
+            )}
+
             {/* Balls Layer — Pass 1: Grounded Balls (inside felt clipPath) */}
             <g clipPath={`url(#${feltClipId})`}>
               {dropGhost &&
@@ -2672,11 +2736,26 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                   scanOverlayUrl && scanOverlayOpacity > 0.2
                     ? Math.max(0.16, 1 - scanOverlayOpacity * 0.84)
                     : 1;
-                const canInteractInShoot = toolMode === 'shoot' && ball.ballType === 'cue';
+                const canInteractInShoot =
+                  toolMode === 'shoot' &&
+                  ball.ballType === 'cue' &&
+                  (!matchLockBalls || ballInHand === 'kitchen' || ballInHand === 'anywhere');
+                const showTargetHighlight =
+                  !replaySimulation &&
+                  toolMode === 'shoot' &&
+                  targetBallTypes !== undefined &&
+                  targetBallTypes.length > 0 &&
+                  targetBallTypes.length <= 7 &&
+                  targetBallTypes.includes(ball.ballType);
+                const showCuePlacementHalo =
+                  matchLockBalls &&
+                  !replaySimulation &&
+                  ball.ballType === 'cue' &&
+                  (ballInHand === 'kitchen' || ballInHand === 'anywhere') &&
+                  !isHeld;
                 const ballPointerEvents =
                   !replaySimulation &&
-                  (toolMode === 'move' ||
-                    toolMode === 'eraser' ||
+                  ((!matchLockBalls && (toolMode === 'move' || toolMode === 'eraser')) ||
                     canInteractInShoot)
                     ? 'all'
                     : 'none';
@@ -2714,6 +2793,32 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                     onPointerCancel={(e) => finishBallDrag(e, ball.id)}
                   >
                     <circle cx="0" cy="0" r={hitRadius} fill="transparent" />
+                    {showCuePlacementHalo && (
+                      <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
+                        <circle
+                          className="tg-pocket-pulse"
+                          cx="0"
+                          cy="0"
+                          r={ballRadiusPx + 11}
+                          fill="rgba(52, 211, 153, 0.14)"
+                          stroke="#34d399"
+                          strokeWidth={2.2}
+                          strokeDasharray="6 4"
+                        />
+                      </g>
+                    )}
+                    {showTargetHighlight && (
+                      <circle
+                        data-export-ignore="true"
+                        cx="0"
+                        cy="0"
+                        r={ballRadiusPx + 4.2}
+                        fill="none"
+                        stroke="rgba(253, 224, 71, 0.72)"
+                        strokeWidth={2}
+                        style={{ pointerEvents: 'none' }}
+                      />
+                    )}
                     {isHeld && !isOverRemoveZone && (
                       <g data-export-ignore="true" style={{ pointerEvents: 'none' }}>
                         <circle
@@ -3441,6 +3546,53 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                 })()}
               </g>
             )}
+            {/* Match Mode: Interactive Call Pocket Targets (Miniclip-style pocket selection) */}
+            {callPocketRequired && !replaySimulation && onCallPocket && (
+              <g data-export-ignore="true" data-testid="call-pocket-targets">
+                {TABLE_ARTWORK.pockets.map((p) => {
+                  const selected = calledPocketId === p.id;
+                  const awaiting = !calledPocketId;
+                  const ringR = p.radius * 0.88;
+                  return (
+                    <g
+                      key={p.id}
+                      data-testid={`call-pocket-${p.id}`}
+                      data-called={selected || undefined}
+                      transform={`translate(${p.x}, ${p.y})`}
+                      style={{ cursor: 'pointer', pointerEvents: 'all' }}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        onCallPocket(p.id);
+                      }}
+                    >
+                      <circle r={p.radius + 18} fill="transparent" />
+                      <circle
+                        className={awaiting ? 'tg-pocket-pulse' : undefined}
+                        r={ringR}
+                        fill={
+                          selected
+                            ? 'rgba(16, 185, 129, 0.28)'
+                            : awaiting
+                              ? 'rgba(251, 191, 36, 0.18)'
+                              : 'rgba(255, 255, 255, 0.06)'
+                        }
+                        stroke={selected ? '#34d399' : awaiting ? '#fbbf24' : 'rgba(255,255,255,0.34)'}
+                        strokeWidth={selected ? 4.2 : awaiting ? 3.2 : 2}
+                        strokeDasharray={selected ? undefined : '9 6'}
+                      />
+                      {selected && (
+                        <>
+                          <circle r={ringR * 0.48} fill="none" stroke="#fde68a" strokeWidth={2.4} />
+                          <line x1={-ringR * 0.65} y1={0} x2={ringR * 0.65} y2={0} stroke="#fde68a" strokeWidth={2} />
+                          <line x1={0} y1={-ringR * 0.65} x2={0} y2={ringR * 0.65} stroke="#fde68a" strokeWidth={2} />
+                        </>
+                      )}
+                    </g>
+                  );
+                })}
+              </g>
+            )}
           </svg>
         </div>
       </div>
@@ -3621,7 +3773,54 @@ const TableCanvas = forwardRef<TableCanvasHandle, TableCanvasProps>(function Tab
                   stroke="rgba(255,255,255,0.55)"
                   strokeWidth={0.9}
                 />
-              </svg>
+                {/* Match Mode: Interactive Call Pocket Targets (Miniclip-style pocket selection) */}
+            {callPocketRequired && !replaySimulation && onCallPocket && (
+              <g data-export-ignore="true" data-testid="call-pocket-targets">
+                {TABLE_ARTWORK.pockets.map((p) => {
+                  const selected = calledPocketId === p.id;
+                  const awaiting = !calledPocketId;
+                  const ringR = p.radius * 0.88;
+                  return (
+                    <g
+                      key={p.id}
+                      data-testid={`call-pocket-${p.id}`}
+                      data-called={selected || undefined}
+                      transform={`translate(${p.x}, ${p.y})`}
+                      style={{ cursor: 'pointer', pointerEvents: 'all' }}
+                      onPointerDown={(e) => {
+                        e.stopPropagation();
+                        e.preventDefault();
+                        onCallPocket(p.id);
+                      }}
+                    >
+                      <circle r={p.radius + 18} fill="transparent" />
+                      <circle
+                        className={awaiting ? 'tg-pocket-pulse' : undefined}
+                        r={ringR}
+                        fill={
+                          selected
+                            ? 'rgba(16, 185, 129, 0.28)'
+                            : awaiting
+                              ? 'rgba(251, 191, 36, 0.18)'
+                              : 'rgba(255, 255, 255, 0.06)'
+                        }
+                        stroke={selected ? '#34d399' : awaiting ? '#fbbf24' : 'rgba(255,255,255,0.34)'}
+                        strokeWidth={selected ? 4.2 : awaiting ? 3.2 : 2}
+                        strokeDasharray={selected ? undefined : '9 6'}
+                      />
+                      {selected && (
+                        <>
+                          <circle r={ringR * 0.48} fill="none" stroke="#fde68a" strokeWidth={2.4} />
+                          <line x1={-ringR * 0.65} y1={0} x2={ringR * 0.65} y2={0} stroke="#fde68a" strokeWidth={2} />
+                          <line x1={0} y1={-ringR * 0.65} x2={0} y2={ringR * 0.65} stroke="#fde68a" strokeWidth={2} />
+                        </>
+                      )}
+                    </g>
+                  );
+                })}
+              </g>
+            )}
+          </svg>
             </div>
 
             {/* Live Diamond Coordinate Readout Chip + Downward Pointer showing it magnifies under finger */}
